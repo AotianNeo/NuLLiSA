@@ -356,9 +356,9 @@ static const BlockEntry *prof_find_block(uint64_t pc, bool *out_is_t2, uint32_t 
     } else if (__atomic_load_n(&g_ctx0->p0_ring_active, __ATOMIC_ACQUIRE)) {
         int slot = engine_p0_slot_of_word(word);
         if (slot < 0) return NULL;
-        first = (uint64_t)slot * P0_BLOCKS_PER_SLOT;
+        first = engine_p0_first(slot);
         count = __atomic_load_n(&g_ctx0->p0_slot_block_count[slot], __ATOMIC_ACQUIRE);
-        if (count > P0_BLOCKS_PER_SLOT) count = P0_BLOCKS_PER_SLOT;
+        if (count > engine_p0_capacity(slot)) count = engine_p0_capacity(slot);
     } else {
         first = 0;
         count = __atomic_load_n(&g_ctx0->block_count, __ATOMIC_ACQUIRE);

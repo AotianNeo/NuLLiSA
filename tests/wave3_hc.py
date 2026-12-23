@@ -81,7 +81,15 @@ static u64 hc(u64 ctrl,u64 input,u64 mask) {
  }}
  return result;
 }
-struct chimera_dev {bool ready;u8 *priv_va;} dev;
+#include "bm_svga_port.h"
+static unsigned rcu_depth;
+#define __iomem
+#define rcu_read_lock() (++rcu_depth)
+#define rcu_read_unlock() (--rcu_depth)
+#define rcu_dereference(x) (x)
+#define readl(x) (assert(rcu_depth==1),*(const u32 *)(x))
+#define WRITE_ONCE(x,v) ((x)=(v))
+struct chimera_dev {bool ready;u8 *priv_va;struct {void *fast_bar0;} irq_slots[2];} dev;
 #define CH_OFF_MON_DATA 0
 #define READ_ONCE(x) (x)
 #define smp_load_acquire(x) (*(x))
@@ -106,7 +114,7 @@ static bool try_yield(struct chimera_dev *d,u8 *ctx_k) {
  return false;
 }
 int main(void){
- static u8 data[CH_TABLE_OFF+sizeof(struct chimera_fast_tables)];
+ static _Alignas(8) u8 data[CH_TABLE_OFF+sizeof(struct chimera_fast_tables)];
  dev=(struct chimera_dev){true,data};
  struct chimera_fast_tables *t=(void*)(data+CH_TABLE_OFF);
  t->magic=CH_TABLE_MAGIC;t->count=1;t->cpuid[0].leaf=1;
@@ -118,6 +126,20 @@ int main(void){
  c->req_a[1]=1;assert(!run(CH_HC_IPI));
  c->req_a[0]=16;assert(!run(CH_HC_RDMSR));
  t->valid[16]=1;t->msr[16]=10;assert(run(CH_HC_RDMSR)&&c->req_r[0]==115);
+ BmSvgaSelector *box=(void *)(data+BM_SELECTOR_OFF);
+ box->enabled=BM_SELECTOR_MAGIC;
+ u32 bar[128]={0}; bar[4]=8192;
+ c->req_a[0]=BM_SELECTOR_PORT+1;c->req_a[1]=4;c->req_a[2]=0;
+ bm_selector_set(box,5,4);
+ assert(!run(CH_HC_PORT) && !rcu_depth && box->slot[5].pending);
+ dev.irq_slots[1].fast_bar0=bar;
+ assert(run(CH_HC_PORT) && !rcu_depth && c->req_r[0]==8192 && !box->slot[5].pending);
+ assert(!run(CH_HC_PORT));
+ bm_selector_set(box,5,82);assert(!run(CH_HC_PORT));
+ bm_selector_set(box,5,22);assert(!run(CH_HC_PORT));
+ bm_selector_set(box,5,4);c->req_a[2]=1;assert(!run(CH_HC_PORT));
+ c->req_a[2]=0;box->enabled=0;assert(!run(CH_HC_PORT));
+ puts("SVGA3 BAR reads, teardown and virtualized register exclusion PASS");
  c->vcpu_count=8;
  assert(!hc(0x1000b,65,3)&&cpus[1].apic_host_irr[2]==2&&c->apic_irr[2]==2&&kicks==1);
  assert(hc(11,1,0)==4&&hc(0x1000b,15,2)==5);

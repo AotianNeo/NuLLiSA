@@ -186,7 +186,7 @@ static u32 p0_exhausted_slots;
 
 // Rolling zero-window parameters: keep >=4 KiB of zeroed (UDF #0) words ahead of cursor so
 // remote Apple Silicon cores prefetching past the write cursor trap to retry_unknown_code_fetch()
-// without paying a 61 MiB upfront memset + icache broadcast during 8-vCPU parked ring eviction.
+// without paying a a whole slot upfront memset + icache broadcast during 8-vCPU parked ring eviction.
 #define P0_PREFETCH_GUARD_WORDS 1024U
 #define P0_INIT_ZERO_WORDS      16384U
 #define P0_ZERO_CHUNK_WORDS     4096U
@@ -220,7 +220,7 @@ static void p0_zero_ahead(u32 slot, u32 *live_end, u32 *need_end, u32 chunk) {
     if (zeroed >= dirty_end)
         return;
     u32 *slot_base = cc_base + engine_p0_slot_word_base(slot);
-    u32 *slot_end = slot_base + P0_SLOT_WORDS;
+    u32 *slot_end = slot_base + engine_p0_words(slot);
     if (need_end > slot_end)
         need_end = slot_end;
     if (need_end <= zeroed)
@@ -656,9 +656,9 @@ typedef struct {
     u8 p0_slot;
     bool t2_has_loop;
     bool hot_smc;
-    u16 read_off, read_bytes; // what translating it read of its frame, a copy of which is at read_copy. 0 bytes: never reused
+    u16 read_off, read_bytes; // frame interval read by translation, independent of optional snapshot
     bool t2_dynamic_ic; // A same-page IC callee may extend past the T1 read copy.
-    u32 read_copy;
+    u32 read_copy; // zero when no byte snapshot is available for reuse
     u32 first_word; // its entry word, which a kill overwrites
     u32 t2_patch_word; // word holding WORD_NOP OSR anchor (may equal entry_word)
     u32 t2_entry_word; // nonzero if promoted into CC_T2
@@ -921,7 +921,7 @@ static void t2_extra_watch_clear_locked(bool clear_p0, int victim_p0_slot, bool 
         if (clear_p1 && idx >= BLOCKS_MAX)
             drop = true;
         if (victim_p0_slot >= 0 && idx < BLOCKS_MAX && p0_ring_enabled &&
-            (idx / P0_BLOCKS_PER_SLOT) == (u32)victim_p0_slot)
+            (engine_p0_block_slot(idx)) == (u32)victim_p0_slot)
             drop = true;
         if (!drop)
             t2_extra_watch[dst++] = t2_extra_watch[i];
@@ -1827,7 +1827,18 @@ static void flags_decode(u64 rip, Insn *out, const Insn *block, int count) {
         x86_decode(rip, out);
 }
 
+static inline u64 split_after_store(int cpl, u64 rip);
+static _Thread_local bool tr_irq_context;
+void tr_set_irq_context(bool active) { tr_irq_context = active; }
+
 static int flags_needed_at(u64 rip, u64 page, int depth, const Insn *block, int count) {
+    // In a kernel interrupt, avoid recursively decoding both successors
+    // just to prove flags dead. A self-writing block also must not grow
+    // dependencies on the data after the split. Preserve every arithmetic
+    // flag across external edges in both cases.
+    if (tr_cpl == 0 && (tr_irq_context || tr_single_step ||
+                        (count > 0 && split_after_store(0,block[0].rip))))
+        return F_ARITH;
     int need = 0, written = 0;
     for (int i = 0; i < 32; i++) {
         if ((rip & ~0xfffULL) != page || ((rip + 15) & ~0xfffULL) != page)
@@ -2393,7 +2404,7 @@ static void fix(u32 *site, int form, u32 *to) {
 // prefix is available for block IDs. Every insertion path uses this gate
 // even when opportunistic service was skipped because of a waiter.
 static u32 p0_claim_id(u32 slot) {
-    u32 idx = slot * P0_BLOCKS_PER_SLOT + p0_block_count[slot];
+    u32 idx = engine_p0_first(slot) + p0_block_count[slot];
     while (retired(idx)) tr_reclaim_slice();
     p0_block_count[slot]++;
     return idx;
@@ -2402,9 +2413,9 @@ static u32 p0_claim_id(u32 slot) {
 static bool p0_slot_full(u32 s) {
     u32 *base = cc_base + engine_p0_slot_word_base(s);
     // Reserve 2 MiB (~43k lookup tails) per slot so cross-slot tr_lookup_tail never starves.
-    return (u8 *)p0_cc_cursor[s] - (u8 *)base > (long)(P0_SLOT_BYTES - (2ULL << 20)) ||
-           p0_block_count[s] >= P0_BLOCKS_PER_SLOT - 32 ||
-           p0_pcmap_used[s] + MAX_INSNS + 1024 >= (s + 1U) * P0_PCMAP_PER_SLOT;
+    return (u8 *)p0_cc_cursor[s] - (u8 *)base > (long)(4ULL * engine_p0_words(s) - (2ULL << 20)) ||
+           p0_block_count[s] >= engine_p0_capacity(s) - 32 ||
+           p0_pcmap_used[s] + MAX_INSNS + 1024 >= engine_p0_map_base(s+1);
 }
 
 // Kernel code and its lookup tails have an independent lifetime.
@@ -2462,7 +2473,7 @@ static void flush_everything(void) {
 #define DEAD_SLOTS (1u << 20)
 #define READ_COPY_BYTES (64u << 20) // bare-metal budget: 64 MiB code snapshots
 #define P0_READ_COPY_BYTES (READ_COPY_BYTES / 2u)
-#define P0_READ_COPY_PER_SLOT (P0_READ_COPY_BYTES / P0_SLOTS)
+#define P0_COPY_PER_BLOCK (P0_READ_COPY_BYTES / BLOCKS_MAX)
 #define WORD_NOP 0xD503201Fu
 #define WORD_DEAD (0xD4000001u | SVC_DEAD << 5)
 static u32 *dead_slots; // by key and rip: a block index + 1, the last to die there. A lost entry only means translating again
@@ -2471,10 +2482,10 @@ static u32 read_copied[2] = {1, READ_COPY_BYTES / 2};
 static u32 p0_read_copied[P0_SLOTS];
 
 static inline u32 p0_read_copy_base(u32 s) {
-    return s * P0_READ_COPY_PER_SLOT + (s == 0U ? 1U : 0U);
+    return engine_p0_first(s) * P0_COPY_PER_BLOCK + (s == 0U ? 1U : 0U);
 }
 static inline u32 p0_read_copy_end(u32 s) {
-    return (s + 1U) * P0_READ_COPY_PER_SLOT;
+    return engine_p0_first(s+1) * P0_COPY_PER_BLOCK;
 }
 
 static inline u32 dead_slot(u32 key, u64 rip) { return (u32)((rip * 0x9E3779B97F4A7C15ULL + key) >> 40) & (DEAD_SLOTS - 1); }
@@ -2497,8 +2508,8 @@ static void flush_dead_slots(bool everything) {
         if (!everything && hint <= BLOCKS_MAX) {
             u32 idx = hint - 1U;
             if (p0_ring_enabled) {
-                u32 rs = idx / P0_BLOCKS_PER_SLOT;
-                keep = rs < P0_SLOTS && (idx % P0_BLOCKS_PER_SLOT) < p0_block_count[rs];
+                u32 rs = engine_p0_block_slot(idx);
+                keep = rs < P0_SLOTS && (idx - engine_p0_first(rs)) < p0_block_count[rs];
             } else {
                 keep = hint <= shared_count;
             }
@@ -2512,7 +2523,7 @@ static void flush_dead_slots(bool everything) {
     }
 }
 
-static void remember_reads(HostBlock *hb, u64 rip) {
+static void remember_reads(HostBlock *hb, u64 rip, bool reusable) {
     u64 page_end = (rip & ~0xfffULL) + 4096, lo = fetch_lo, hi = fetch_hi < page_end ? fetch_hi : page_end;
     u32 *copied_p;
     u32 end;
@@ -2523,13 +2534,15 @@ static void remember_reads(HostBlock *hb, u64 rip) {
         copied_p = &read_copied[cur_part];
         end = cur_part ? READ_COPY_BYTES : READ_COPY_BYTES / 2;
     }
-    if (cfg.no_reuse || hb->frame[1] != ~0ULL || hb->frame[2] != ~0ULL ||
-        hb->frame[0] >= cfg.ram_size || *copied_p + (hi - lo) > end)
+    if (hb->frame[1] != ~0ULL || hb->frame[2] != ~0ULL ||
+        hb->frame[0] >= cfg.ram_size || lo < (rip & ~0xfffULL) || hi <= lo || fetch_hi > page_end)
+        return;
+    hb->read_off = (u16)(lo & 0xfff);
+    hb->read_bytes = (u16)(hi - lo);
+    if (!reusable || cfg.no_reuse || *copied_p + (hi - lo) > end)
         return;
     memcpy(read_copies + *copied_p, ram_at(hb->frame[0] + (lo & 0xfff)), hi - lo);
     hb->read_copy = *copied_p;
-    hb->read_off = (u16)(lo & 0xfff);
-    hb->read_bytes = (u16)(hi - lo);
     *copied_p += (u32)(hi - lo);
 }
 
@@ -2545,6 +2558,17 @@ static inline bool smc_has_exact_range(const HostBlock *hb) {
     return !hb->t2_dynamic_ic && hb->frame[1] == ~0ULL && hb->frame[2] == ~0ULL && hb->read_bytes > 0;
 }
 
+// Partial kills leave an overestimate. Only full invalidation can
+// discard these bits, and every reuse goes through smc_max_note_block.
+static inline void smc_fine_note(u32 fr, u32 off, u32 len) {
+    if (fr >= SMC_FINE_FRAMES) return;
+    u64 *p = (u64 *)(cfg.priv + OFF_SMC_FINE) + 2U * fr;
+    for (unsigned i=0; i<2; i++) {
+        u64 mask = smc_half_mask(i,off,len);
+        if (mask) __atomic_fetch_or(p+i, mask, __ATOMIC_RELEASE);
+    }
+}
+
 static inline void smc_max_note_block(const HostBlock *hb, int f) {
     if (!cfg.priv || hb->frame[f] == ~0ULL || hb->frame[f] >= cfg.ram_size)
         return;
@@ -2556,12 +2580,25 @@ static inline void smc_max_note_block(const HostBlock *hb, int f) {
     u16 mask = end == 4096 && !smc_has_exact_range(hb) ? 0xffff :
                smc_line_mask(hb->read_off, hb->read_bytes);
     __atomic_fetch_or((u16 *)(cfg.priv + OFF_SMC_LINES) + fr, mask, __ATOMIC_RELEASE);
+    if (f == 0 && smc_has_exact_range(hb)) smc_fine_note(fr,hb->read_off,hb->read_bytes);
+    else smc_fine_note(fr,0,4096);
     u8 *mc = &cfg.priv[OFF_SMC_MAX + fr];
     u8 old = __atomic_load_n(mc, __ATOMIC_RELAXED);
     while (chunk > old && !__atomic_compare_exchange_n(mc, &old, chunk, true,
                                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
         // Never lower a concurrent T2 watch's upper bound.
     }
+}
+
+// Advisory only. A frequently self-modifying writer should finish its
+// block before decoding the bytes it is about to change. A collision,
+// remap or stale entry merely changes the length of the next T1 block.
+// No protection or invalidation decision depends on this hint.
+static u64 split_writer[4096];
+static inline u64 split_after_store(int cpl, u64 rip) {
+    if (cpl || (rip >> 47) != 0x1ffff) return 0;
+    u64 end = __atomic_load_n(&split_writer[(rip >> 12) & 4095], __ATOMIC_RELAXED);
+    return end >= rip && !((rip ^ end) >> 12) ? end : 0;
 }
 
 static bool reuse_dead_block(u32 key, int cpl, u64 rip, TrResult *res) {
@@ -2576,7 +2613,10 @@ static bool reuse_dead_block(u32 key, int cpl, u64 rip, TrResult *res) {
     if (!hb->dead) return reuse_rejected(TR_REUSE_NOT_DEAD);
     if (hb->rip != rip) return reuse_rejected(TR_REUSE_RIP);
     if (hb->view != key) return reuse_rejected(TR_REUSE_KEY);
-    if (!hb->read_bytes) return reuse_rejected(TR_REUSE_NO_READ_COPY);
+    u64 split = split_after_store(cpl,rip);
+    if (split && (u32)hb->read_off + hb->read_bytes > (split & 4095) + 15)
+        return reuse_rejected(TR_REUSE_NO_READ_COPY);
+    if (!hb->read_copy || !hb->read_bytes) return reuse_rejected(TR_REUSE_NO_READ_COPY);
     if (hb->cpl != cpl) return reuse_rejected(TR_REUSE_CPL);
     if (hb->compat != tr_compat) return reuse_rejected(TR_REUSE_COMPAT);
     if (!fetch_walk(rip, &gpa)) return reuse_rejected(TR_REUSE_FETCH);
@@ -6582,7 +6622,8 @@ void tr_translate_prepare(void) {
     }
 
     // ---- Lock-Free Persistent AOT Fast Path (mmap disk + lock-free stage table + seqlock frame hash) ----
-    if (tr_aot_active && aot_cache && ps->have_gpa0 && ps->frame0 < cfg.ram_size) {
+    u64 split = split_after_store(ps->cpl,ps->rip);
+    if (!split && tr_aot_active && aot_cache && ps->have_gpa0 && ps->frame0 < cfg.ram_size) {
         ps->aot_page_hash = aot_hash_page(ram_at(ps->frame0));
         ps->aot_have_page_hash = true;
         AotKey akey = {
@@ -6663,7 +6704,7 @@ void tr_translate_prepare(void) {
     bool allow_cross_t2 = t2_enabled() && t2_multipage_enabled() && (ps->cpl == 3 || t2_eager_mode()) &&
                           !tr_precise_flags && !cfg.all_flags_live && !cfg.profile_compile_inputs &&
                           ps->frame0 != ~0ULL && ps->frame0 < cfg.ram_size;
-    bool allow_lookahead = t2_enabled() && !tr_precise_flags && !cfg.all_flags_live && !cfg.profile_compile_inputs;
+    bool allow_lookahead = !split && t2_enabled() && !tr_precise_flags && !cfg.all_flags_live && !cfg.profile_compile_inputs;
     bool crossed_t2_probe = false;
     int page0_cnt = 0;
     u64 page0_pc = 0, page0_f1 = ~0ULL, page0_fgen1 = 0ULL, page0_hi = 0;
@@ -6756,6 +6797,8 @@ void tr_translate_prepare(void) {
             pc = in->next;
             count++;
         }
+        if (split && in->rip == split)
+            break;
         if (inner_lookahead) {
             if ((in->op == OP_JCC || in->op == OP_JRCXZ) &&
                 in->target >= ps->rip && in->target < inner_target &&
@@ -6841,7 +6884,8 @@ void tr_translate_prepare(void) {
     u32 emitted_words = (u32)(tr_cc - ps->code);
     bool aot_ok = tr_aot_active && tr_aot_cap.active && !tr_aot_cap.ineligible && !ceo.t2_no_aot &&
                   ps->frame1 == ~0ULL && ps->frame0 < cfg.ram_size &&
-                  ps->aot_have_page_hash && fetch_lo >= page && fetch_hi <= page + 4096;
+                  ps->aot_have_page_hash && fetch_lo >= page && fetch_hi <= page + 4096 &&
+                  aot_t1_room(aot_cache, emitted_words, (u16)ceo.pcm_written, (u16)tr_aot_cap.count);
     if (aot_ok)
         ps->aot_cap = tr_aot_cap;
     tr_aot_cap.active = false;
@@ -7064,9 +7108,9 @@ int tr_translate_commit(TrResult *out) {
         u32 align_m = ps->code_words >= 64U ? 15U : 3U;
         start = cc_base + (((u32)(start - cc_base) + align_m) & ~align_m);
         // p0_try_advance_empty_slot() already ensured start <= 59 MiB (2 MiB headroom before true slot end at 61 MiB).
-        u32 *slot_end = cc_base + engine_p0_slot_word_base(alloc_slot) + P0_SLOT_WORDS;
-        if (start + ps->code_words > slot_end || p0_block_count[alloc_slot] >= P0_BLOCKS_PER_SLOT ||
-            p0_pcmap_used[alloc_slot] + ps->pcm_count > (alloc_slot + 1U) * P0_PCMAP_PER_SLOT) {
+        u32 *slot_end = cc_base + engine_p0_slot_word_base(alloc_slot) + engine_p0_words(alloc_slot);
+        if (start + ps->code_words > slot_end || p0_block_count[alloc_slot] >= engine_p0_capacity(alloc_slot) ||
+            p0_pcmap_used[alloc_slot] + ps->pcm_count > engine_p0_map_base(alloc_slot+1)) {
             out->needs_flush = true;
             return -1;
         }
@@ -7208,18 +7252,21 @@ int tr_translate_commit(TrResult *out) {
     hb->t2_dynamic_ic = hb->t2_has_loop && ps->t2_rp.ic_cnt != 0;
     hb->t2_patch_word = (ps->t2_has_loop && ps->t2_patch_off != ~0U) ? (hb->entry_word + ps->t2_patch_off) : ~0U;
     hb->on_frame = hb->on_page = hb->on_view = true;
-    if (!cfg.no_reuse && hb->frame[1] == ~0ULL && hb->frame[2] == ~0ULL && ps->frame0 < cfg.ram_size && ps->snap_len > 0) {
+    if (hb->frame[1] == ~0ULL && hb->frame[2] == ~0ULL && ps->frame0 < cfg.ram_size &&
+        ps->snap_len && (u32)ps->snap_off + ps->snap_len <= 4096U) {
+        // Snapshot exhaustion must not turn bounded translations into
+        // whole-page dependencies. Reuse still requires a saved copy.
+        hb->read_off = ps->snap_off;
+        hb->read_bytes = ps->snap_len;
         u32 *copied_p = (!cur_part && p0_ring_enabled && alloc_slot < P0_SLOTS)
                             ? &p0_read_copied[alloc_slot]
                             : &read_copied[cur_part];
         u32 end = (!cur_part && p0_ring_enabled && alloc_slot < P0_SLOTS)
                       ? p0_read_copy_end(alloc_slot)
                       : (cur_part ? READ_COPY_BYTES : READ_COPY_BYTES / 2);
-        if (*copied_p + ps->snap_len <= end) {
+        if (!cfg.no_reuse && *copied_p + ps->snap_len <= end) {
             memcpy(read_copies + *copied_p, ps->snap_bytes, ps->snap_len);
             hb->read_copy = *copied_p;
-            hb->read_off = ps->snap_off;
-            hb->read_bytes = ps->snap_len;
             *copied_p += ps->snap_len;
         }
     }
@@ -7510,7 +7557,8 @@ retry_rekey:
     // ---- Persistent AOT Cache Fast Path (single-page content hash lookup + ASLR relocation) ----
     u64 aot_page_hash = 0;
     bool aot_have_page_hash = false;
-    if (tr_aot_active && aot_cache && !single && !hot_smc && have_gpa0 && res.frames[0] < cfg.ram_size && !cfg.profile_compile_inputs) {
+    u64 split = single ? 0 : split_after_store(cpl,rip);
+    if (!split && tr_aot_active && aot_cache && !single && !hot_smc && have_gpa0 && res.frames[0] < cfg.ram_size && !cfg.profile_compile_inputs) {
         aot_page_hash = aot_hash_page(ram_at(res.frames[0]));
         aot_have_page_hash = true;
         AotKey akey = {
@@ -7566,7 +7614,7 @@ retry_rekey:
                 if (aview.read_bytes > 0) {
                     fetch_lo = page + aview.read_off;
                     fetch_hi = fetch_lo + aview.read_bytes;
-                    remember_reads(hb, rip);
+                    remember_reads(hb, rip, true);
                 }
                 link_block(idx);
                 tr_code_page_note(view, cpl, tr_compat, page, hb->frame[0]);
@@ -7628,7 +7676,7 @@ retry_rekey:
     bool allow_cross_t2 = !single && t2_enabled() && t2_multipage_enabled() && (cpl == 3 || t2_eager_mode()) &&
                           !tr_precise_flags && !cfg.all_flags_live && !cfg.profile_compile_inputs &&
                           !hot_smc && have_gpa0 && res.frames[0] != ~0ULL && res.frames[0] < cfg.ram_size;
-    bool allow_lookahead = !single && t2_enabled() && !hot_smc &&
+    bool allow_lookahead = !split && !single && t2_enabled() && !hot_smc &&
                            !tr_precise_flags && !cfg.all_flags_live && !cfg.profile_compile_inputs;
     bool crossed_t2_probe = false;
     int page0_cnt = 0;
@@ -7741,6 +7789,8 @@ retry_rekey:
             if (may_store)
                 break;
         }
+        if (split && in->rip == split)
+            break;
         if (inner_lookahead) {
             if ((in->op == OP_JCC || in->op == OP_JRCXZ) &&
                 in->target >= rip && in->target < inner_target &&
@@ -7824,7 +7874,7 @@ retry_rekey:
     tr_peel_phase_lo = 0;
     tr_ad_page = ~0ULL;
     u32 *start = tr_cc;
-    if (!vm3d && tr_aot_active && !single && !any_hot_smc && res.frames[1] == ~0ULL && !cfg.profile_compile_inputs) {
+    if (!split && !vm3d && tr_aot_active && !single && !any_hot_smc && res.frames[1] == ~0ULL && !cfg.profile_compile_inputs) {
         tr_aot_block_start = start;
         aot_capture_begin(&tr_aot_cap);
     } else {
@@ -8019,7 +8069,7 @@ retry_rekey:
     int loop_L = -1, loop_R = -1;
     bool peel_self_loop = false;
     u32 pcm_limit = (cur_part == 0 && p0_ring_enabled)
-                        ? ((alloc_slot + 1U) * P0_PCMAP_PER_SLOT)
+                        ? (engine_p0_map_base(alloc_slot+1))
                         : ((cur_part ? (u32)((OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap)) : 0U) + (u32)PCMAP_ENTRIES);
     if (tr_opt_ymm_cache && !single && !any_hot_smc && !tr_compat && tr_avx_cap && tr_avx_active && !tr_is_fp_trap() &&
         find_unique_ymm_loop(list, count, tgt_idx, fall_idx, &loop_L, &loop_R) &&
@@ -8815,9 +8865,9 @@ retry_rekey:
     // Registers the block.
     u32 idx;
     if (cur_part == 0 && p0_ring_enabled) {
-        if (p0_block_count[alloc_slot] >= P0_BLOCKS_PER_SLOT) {
+        if (p0_block_count[alloc_slot] >= engine_p0_capacity(alloc_slot)) {
             fprintf(stderr, "engine stop: p0 slot %u block table overflow count=%u max=%u\n",
-                    alloc_slot, p0_block_count[alloc_slot], P0_BLOCKS_PER_SLOT);
+                    alloc_slot, p0_block_count[alloc_slot], engine_p0_capacity(alloc_slot));
             abort();
         }
         idx = p0_claim_id(alloc_slot);
@@ -8867,8 +8917,10 @@ retry_rekey:
     hb->hot_smc = any_hot_smc;
     hb->t2_patch_word = t2_patch_word;
     hb->on_frame = hb->on_page = hb->on_view = true;
-    if (!single)
-        remember_reads(hb, rip);
+    // A one-shot translation is still linked to its frame. Track its
+    // fetch footprint so that executing one store after a full kill
+    // cannot itself mark all 4096 bytes executable. Never reuse it.
+    remember_reads(hb, rip, !single);
 
     // Record clean unlinked template into persistent AOT cache BEFORE applying any live direct links.
     u16 aot_t2_patch_off = AOT_NO_PATCH_WORD;
@@ -8905,7 +8957,8 @@ retry_rekey:
             rec.t2_min_off = aot_t2_min_off;
             rec.t2_span_bytes = aot_t2_span_bytes;
             rec.priority = AOT_PRIO_TIER1;
-            if (aot_record(aot_cache, &rec))
+            if (aot_t1_room(aot_cache, rec.code_words, rec.pcm_count, rec.reloc_count) &&
+                aot_record(aot_cache, &rec))
                 aot_maybe_save_async(aot_cache, 65536U);
             AotLinkCtx lc = { .key = key, .entry_rip = rip, .page = page };
             aot_apply_live_eager_links(start, rec.code_words, &tr_aot_cap, &lc);
@@ -9477,7 +9530,7 @@ size_t tr_profile_read_block_x86(uint32_t tbl_idx, bool priv_part, bool is_t2,
     if (hidx >= (u32)(BLOCKS_MAX + BLOCKS_MAX_PRIV))
         return 0;
     const HostBlock *hb = &hblocks[hidx];
-    if (hb->read_bytes > 0 && read_copies && hb->rip <= rip) {
+    if (hb->read_copy && hb->read_bytes > 0 && read_copies && hb->rip <= rip) {
         u64 delta = rip - hb->rip;
         u32 base_off = (u32)(hb->rip & 0xfffu);
         if (delta < hb->read_bytes && base_off >= hb->read_off) {
@@ -9640,7 +9693,7 @@ void tr_init(const TrConfig *config) {
     p0_ring_evictions = 0;
     for (u32 s = 0; s < P0_SLOTS; s++) {
         u32 *s_base = cc_base + engine_p0_slot_word_base(s);
-        u32 *s_end = s_base + P0_SLOT_WORDS;
+        u32 *s_end = s_base + engine_p0_words(s);
         p0_cc_cursor[s] = s_base;
         if (reused_priv_buf && p0_ring_enabled) {
             p0_cc_zeroed[s] = s_base;
@@ -9652,7 +9705,7 @@ void tr_init(const TrConfig *config) {
             p0_cc_dirty_end[s] = s_base;
         }
         p0_block_count[s] = 0;
-        p0_pcmap_used[s] = s * P0_PCMAP_PER_SLOT;
+        p0_pcmap_used[s] = engine_p0_map_base(s);
         p0_read_copied[s] = p0_read_copy_base(s);
         p0_slot_gen[s] = s < 2 ? s + 1ULL : 0ULL;
         ctx_ptr->p0_slot_gen[s] = p0_slot_gen[s];
@@ -9839,6 +9892,12 @@ static bool t2_reserve_watches_locked(const HostBlock *hb, u32 idx, const T2Page
         // Leave this upper bound conservative even on a failed publication.
         __atomic_store_n((u16 *)(cfg.priv + OFF_SMC_LINES) + (current >> 12), 0xffff, __ATOMIC_RELEASE);
         __atomic_store_n(&cfg.priv[OFF_SMC_MAX + (current >> 12)], 255U, __ATOMIC_RELEASE);
+        smc_fine_note(current >> 12,0,4096);
+        // Either the monitor writer observes the watch, or the publisher
+        // rejects this snapshot while the write is in progress.
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_load_n((u32 *)(cfg.priv + OFF_SMC_GATE), __ATOMIC_SEQ_CST) == ~0U)
+            goto reject;
         if (memcmp(ram_at(current + s->snap_off), bytes[i], s->snap_len) != 0)
             goto reject;
     }
@@ -10098,7 +10157,7 @@ static HostBlock *block_at(u32 word) {
         int slot = engine_p0_slot_of_word(word);
         if (slot < 0)
             return 0;
-        u32 first = (u32)slot * P0_BLOCKS_PER_SLOT;
+        u32 first = engine_p0_first(slot);
         u32 lo = first, hi = first + p0_block_count[slot];
         while (lo < hi) {
             u32 mid = (lo + hi) / 2;
@@ -10263,7 +10322,7 @@ int tr_lookup_tail_ex(uint64_t site, uint64_t target) {
         u32 slot = from.p0_slot;
         tail_p0_slot = slot;
         cursor_p = &p0_cc_cursor[slot];
-        limit_end = cc_base + engine_p0_slot_word_base(slot) + P0_SLOT_WORDS;
+        limit_end = cc_base + engine_p0_slot_word_base(slot) + engine_p0_words(slot);
         // Lifetime-safe overflow fallback (#253): if from's own 2 MiB tail headroom filled up,
         // search every ring slot that outlives from (gen >= from's gen) and lies within +-128 MiB of s
         // Never borrow between the kernel and rotating user slots.
@@ -10273,7 +10332,7 @@ int tr_lookup_tail_ex(uint64_t site, uint64_t target) {
                 u32 alt = (slot + step) & (P0_SLOTS - 1U);
                 if (!slot || !alt || !p0_block_count[alt] || p0_slot_gen[alt] < p0_slot_gen[slot])
                     continue;
-                u32 *alt_lim = cc_base + engine_p0_slot_word_base(alt) + P0_SLOT_WORDS;
+                u32 *alt_lim = cc_base + engine_p0_slot_word_base(alt) + engine_p0_words(alt);
                 i64 alt_d = (i64)(p0_cc_cursor[alt] - s);
                 if (p0_cc_cursor[alt] + 32 <= alt_lim &&
                     alt_d >= -(1 << 25) && alt_d < (1 << 25)) {
@@ -10717,7 +10776,7 @@ static void kill_block_ex(KillBatch *batch, u32 idx, bool dropping) {
         if (batch->nt == 64) finish_kills(batch);
     }
     stats.invalidated++;
-    if (hb->read_bytes)
+    if (hb->read_copy && hb->read_bytes)
         dead_slots[dead_slot(hb->view, hb->rip)] = idx + 1;
 }
 
@@ -10853,11 +10912,40 @@ int tr_invalidate_frame_ex(uint64_t arg0, uint32_t why, uint32_t len, uint32_t a
         it = next;
     }
     if (cfg.priv) {
+        if (fr < SMC_FINE_FRAMES) {
+            u64 *fine = (u64 *)(cfg.priv + OFF_SMC_FINE) + 2U * fr;
+            __atomic_store_n(fine, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(fine+1, 0, __ATOMIC_RELEASE);
+        }
         __atomic_store_n((u16 *)(cfg.priv + OFF_SMC_LINES) + fr,0,__ATOMIC_RELEASE);
         __atomic_store_n(&cfg.priv[OFF_SMC_MAX + fr], 0U, __ATOMIC_RELEASE);
     }
     stats.killed[why] += (u64)n;
     return n;
+}
+
+bool tr_smc_around_writer(uint64_t gpa, uint32_t len, uint32_t entry, uint64_t writer) {
+    u32 off = (u32)(gpa & 4095U);
+    if (!cfg.priv || __atomic_load_n((u32 *)(cfg.priv + OFF_SMC_GATE), __ATOMIC_SEQ_CST) != ~0U ||
+        !len || len > 16 || off + len > 4096 || gpa >= cfg.ram_size ||
+        entry >= CC_PART2_WORD + CC_SIZE / 4U)
+        return false;
+    HostBlock *hb = block_at(entry);
+    if (!hb || hb->entry_word != entry || hb->dead || !hb->registered ||
+        retired((u32)(hb - hblocks)) || !hb->on_frame || hb->cpl || hb->compat ||
+        hb->frame[0] != (gpa & ~4095ULL) || !smc_has_exact_range(hb) ||
+        __atomic_load_n(cc_base + entry, __ATOMIC_ACQUIRE) != WORD_NOP)
+        return false;
+    if (off < (u32)hb->read_off + hb->read_bytes && off + len > hb->read_off) {
+        if (writer >= hb->rip && !((writer ^ hb->rip) >> 12) &&
+            (writer & 4095) + 15 <= off)
+            __atomic_store_n(&split_writer[(writer >> 12) & 4095], writer, __ATOMIC_RELAXED);
+        return false;
+    }
+    // No store has occurred yet. The gate excludes fresh T1 publication
+    // and T2 extra-watch publication rechecks it before linking.
+    tr_invalidate_frame_ex(gpa,KILL_STORE,len,~0U);
+    return !hb->dead && __atomic_load_n(cc_base + entry, __ATOMIC_ACQUIRE) == WORD_NOP;
 }
 
 int tr_invalidate_frame(uint64_t gpa, uint32_t why) {
@@ -11160,7 +11248,7 @@ static void sweep_hash_words(u32 slot, u32 v, u32 first, u32 end) {
     u64 *t = hash_table(v);
     u64 lo = PRIV_VA + (slot == P0_SLOTS ? OFF_CC2 :
              OFF_CC + 4ULL * engine_p0_slot_word_base(slot));
-    u64 size = slot == P0_SLOTS ? CC_SIZE : P0_SLOT_BYTES;
+    u64 size = slot == P0_SLOTS ? CC_SIZE : 4ULL * engine_p0_words(slot);
     for (u32 group = first/64; group < end/64; ++group) {
         u64 words = hash_groups[slot][v][group];
         if (!words) continue;
@@ -11182,15 +11270,28 @@ static void sweep_hash_words(u32 slot, u32 v, u32 first, u32 end) {
 
 static void preclean_hash(void) {
     static u32 cursors[P0_SLOTS];
-    const u32 words = HASH_ENTRIES/64, batch = 64;
+    // Cover all 256 views in 2048 slices, including a busy writer's
+    // short window before retirement. The parked sweep still rechecks
+    // all memberships, including entries republished during preclean.
+    const u32 words = HASH_ENTRIES/64, batch = 128;
     if (!p0_ring_enabled) return;
     u32 cur = p0_cur_slot, victim = p0_next_ring_slot(p0_next_ring_slot(cur));
     for (unsigned pass = 0; pass < 2; pass++, cur = victim = 0) {
+        // Follow the three independent limits in p0_slot_full. A slot
+        // can run out of PC mappings before either of the other two.
+        u32 map_base = engine_p0_map_base(cur);
+        u32 maps = engine_p0_map_base(cur + 1) - map_base;
+        u32 usable = engine_p0_words(cur) - (2u << 18);
         if (!p0_block_count[victim] ||
-            (p0_cc_cursor[cur] - (cc_base + engine_p0_slot_word_base(cur)) < P0_SLOT_WORDS * 9/10 &&
-             p0_block_count[cur] < P0_BLOCKS_PER_SLOT * 9/10)) continue;
+            (p0_cc_cursor[cur] - (cc_base + engine_p0_slot_word_base(cur)) < usable * 9/10 &&
+             p0_block_count[cur] < engine_p0_capacity(cur) * 9/10 &&
+             p0_pcmap_used[cur] - map_base < maps * 9/10)) continue;
         u32 cursor = cursors[victim];
         if (cursor >= (view_high + 1U)*words) cursor = 0;
+        for (unsigned skip = 0; skip < 8 && !hash_slots_used[cursor / words]; ++skip) {
+            cursor = (cursor / words + 1) * words;
+            if (cursor >= (view_high + 1U)*words) cursor = 0;
+        }
         u32 v = cursor / words, j = cursor % words;
         if (hash_slots_used[v]) sweep_hash_words(victim, v, j, j + batch);
         cursors[victim] = cursor + batch;
@@ -11211,7 +11312,7 @@ static void evict_victim_lookups(u32 v_word_base, bool reset_p1) {
     u64 lo = PRIV_VA + OFF_CC + 4ULL * v_word_base;
     u64 *l1 = (u64 *)(cfg.priv + OFF_FEX_L1);
     for (size_t i = 0; i < n * FEX_L1_ENTRIES; i++, l1 += 2)
-        if (l1[0] - lo < P0_SLOT_BYTES || (reset_p1 && l1[0] - (PRIV_VA + OFF_CC2) < CC_SIZE))
+        if (l1[0] - lo < 4ULL * engine_p0_words(victim) || (reset_p1 && l1[0] - (PRIV_VA + OFF_CC2) < CC_SIZE))
             l1[1] = 0;
 }
 
@@ -11303,7 +11404,7 @@ void tr_flush_parked(bool everything) {
             t2_epoch[1]++;
 
         u32 v_word_base = engine_p0_slot_word_base(victim);
-        u32 v_blk_base = victim * P0_BLOCKS_PER_SLOT;
+        u32 v_blk_base = engine_p0_first(victim);
         u32 v_blk_cnt = p0_block_count[victim];
 
         ctx_ptr->tr_flushed = 1;
@@ -11374,9 +11475,9 @@ void tr_flush_parked(bool everything) {
         }
 
         // Rolling zero-window reset: zero only the initial 64 KiB prefetch window while parked
-        // instead of 61 MiB upfront; p0_ensure_zeroed() advances ahead of p0_cc_cursor lazily.
+        // instead of a whole slot upfront; p0_ensure_zeroed() advances ahead of p0_cc_cursor lazily.
         u32 *v_base = cc_base + v_word_base;
-        u32 *v_end = v_base + P0_SLOT_WORDS;
+        u32 *v_end = v_base + engine_p0_words(victim);
         u32 *old_cur = p0_cc_cursor[victim];
         u32 *prev_dirty = (p0_cc_zeroed[victim] < p0_cc_dirty_end[victim]) ? p0_cc_dirty_end[victim] : v_base;
         p0_cc_dirty_end[victim] = (old_cur > prev_dirty) ? old_cur : prev_dirty;
@@ -11388,7 +11489,7 @@ void tr_flush_parked(bool everything) {
             p0_cc_zeroed[victim] = v_end;
         }
         p0_block_count[victim] = 0;
-        p0_pcmap_used[victim] = victim * P0_PCMAP_PER_SLOT;
+        p0_pcmap_used[victim] = engine_p0_map_base(victim);
         p0_read_copied[victim] = p0_read_copy_base(victim);
         __atomic_store_n(&ctx_ptr->p0_slot_block_count[victim], 0ULL, __ATOMIC_RELEASE);
         pic_reset_p0_slot(victim);
@@ -11426,7 +11527,7 @@ void tr_flush_parked(bool everything) {
             for (u32 s = 0; s < P0_SLOTS; s++) {
                 if (s == victim)
                     continue;
-                u32 base = s * P0_BLOCKS_PER_SLOT;
+                u32 base = engine_p0_first(s);
                 for (u32 i = 0; i < p0_block_count[s]; i++) {
                     u32 idx = base + i;
                     HostBlock *hb = &hblocks[idx];
@@ -11469,7 +11570,7 @@ void tr_flush_parked(bool everything) {
         for (u32 s = 0; s < P0_SLOTS; s++) {
             p0_cc_bytes += (u64)((u8 *)p0_cc_cursor[s] - (u8 *)(cc_base + engine_p0_slot_word_base(s)));
             p0_blks += p0_block_count[s];
-            p0_pcm += p0_pcmap_used[s] - s * P0_PCMAP_PER_SLOT;
+            p0_pcm += p0_pcmap_used[s] - engine_p0_map_base(s);
         }
     } else {
         p0_cc_bytes = (u64)((u8 *)cc_cursor[0] - (u8 *)cc_base);
@@ -11548,10 +11649,10 @@ void tr_flush_parked(bool everything) {
         for (u32 s = 0; s < P0_SLOTS; s++) {
             u32 *s_base = cc_base + engine_p0_slot_word_base(s);
             p0_cc_cursor[s] = s_base;
-            p0_cc_zeroed[s] = s_base + P0_SLOT_WORDS;
+            p0_cc_zeroed[s] = s_base + engine_p0_words(s);
             p0_cc_dirty_end[s] = s_base;
             p0_block_count[s] = 0;
-            p0_pcmap_used[s] = s * P0_PCMAP_PER_SLOT;
+            p0_pcmap_used[s] = engine_p0_map_base(s);
             p0_read_copied[s] = p0_read_copy_base(s);
             p0_slot_gen[s] = s < 2 ? s + 1ULL : 0ULL;
             __atomic_store_n(&ctx_ptr->p0_slot_gen[s], p0_slot_gen[s], __ATOMIC_RELEASE);
@@ -11579,7 +11680,7 @@ void tr_flush_parked(bool everything) {
     // The shared part stays, and finds its way back onto what was just emptied. Its dead blocks stay off, as a kill took them.
     if (p0_ring_enabled) {
         for (u32 s = 0; s < P0_SLOTS; s++) {
-            u32 base = s * P0_BLOCKS_PER_SLOT;
+            u32 base = engine_p0_first(s);
             for (u32 i = 0; i < p0_block_count[s]; i++) {
                 u32 idx = base + i;
                 HostBlock *hb = &hblocks[idx];

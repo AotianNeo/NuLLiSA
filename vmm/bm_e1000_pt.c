@@ -140,23 +140,36 @@ static bool prepare(unsigned i, unsigned idx) {
     return true;
 }
 
-static void sync_ring(unsigned i, unsigned head) {
+static void sync_ring(unsigned i) {
     Ring *r = &n.ring[i];
     unsigned count = r->len / 16, s = step(i);
     bool rx = i >= 2, ext = rx && extended();
     if (!count || r->sync >= count || r->tail >= count || !span(r->base, r->len))
         return;
-    unsigned available = head < count ? (head + count - r->sync) % count : 0;
-    if (available > (r->tail + count - r->sync) % count)
-        available = 0;
+    // RX and report-status TX completions require descriptor writeback.
+    // A physical HEAD read cannot retire either. Defer that PCI round trip
+    // until an in-flight TX descriptor actually needs the head fallback.
+    unsigned available = 0;
+    bool sampled = false;
     while (r->sync != r->tail) {
         unsigned off = r->sync * 16;
         uint8_t *src = n.arena + i * STRIDE + off, *dst = n.ram + r->base + off;
         unsigned status = ext ? 8 : 12;
         bool dd = (*(volatile uint8_t *)(src + status) & 1) != 0;
         // TDH can advance ahead of RS writeback. RX metadata is valid only on DD.
-        if (!dd && (rx || !available || (*(volatile uint32_t *)(src + 8) & RS)))
-            break;
+        if (!dd) {
+            if (rx || (*(volatile uint32_t *)(src + 8) & RS))
+                break;
+            if (!sampled) {
+                unsigned head = rd(regs(i) + HEAD);
+                available = head < count ? (head + count - r->sync) % count : 0;
+                if (available > (r->tail + count - r->sync) % count)
+                    available = 0;
+                sampled = true;
+            }
+            if (!available)
+                break;
+        }
         __asm__ volatile("dmb oshld" ::: "memory");
         // Publish the status dword last, including to a guest polling in RAM.
         if (ext) {
@@ -177,7 +190,7 @@ static void sync_all(void) {
     fence();
     for (unsigned i = 0; i < 4; i++)
         if (n.ring[i].sync != n.ring[i].tail)
-            sync_ring(i, rd(regs(i) + HEAD));
+            sync_ring(i);
     __asm__ volatile("dsb ish" ::: "memory");
 }
 static void doorbell(unsigned i, unsigned tail) {
@@ -189,7 +202,8 @@ static void doorbell(unsigned i, unsigned tail) {
     }
     if (tail >= count || tail % s || !span(r->base, r->len))
         goto bad;
-    sync_ring(i, rd(o + HEAD));
+    fence();
+    sync_ring(i);
     // Never reuse an in-flight slot, even on wrap or an invalid guest tail.
     unsigned added = (tail + count - r->tail) % count;
     if (added + (r->tail + count - r->sync) % count >= count)

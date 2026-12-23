@@ -14,6 +14,8 @@
 #endif
 #include <errno.h>
 #include <sched.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include "bm_pci_msi.h"
 #include <stddef.h>
 #include <poll.h>
@@ -91,7 +93,7 @@ typedef struct __attribute__((packed)) {
     uint64_t p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align;
 } Elf64Phdr;
 
-_Static_assert(HC_HLT == CH_HC_HLT && HC_IRQ == CH_HC_IRQ, "hostcall ABI");
+_Static_assert(HC_PORT == CH_HC_PORT && HC_HLT == CH_HC_HLT && HC_IRQ == CH_HC_IRQ, "hostcall ABI");
 #define CHECK_CTX(field, off) _Static_assert(offsetof(EngineCtx, field) == CH_CTX_OFF_##off, #field)
 CHECK_CTX(req_a[0], REQ_A0);
 CHECK_CTX(req_a[1], REQ_A1);
@@ -222,8 +224,8 @@ static const char *const g_hc_names[32] = {
     [HC_IPI_KICK]           = "IPI",
 };
 
-static void kernel_kick(uint32_t mask) {
-    if (g_dev_fd >= 0) ioctl(g_dev_fd, CHIMERA_IOC_KICK_VCPU, &mask);
+static bool kernel_kick(uint32_t mask) {
+    return g_dev_fd >= 0 && ioctl(g_dev_fd, CHIMERA_IOC_KICK_VCPU, &mask) == 0;
 }
 
 static void wake_everyone(void) {
@@ -278,6 +280,9 @@ static void cache_stats(void) {
     uint64_t *s = (void *)(g_priv+OFF_SMC_STATS);
     fprintf(stderr,"[SMC] noop=%lu partial=%lu full=%lu\n",
         __atomic_load_n(s,0),__atomic_load_n(s+1,0),__atomic_load_n(s+2,0));
+    fprintf(stderr,"[SMC-K] scalar=%lu wide=%lu misaligned=%lu/%lu wb=%lu/%lu/%lu/%lu\n",
+            s[3],s[4],s[5],s[6],s[7],s[8],s[9],s[10]);
+    fprintf(stderr,"[SMC-exact] disjoint=%lu rejected=%lu remote_clear=%lu\n",s[11],s[12],s[13]);
     fprintf(stderr,"[TR] requests=%lu\n",atomic_load(&translations));
     tr_aot_report();
 }
@@ -423,7 +428,11 @@ static void reset_platform(void) {
     bm_pc_set_cpu_count(g_ncpus);
     fast_init();
     hv_reset();
+    _Static_assert(CHIMERA_HLT_FAST_OFF + sizeof(struct chimera_hlt_fast) <= BM_SELECTOR_OFF &&
+                   BM_SELECTOR_OFF + sizeof(BmSvgaSelector) <= CH_TABLE_OFF &&
+                   CHIMERA_MAX_VCPUS <= BM_SELECTOR_CPUS, "selector mailbox layout");
     bm_pc_set_fast_io(g_priv + OFF_MON_DATA + 0x83100ULL);
+    bm_svga3_bind_selector((void *)(g_priv + OFF_MON_DATA + BM_SELECTOR_OFF));
     hlt = (void *)(g_priv + OFF_MON_DATA + CHIMERA_HLT_FAST_OFF);
     *hlt = (struct chimera_hlt_fast){.enabled = kernel_hlt, .ap_max_hlt_us = 200000,
                                      .bsp_max_hlt_us = 100000, .bsp_allow_kern_hlt = 1};
@@ -547,15 +556,14 @@ static inline bool irr_any(const EngineCtx *c) {
 
 static void kick_cpu(int j, int self_cpu) {
     if (j != self_cpu && j >= 0 && j < g_ncpus && __atomic_load_n(&g_ap_started[j], __ATOMIC_ACQUIRE)) {
-        // A halted monitor merges host_irr on return. Avoid forcing EL0
-        // with SIGUSR1 when only an interrupt needs delivery.
-        bool direct = kernel_hlt && !g_done && !g_park_req &&
-                      __atomic_load_n(&ctx_for_cpu(j)->halted, __ATOMIC_ACQUIRE);
-        if (!direct && g_irq_fast)
-            __atomic_fetch_or(&g_irq_fast->need_el0_mask, 1U << (uint32_t)j, __ATOMIC_RELEASE);
+        uint32_t mask = 1U << (uint32_t)j;
+        if (kernel_hlt && !g_done && !g_park_req && kernel_kick(mask)) return;
+        if (g_irq_fast)
+            __atomic_fetch_or(&g_irq_fast->need_el0_mask, mask, __ATOMIC_SEQ_CST);
         linux_wake_cpu(j);
-        kernel_kick(1U << j);
-        if (!direct && __atomic_load_n(&g_vcpu_th_ready[j], __ATOMIC_ACQUIRE))
+        // Close a transition into RUN between the failed lookup and publication.
+        kernel_kick(mask);
+        if (__atomic_load_n(&g_vcpu_th_ready[j], __ATOMIC_ACQUIRE))
             pthread_kill(g_vcpu_th[j], SIGUSR1);
     }
 }
@@ -580,7 +588,7 @@ static void park_self(int cpu) {
     pthread_mutex_unlock(&g_park_lock);
 }
 
-static struct { uint64_t ack, body, park, ring; } park_log[128];
+static struct { uint64_t ack, body, park, ring, tick_ms; } park_log[128];
 static unsigned park_count;
 
 static void flush_cc_smp(int owner) {
@@ -631,10 +639,23 @@ static void flush_cc_smp(int owner) {
         unsigned i = park_count++;
         park_log[i].ring = current == previous ? 0 : current;
         park_log[i].ack = ack - begin;
+        park_log[i].tick_ms = bm_pc_cntvct()*1000/bm_pc_cntfrq();
         park_log[i].body = end - ack;
         park_log[i].park = storage_ns() - begin;
     }
     pthread_mutex_unlock(&g_park_lock);
+}
+
+// Only lowest-priority delivery may use an awake CPU to break a tie.
+// Preserve the complete guest destination mask and TPR ranking. An
+// idle target still wins when it has lower priority than all others.
+static int pick_irq_target(uint32_t mask, unsigned *tpr, unsigned n,
+                           unsigned start, uint32_t lo, unsigned halted) {
+    int target = bm_irq_pick(mask,tpr,n,start);
+    if (target < 0 || ((lo >> 8) & 7) != 1 || !(halted & (1U << target)))
+        return target;
+    int active = bm_irq_pick(mask & ~halted,tpr,n,start);
+    return active >= 0 && tpr[active] == tpr[target] ? active : target;
 }
 
 static int inject_irq_vector(int self_cpu, uint32_t vec, uint64_t redir) {
@@ -668,7 +689,12 @@ static int inject_irq_vector(int self_cpu, uint32_t vec, uint64_t redir) {
         }
         if (!mask) return -1;
         unsigned start=(mask&(mask-1)) ? atomic_fetch_add(&cursor,1) : 0;
-        target=bm_irq_pick(mask,tpr,g_ncpus,start);
+        unsigned halted = 0;
+        if ((mask & (mask-1)) && ((lo >> 8) & 7) == 1)
+            for (int j=0; j<g_ncpus; ++j)
+                if ((mask & (1U<<j)) && __atomic_load_n(&ctx_for_cpu(j)->halted,__ATOMIC_ACQUIRE))
+                    halted |= 1U << j;
+        target=pick_irq_target(mask,tpr,g_ncpus,start,lo,halted);
     }
     EngineCtx *tc = ctx_for_cpu(target);
     /* Even a self-post during HC_HLT must be visible to the recheck. */
@@ -839,6 +865,9 @@ void irq_fast_notify(void) {
     uint32_t prev = __atomic_exchange_n(&g_irq_dirty, 1U, __ATOMIC_SEQ_CST);
     if (g_irq_fast)
         __atomic_store_n(&g_irq_fast->force_el0, 1U, __ATOMIC_SEQ_CST);
+    // A pending device level still needs BSP polling. Only the BSP must
+    // service force_el0. A running BSP can be interrupted without a signal.
+    if (kernel_hlt && !g_done && !g_park_req && kernel_kick(1)) return;
     linux_wake_cpu(0);
     kernel_kick(1);
     /* Edge-triggered 0->1 SIGUSR1 prevents signal-storming cpu0 under bursty CB/IOC/input IRQs,
@@ -1075,8 +1104,8 @@ static void stats_stop(void) {
     unsigned count = park_count;
     pthread_mutex_unlock(&g_park_lock);
     for (unsigned i = 0; i < count; ++i)
-        fprintf(stderr, "[cc-park] index=%u ring=%lu ack_us=%lu body_us=%lu park_us=%lu\n",
-                i, park_log[i].ring, park_log[i].ack/1000, park_log[i].body/1000, park_log[i].park/1000);
+        fprintf(stderr, "[cc-park] index=%u ring=%lu ack_us=%lu body_us=%lu park_us=%lu ms=%lu\n",
+                i, park_log[i].ring, park_log[i].ack/1000, park_log[i].body/1000, park_log[i].park/1000,park_log[i].tick_ms);
     if (stats_stop_fd < 0) return;
     while (eventfd_write(stats_stop_fd, 1) && errno == EINTR) {}
     pthread_join(stats_thread, NULL);
@@ -1122,13 +1151,21 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
         bool post = false, cached = false;
         int view = (int32_t)c->req_a[0];
         uint64_t cr3 = c->req_a[5], rip = c->req_a[1];
+        tr_set_irq_context(c->cpl == 0 && c->apic_tpr >= 32);
         tr_set_walk_mode(wm);
         for (;;) {
             if (__atomic_load_n(&g_park_req, __ATOMIC_ACQUIRE)) {
                 parked = true;
                 park_self(cpu);
             }
-            if (!c->req_a[4] && !c->req_a[2]) {
+            // First execution in a kernel ISR or DPC can require hundreds
+            // of translations. Prepare misses in TLS before taking the
+            // global writer lock. Commit still validates the address space,
+            // protection, generations and duplicate publication under lock.
+            bool prepared = !c->req_a[4] && c->cpl == 0 && !c->compat &&
+                (rip >> 47) == 0x1ffff && !(wm & TR_WALK_LEGACY32) &&
+                tr_translate_try_prepare_unlocked(view,cr3,c->cpl,c->compat,rip);
+            if (!prepared && !c->req_a[4] && !c->req_a[2]) {
                 tr_take(true);
                 if (!__atomic_load_n(&g_park_req,__ATOMIC_ACQUIRE) &&
                     tr_cached(view,cr3,c->cpl,c->compat,rip,&r)) {
@@ -1143,9 +1180,12 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
                 pthread_rwlock_unlock(&g_tr_lock);
                 continue;
             }
-            tr_reclaim_cooperative(&tr_waiters);
+            // A slice may take 60 us. Keep optional reclamation out of
+            // an ISR/DPC burst. ID allocation and parked flush retain
+            // their mandatory reclamation barriers.
+            if (c->cpl || c->apic_tpr < 32) tr_reclaim_cooperative(&tr_waiters);
             if (tr_needs_flush()) { pthread_rwlock_unlock(&g_tr_lock); flush_cc_smp(cpu); continue; }
-            if (!tr_translate_fast(view,cr3,c->cpl,c->compat,rip,c->req_a[4]!=0,&r)) {
+            if (!prepared && !tr_translate_fast(view,cr3,c->cpl,c->compat,rip,c->req_a[4]!=0,&r)) {
                 pthread_rwlock_unlock(&g_tr_lock);
                 tr_translate_prepare();
                 tr_take(false);
@@ -1153,6 +1193,9 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
                     pthread_rwlock_unlock(&g_tr_lock);
                     continue;
                 }
+                prepared = true;
+            }
+            if (prepared) {
                 int status=tr_translate_commit(&r);
                 if (status<=0) {
                     pthread_rwlock_unlock(&g_tr_lock);
@@ -1190,14 +1233,17 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
     }
     case HC_SMC:
         tr_take(false);
-        tr_invalidate_frame_ex(c->req_a[0], (uint32_t)c->req_a[1], (uint32_t)c->req_a[2], (uint32_t)c->req_a[3]);
-        tr_reclaim_cooperative(&tr_waiters);
+        if (c->req_a[1] == KILL_STORE && c->req_a[2] && c->req_a[2] <= 16 && c->req_a[3] != ~0U)
+            c->req_r[0] = tr_smc_around_writer(c->req_a[0], c->req_a[2], c->req_a[3], c->req_a[4]);
+        else
+            tr_invalidate_frame_ex(c->req_a[0], (uint32_t)c->req_a[1], (uint32_t)c->req_a[2], (uint32_t)c->req_a[3]);
+        if (c->cpl || c->apic_tpr < 32) tr_reclaim_cooperative(&tr_waiters);
         pthread_rwlock_unlock(&g_tr_lock);
         return;
     case HC_VIEW_INVALIDATE_VA:
         tr_take(false);
         tr_invalidate_view_va((int32_t)c->req_a[0], c->req_a[1], (uint32_t)c->req_a[2], c->req_a[3] != 0, c->req_a[4] != 0);
-        tr_reclaim_cooperative(&tr_waiters);
+        if (c->cpl || c->apic_tpr < 32) tr_reclaim_cooperative(&tr_waiters);
         pthread_rwlock_unlock(&g_tr_lock);
         return;
     case HC_CALL_TAIL: {
@@ -1701,7 +1747,7 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
                 (unsigned long long)c->req_a[3], (unsigned long long)c->req_a[4],
                 (unsigned long long)c->elr, (unsigned long long)c->cr3,
                 (unsigned long long)c->idtr_base, (unsigned)c->idtr_limit);
-        if (c->req_a[0] == STOP_UNSUPPORTED && (c->req_a[2] == 5 || c->req_a[2] == 4)) {
+        if (c->req_a[0] == STOP_UNSUPPORTED && (c->req_a[2] == 3 || c->req_a[2] == 5 || c->req_a[2] == 4)) {
             uint64_t off = c->elr - PRIV_VA;
             if (off - OFF_CC < CC_SIZE || off - OFF_CC2 < CC_SIZE)
                 fprintf(stderr, "[STOP] fault ARM=%08x\n", *(uint32_t *)(g_priv + off));
@@ -1911,14 +1957,39 @@ static bool resume_efi32(EngineCtx *ctx) {
 }
 
 static long n_host;
+// Linux sched_attr v0. linux/sched/types.h redeclares libc's sched_param.
+// A short EEVDF request gives a waking runner an earlier deadline when
+// it shares a CPU with a compiler or device thread. Retain CFS weights.
+static int runner_priority(int *slice_rc) {
+#ifdef SYS_sched_setattr
+    struct {
+        uint32_t size, policy;
+        uint64_t flags;
+        int32_t nice;
+        uint32_t priority;
+        uint64_t runtime, deadline, period;
+    } attr = {.size=sizeof attr, .policy=SCHED_OTHER, .nice=-6, .runtime=100000};
+    _Static_assert(sizeof attr == 48, "sched_attr v0");
+    *slice_rc = syscall(SYS_sched_setattr,0,&attr,0);
+    if (!*slice_rc) return 0;
+#endif
+    return setpriority(PRIO_PROCESS,0,-6);
+}
+
 static void *vcpu_thread(void *arg) {
     int cpu = (int)(uintptr_t)arg;
+    bm_svga3_selector_cpu((unsigned)cpu);
     if (n_host>=g_ncpus) {
         cpu_set_t set;
         CPU_ZERO(&set);
         CPU_SET(cpu,&set);
         int rc=pthread_setaffinity_np(pthread_self(),sizeof set,&set);
-        fprintf(stderr,"[AFFINITY] vCPU %d host %d rc=%d\n",cpu,cpu,rc);
+        // Linux applies nice per thread. Keep the pinned runners on the
+        // fair scheduler, with extra weight against background compiler
+        // work during guest IPIs. Leave the IRQ/audio RT classes alone.
+        int slice_rc=-1;
+        int prio=rc ? -1 : runner_priority(&slice_rc);
+        fprintf(stderr,"[AFFINITY] vCPU %d host %d rc=%d priority_rc=%d slice_rc=%d\n",cpu,cpu,rc,prio,slice_rc);
     } else if (!cpu) fprintf(stderr,"[AFFINITY] skipped (host_cpus < vcpus)\n");
     EngineCtx *c = ctx_for_cpu(cpu);
 
@@ -2527,6 +2598,7 @@ int main(int argc, char **argv) {
         if (__atomic_load_n(&g_vcpu_th_ready[j], __ATOMIC_ACQUIRE)) pthread_join(g_vcpu_th[j], NULL);
     tr_aot_flush();
     cache_stats();
+    bm_msi_dump();
     bm_svga3_pt_dump_stats();
     bm_uhci_dump_stats();
     bm_ahci_pt_dump_stats();

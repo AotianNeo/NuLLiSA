@@ -844,6 +844,16 @@ bool aot_lookup(AotCache *c, const AotKey *key, AotBlockView *out_view) {
     return false;
 }
 
+bool aot_t1_room(const AotCache *c, uint32_t words, uint16_t maps, uint16_t relocs) {
+    // Records are immutable and the arena only grows, including across saves.
+    // Readers need a size hint, not publication of the record contents.
+    if (!c)
+        return false;
+    size_t used = __atomic_load_n(&c->staged_bytes, __ATOMIC_RELAXED);
+    return used < c->max_bytes &&
+           aot_record_disk_size(words, maps, relocs, 0) <= c->max_bytes - used;
+}
+
 bool aot_record(AotCache *c, const AotBlockView *view) {
     if (!c || !view || !view->code || view->code_words == 0 ||
         view->reloc_count > AOT_MAX_RELOCS_PER_BLOCK ||
@@ -881,7 +891,8 @@ bool aot_record(AotCache *c, const AotBlockView *view) {
             return false;
         }
     } else {
-        if (c->staged_bytes + rec_sz > c->max_bytes) {
+        size_t used = __atomic_load_n(&c->staged_bytes, __ATOMIC_RELAXED);
+        if (used >= c->max_bytes || rec_sz > c->max_bytes - used) {
             pthread_mutex_unlock(&c->lock);
             return false;
         }
@@ -942,7 +953,9 @@ bool aot_record(AotCache *c, const AotBlockView *view) {
     __atomic_store_n(&st->slots[h].rec, hdr, __ATOMIC_RELEASE);
 
     __atomic_store_n(&c->stage_count, c->stage_count + 1U, __ATOMIC_RELEASE);
-    c->staged_bytes += rec_sz;
+    __atomic_store_n(&c->staged_bytes,
+                     __atomic_load_n(&c->staged_bytes, __ATOMIC_RELAXED) + rec_sz,
+                     __ATOMIC_RELAXED);
     if (is_pinned) {
         c->stage_pinned_count++;
         c->staged_pinned_bytes += rec_sz;

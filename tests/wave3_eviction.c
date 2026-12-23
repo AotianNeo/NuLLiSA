@@ -79,7 +79,7 @@ static void test_shift(void) {
 }
 
 static void test_retire(void) {
-    const u32 n = 195000, base = 3 * P0_BLOCKS_PER_SLOT;
+    const u32 n = 195000, base = engine_p0_first(3);
     for (u32 i=0;i<n;i++) {
         HostBlock *b = &hblocks[base+i];
         b->rip = 4096ULL * (i+1);
@@ -223,6 +223,14 @@ int main(void) {
     test_shift();
     test_view_slices();
     test_retire();
+    for (u32 slot=0;slot<P0_SLOTS;slot++) {
+        u32 b=engine_p0_first(slot),w=engine_p0_slot_word_base(slot);
+        assert(engine_p0_block_slot(b)==slot && engine_p0_block_slot(engine_p0_first(slot+1)-1)==slot);
+        assert(engine_p0_slot_of_word(w)==slot && engine_p0_slot_of_word(w+engine_p0_words(slot)-1)==slot);
+        assert(b+engine_p0_capacity(slot)==engine_p0_first(slot+1));
+    }
+    assert(engine_p0_first(P0_SLOTS)==BLOCKS_MAX && engine_p0_map_base(P0_SLOTS)==PCMAP_ENTRIES);
+    assert(engine_p0_slot_of_word(CC_T2_WORD0)==-1 && engine_p0_slot_of_word(CC_SIZE/4)==-1);
     test_kernel_frontier();
     p0_ring_evictions=0;
     pthread_t th[8];

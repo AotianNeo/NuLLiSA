@@ -306,6 +306,8 @@ bool aot_materialize(AotCache *cache,
                      AotResolveTargetFn resolve_target,
                      void *resolve_ctx);
 
+// Advisory only. The writer rechecks the exact budget under the cache lock.
+bool     aot_t1_room(const AotCache *cache, uint32_t words, uint16_t maps, uint16_t relocs);
 bool     aot_record(AotCache *cache, const AotBlockView *view);
 void     aot_note_eager_links(AotCache *cache, uint64_t count);
 AotStats aot_get_stats(const AotCache *cache);

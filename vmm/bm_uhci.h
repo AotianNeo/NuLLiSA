@@ -17,6 +17,7 @@ bool bm_uhci_io_hit(uint16_t port);
 uint32_t bm_uhci_io_read(uint16_t port, int size);
 void bm_uhci_io_write(uint16_t port, int size, uint32_t val);
 
+void bm_uhci_seed_abs(uint16_t x, uint16_t y);
 bool bm_uhci_mouse_abs(uint8_t buttons, uint16_t x, uint16_t y, int8_t wheel);
 void bm_uhci_poll(void);
 bool bm_uhci_irq_pending(void);

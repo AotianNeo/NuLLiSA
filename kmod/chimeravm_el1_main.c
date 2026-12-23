@@ -28,6 +28,7 @@
 #include <linux/atomic.h>
 #include <linux/jiffies.h>
 #include <linux/sched.h>
+#include <linux/hrtimer.h>
 #include <linux/sched/signal.h>
 #include <linux/memblock.h>
 #include <linux/version.h>
@@ -37,6 +38,7 @@
 #include <asm/cputype.h>
 #include <asm/sysreg.h>
 #include "chimeravm_el1.h"
+#include "bm_svga_port.h"
 
 /* Must match vendor_hh/CEngine/include/engine_abi.h */
 #define CH_PRIV_VA      0xF00000000000ULL
@@ -45,7 +47,7 @@
 #include "bm_ram_map.h"
 extern struct cma *chimera_private_cma;
 static unsigned int requested_mb;
-static int __init guest_size_arg(char *arg)
+static int __init __maybe_unused guest_size_arg(char *arg)
 {
     return !kstrtouint(arg, 10, &requested_mb);
 }
@@ -164,6 +166,7 @@ struct chimera_irq_slot {
     u8 bus, dev, fn;
     int irq;
     struct pci_dev *pdev;
+    void __iomem * __rcu fast_bar0;
     void __iomem *svga_bar0; /* BAR0 MMIO slice for SVGA3 IRQ_STATUS (0x148) W1C */
     atomic_t count;
     atomic_t status_latch;
@@ -171,11 +174,17 @@ struct chimera_irq_slot {
     wait_queue_head_t wq;
 };
 
-static DEFINE_SPINLOCK(runner_lock);
+// Each translation miss drops and republishes its task. Keep unrelated
+// vCPUs from bouncing the same lock and task-pointer cache line.
+struct chimera_runner {
+    spinlock_t lock;
+    struct task_struct *task;
+} ____cacheline_aligned_in_smp;
 struct chimera_dev {
-    struct task_struct *runner[CHIMERA_MAX_VCPUS];
+    struct chimera_runner runner[CHIMERA_MAX_VCPUS];
     wait_queue_head_t vcpu_wq[CHIMERA_MAX_VCPUS];
     atomic64_t vcpu_wake_seq[CHIMERA_MAX_VCPUS];
+    u32 hlt_poll_ns[CHIMERA_MAX_VCPUS];
     struct page *ram_page;
     struct page *priv_page, *priv_upper;
     phys_addr_t priv_upper_pa;
@@ -480,16 +489,10 @@ static struct chimera_hlt_fast *hlt_ctrl(struct chimera_dev *d)
     return (void *)((u8 *)d->priv_va + CH_OFF_MON_DATA + CHIMERA_HLT_FAST_OFF);
 }
 
-static void wake_cpu_slot(struct chimera_dev *d, unsigned int cpu)
-{
-    atomic64_inc(&d->vcpu_wake_seq[cpu]);
-    wake_up_interruptible(&d->vcpu_wq[cpu]);
-}
-
 static bool hlt_work(struct chimera_dev *d, struct chimera_irq_fast *q,
                      struct chimera_hlt_fast *h, u8 *ctx, u32 cpu)
 {
-    return !READ_ONCE(d->ready) || signal_pending(current) ||
+    return !READ_ONCE(d->ready) || signal_pending(current) || smp_load_acquire(&h->park_req) ||
         smp_load_acquire((u32 *)(ctx + CH_CTX_OFF_STOP_REQ)) ||
         ((smp_load_acquire(&q->need_el0_mask) | smp_load_acquire(&h->force_el0_mask)) & BIT(cpu)) ||
         (!cpu && (!READ_ONCE(h->bsp_allow_kern_hlt) || smp_load_acquire(&q->force_el0)));
@@ -516,41 +519,53 @@ static void spill_monitor_fp(struct chimera_dev *d, struct ch_cpu_save *cs)
     }
 }
 
-/* A target outside RUN may be asleep on an EL0 condition variable.
- * Validate the whole batch before waking anyone. Pin tasks across unlock. */
-static bool fast_ipi(struct chimera_dev *d, struct chimera_irq_fast *q, u32 cpu, u64 mask)
+/* Return the subset that still needs the userspace wake path. A runner
+ * may be in HLT, between monitor entries or executing translated code.
+ * Publish the IRR before either wake. Never send an SGI under a slot lock. */
+static u32 kick_runners(struct chimera_dev *d, u32 mask)
 {
     struct task_struct *tasks[CHIMERA_MAX_VCPUS] = {};
     struct chimera_hlt_fast *h = hlt_ctrl(d);
-    mask &= ~BIT_ULL(cpu);
-    spin_lock(&runner_lock);
-    for (int i = 0; i < CHIMERA_MAX_VCPUS; i++)
-        if ((mask & BIT(i)) && !d->runner[i]) {
-            spin_unlock(&runner_lock);
-            return false;
-        }
-    for (int i = 0; i < CHIMERA_MAX_VCPUS; i++) {
-        u8 *ctx = (u8 *)d->priv_va + CH_OFF_CTX + i * CH_CTX_SLOT;
+    u32 missing = mask;
+
+    // A virtual SGI can take a host exit. Announce the whole batch
+    // before issuing any SGI, so a busy first target cannot delay the
+    // wake sequence of later targets. Include fallback and park races.
+    for (int i = 0; i < CHIMERA_MAX_VCPUS; ++i)
+        if (mask & BIT(i)) atomic64_inc(&d->vcpu_wake_seq[i]);
+    // Pairs with prepare_to_wait's state barrier before the final
+    // sequence/IRR check. Never skip the increment on an empty queue.
+    smp_mb();
+    for (int i = 0; i < CHIMERA_MAX_VCPUS; ++i)
+        if ((mask & BIT(i)) && waitqueue_active(&d->vcpu_wq[i]))
+            wake_up_interruptible(&d->vcpu_wq[i]);
+    for (int i = 0; i < CHIMERA_MAX_VCPUS; ++i) {
         if (!(mask & BIT(i))) continue;
-        if (!READ_ONCE(h->enabled) || smp_load_acquire(&h->park_req) ||
-            !smp_load_acquire((u32 *)(ctx + CH_HALTED))) {
-            atomic_or(BIT(i), (atomic_t *)&q->need_el0_mask);
-            tasks[i] = d->runner[i];
+        spin_lock(&d->runner[i].lock);
+        if (d->runner[i].task && READ_ONCE(d->ready) &&
+            smp_load_acquire(&h->magic) == CHIMERA_HLT_FAST_MAGIC &&
+            READ_ONCE(h->enabled) && !smp_load_acquire(&h->park_req)) {
+            tasks[i] = d->runner[i].task;
             get_task_struct(tasks[i]);
+            missing &= ~BIT(i);
         }
+        spin_unlock(&d->runner[i].lock);
     }
-    spin_unlock(&runner_lock);
-    for (int i = 0; i < CHIMERA_MAX_VCPUS; i++) {
+    for (int i = 0; i < CHIMERA_MAX_VCPUS; ++i) {
         if (!(mask & BIT(i))) continue;
-        atomic64_inc((atomic64_t *)&h->direct_kick_wake_cnt);
-        wake_cpu_slot(d, i);
         if (tasks[i]) {
-            /* signal_wake_up kicks a remote running task via kick_process. */
-            send_sig(SIGUSR1, tasks[i], 0);
+            atomic64_inc((atomic64_t *)&h->direct_kick_wake_cnt);
+            kick_process(tasks[i]);
             put_task_struct(tasks[i]);
         }
     }
-    return true;
+    return missing;
+}
+
+static bool fast_ipi(struct chimera_dev *d, struct chimera_irq_fast *q, u32 cpu, u64 mask)
+{
+    (void)q;
+    return !kick_runners(d, (u32)mask & ~BIT(cpu));
 }
 
 static bool fast_call(struct chimera_dev *d, struct chimera_irq_fast *q,
@@ -562,6 +577,34 @@ static bool fast_call(struct chimera_dev *d, struct chimera_irq_fast *q,
     if (!READ_ONCE(d->ready) || signal_pending(current) ||
         smp_load_acquire(&t->magic) != CH_TABLE_MAGIC) return false;
     switch (code) {
+    case CH_HC_PORT: {
+        BmSvgaSelector *s = (void *)((u8 *)d->priv_va + CH_OFF_MON_DATA + BM_SELECTOR_OFF);
+        u32 idx;
+        if (key != BM_SELECTOR_PORT + 1 || a[1] != 4 || a[2] ||
+            cpu >= BM_SELECTOR_CPUS || smp_load_acquire(&s->enabled) != BM_SELECTOR_MAGIC ||
+            !READ_ONCE(s->slot[cpu].pending)) return false;
+        idx = READ_ONCE(s->slot[cpu].index);
+        // SVGA3 uses direct MMIO offsets. Never issue a physical INDEX
+        // write or read a guest-virtualized register through this path.
+        switch (idx) {
+        case 1: case 4: case 5: case 15: case 16: case 21:
+        case 31: case 43: case 44: case 50: case 51: case 55: case 56: case 57: case 81:
+            break;
+        default: return false;
+        }
+        rcu_read_lock();
+        for (unsigned int i = 0; i < ARRAY_SIZE(d->irq_slots); ++i) {
+            void __iomem *bar = rcu_dereference(d->irq_slots[i].fast_bar0);
+            if (!bar) continue;
+            r[0] = readl(bar + idx * 4);
+            WRITE_ONCE(s->slot[cpu].pending, 0);
+            s->slot[cpu].bar_reads++;
+            rcu_read_unlock();
+            return true;
+        }
+        rcu_read_unlock();
+        return false;
+    }
     case CH_HC_IPI:
         if (READ_ONCE(a[1]) || !fast_ipi(d, q, cpu, READ_ONCE(a[0]))) return false;
         t->stat[cpu].ipi++;
@@ -620,6 +663,9 @@ static bool handle_hlt(struct chimera_dev *d, struct ch_cpu_save *cs,
                 h->bsp_local++;
                 break;
             }
+    // Anchor the host sleep at the point where the remaining time is
+    // measured. Spilling FP or being preempted must not restart that wait.
+    begin = ktime_get_ns();
     now = arch_timer_read_cntvct_el0();
     deadline = READ_ONCE(*(u64 *)(ctx + CH_CTX_OFF_REQ_A1));
     us = cpu ? READ_ONCE(h->ap_max_hlt_us) : READ_ONCE(h->bsp_max_hlt_us);
@@ -636,14 +682,45 @@ static bool handle_hlt(struct chimera_dev *d, struct ch_cpu_save *cs,
         ns = deadline <= now ? 0 : min_t(u64, ns,
              mul_u64_u32_div(min_t(u64, deadline - now, (u64)freq * 5), NSEC_PER_SEC, freq));
     if (ns) {
-        spill_monitor_fp(d, cs);
-        kernel_neon_end();
+        DEFINE_WAIT(wait);
+        ktime_t expires = ns_to_ktime(begin + ns);
+        u32 budget = READ_ONCE(d->hlt_poll_ns[cpu]) ?: 8000;
+        u64 poll_end = begin + min_t(u64, ns, budget);
+
         seq = atomic64_read(&d->vcpu_wake_seq[cpu]);
         smp_mb();
-        begin = ktime_get_ns();
-        wait_event_interruptible_hrtimeout(d->vcpu_wq[cpu],
-            atomic64_read(&d->vcpu_wake_seq[cpu]) != seq ||
-            hlt_work(d,q,h,ctx,cpu) || hlt_irq(ctx), ns_to_ktime(ns));
+        spill_monitor_fp(d, cs);
+        kernel_neon_end();
+        // With Linux IRQs and preemption enabled, absorb very short
+        // idle gaps without a sleep/wake context switch. A reschedule,
+        // new work or an interrupt always takes priority.
+        while (!need_resched() && ktime_get_ns() < poll_end &&
+               atomic64_read(&d->vcpu_wake_seq[cpu]) == seq &&
+               !hlt_work(d,q,h,ctx,cpu) && !hlt_irq(ctx))
+            cpu_relax();
+        if (atomic64_read(&d->vcpu_wake_seq[cpu]) == seq &&
+            !hlt_work(d,q,h,ctx,cpu) && !hlt_irq(ctx) &&
+            ktime_before(ktime_get(), expires)) {
+            for (;;) {
+                ktime_t at;
+                prepare_to_wait(&d->vcpu_wq[cpu], &wait, TASK_INTERRUPTIBLE);
+                at = ktime_get();
+                if (atomic64_read(&d->vcpu_wake_seq[cpu]) != seq ||
+                    hlt_work(d,q,h,ctx,cpu) || hlt_irq(ctx) ||
+                    !ktime_before(at, expires))
+                    break;
+                if (!schedule_hrtimeout_range(&expires, 0, HRTIMER_MODE_ABS))
+                    break;
+            }
+            finish_wait(&d->vcpu_wq[cpu], &wait);
+        }
+        // Track short wake bursts independently on each CPU. Avoid
+        // extending the busy wait for repeated long idle intervals.
+        u64 elapsed = ktime_get_ns() - begin;
+        if (elapsed <= 256000 && elapsed >= budget / 2 && budget < 128000)
+            WRITE_ONCE(d->hlt_poll_ns[cpu], budget * 2);
+        else if (elapsed > 1000000 && budget > 8000)
+            WRITE_ONCE(d->hlt_poll_ns[cpu], budget / 2);
         kernel_neon_begin();
         h->total_sleep_us[cpu] += (ktime_get_ns() - begin) / NSEC_PER_USEC;
     }
@@ -715,6 +792,10 @@ static void chimera_irq_slot_free(struct chimera_irq_slot *sl, bool quiesce_disp
         return;
 
     WRITE_ONCE(sl->active, false);
+    if (sl->is_svga3) {
+        RCU_INIT_POINTER(sl->fast_bar0, NULL);
+        synchronize_rcu();
+    }
     wake_up_interruptible_all(&sl->wq);
     if (sl->is_svga3 && sl->svga_bar0 && sl->pdev && !sl->pdev->driver)
         chimera_svga3_quiesce_mmio(sl->pdev, sl->svga_bar0, quiesce_display);
@@ -938,6 +1019,8 @@ static long chimera_ioc_irq_ctl(struct chimera_dev *d, unsigned long arg)
             mutex_unlock(&d->lock);
             return ret;
         }
+        if (sl->is_svga3)
+            rcu_assign_pointer(sl->fast_bar0, sl->svga_bar0);
         if (sl->exclusive_intx)
             pci_intx(pdev, 1);
         if (num_online_cpus() >= 5 && (sl->exclusive_intx || sl->host_msi || is_svga3)) {
@@ -1388,13 +1471,7 @@ static long chimera_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
         u32 mask;
         if (copy_from_user(&mask, (void __user *)arg, sizeof(mask)))
             return -EFAULT;
-        for (int i = 0; i < CHIMERA_MAX_VCPUS; i++) {
-            if (!(mask & BIT(i))) continue;
-            if (READ_ONCE(d->ready) && READ_ONCE(hlt_ctrl(d)->magic) == CHIMERA_HLT_FAST_MAGIC)
-                atomic64_inc((atomic64_t *)&hlt_ctrl(d)->direct_kick_wake_cnt);
-            wake_cpu_slot(d, i);
-        }
-        return 0;
+        return kick_runners(d, mask) ? -EAGAIN : 0;
     }
     case CHIMERA_IOC_GET_INFO: {
         struct chimera_info info = {
@@ -1510,9 +1587,9 @@ static long chimera_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
          * cond_resched(), avoiding 1,024 B NEON spill/fill + kernel_neon_end/begin
          * thrashing on every skipped HC_IRQ!
          */
-        spin_lock(&runner_lock);
-        d->runner[r.cpu_id] = current;
-        spin_unlock(&runner_lock);
+        spin_lock(&d->runner[r.cpu_id].lock);
+        d->runner[r.cpu_id].task = current;
+        spin_unlock(&d->runner[r.cpu_id].lock);
         kernel_neon_begin();
         for (;;) {
             local_irq_save(flags);
@@ -1567,7 +1644,7 @@ static long chimera_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
                 u64 req_a0 = READ_ONCE(*(u64 *)(ctx_k + CH_CTX_OFF_REQ_A0));
                 u32 stop_req = smp_load_acquire((u32 *)(ctx_k + CH_CTX_OFF_STOP_REQ));
                 u32 irq_line = smp_load_acquire((u32 *)(ctx_k + CH_CTX_OFF_IRQ_LINE));
-                u32 force_el0 = smp_load_acquire(&irqf->force_el0);
+                u32 force_el0 = !r.cpu_id && smp_load_acquire(&irqf->force_el0);
                 u32 need_mask = smp_load_acquire(&irqf->need_el0_mask);
                 bool can_skip = true;
 
@@ -1576,7 +1653,9 @@ static long chimera_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
                 else if (max_r > CH_IRQ_FAST_MAX_RETRIES)
                     max_r = CH_IRQ_FAST_MAX_RETRIES;
 
-                if (retries >= max_r || signal_pending(current) || req_a0 != 0 ||
+                if ((retries >= max_r && !hlt_irq(ctx_k)) || signal_pending(current) || req_a0 != 0 ||
+                    !READ_ONCE(d->ready) || smp_load_acquire(&hlt_ctrl(d)->park_req) ||
+                    (smp_load_acquire(&hlt_ctrl(d)->force_el0_mask) & BIT(r.cpu_id)) ||
                     stop_req != 0 || irq_line != 0 || force_el0 != 0 ||
                     (need_mask & (1U << r.cpu_id)) != 0) {
                     can_skip = false;
@@ -1605,9 +1684,9 @@ static long chimera_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
         spill_monitor_fp(d, cs);
         kernel_neon_end();
 
-        spin_lock(&runner_lock);
-        d->runner[r.cpu_id] = NULL;
-        spin_unlock(&runner_lock);
+        spin_lock(&d->runner[r.cpu_id].lock);
+        d->runner[r.cpu_id].task = NULL;
+        spin_unlock(&d->runner[r.cpu_id].lock);
         r.exit_code = exit_code;
         if (copy_to_user((void __user *)arg, &r, sizeof(r)))
             return -EFAULT;
@@ -1767,6 +1846,7 @@ static int __init chimera_init(void)
         return -ENOMEM;
     for (int i = 0; i < CHIMERA_MAX_VCPUS; i++) {
         init_waitqueue_head(&g_dev->vcpu_wq[i]);
+        spin_lock_init(&g_dev->runner[i].lock);
         atomic64_set(&g_dev->vcpu_wake_seq[i], 0);
     }
     mutex_init(&g_dev->lock);

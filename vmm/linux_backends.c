@@ -1700,6 +1700,15 @@ static void *input_thread(void *arg) {
     fprintf(stderr, "[INPUT] opened %d evdev device(s)\n", nfd);
     uint8_t btns = 0, mod_ctrl = 0, mod_alt = 0;
     uint16_t g_abs_x = 16384, g_abs_y = 16384;
+    // Seed the tablet from EVIOCGABS before any motion event arrives.
+    for (int i = 0; i < nfd; ++i) {
+        const struct evdev_slot *sl = &slots[i];
+        if (!sl->has_abs) continue;
+        g_abs_x = tablet_axis(sl->cur_x, sl->abs_min_x, sl->abs_max_x);
+        g_abs_y = tablet_axis(sl->cur_y, sl->abs_min_y, sl->abs_max_y);
+        bm_uhci_seed_abs(g_abs_x, g_abs_y);
+        break;
+    }
     bool shift_down = false;
     int dbg_ev = 0, dbg_btn = 0, dbg_cad = 0;
     pfds[nfd] = (struct pollfd){ .fd = input_event_fd, .events = POLLIN };

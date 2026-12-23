@@ -34,8 +34,10 @@ static uint64_t clock_us(void){return 1;}
 #define record_max(a,b) ((void)0)
 static bool poll_irq_locked(void){return false;}
 static void svga_notify_irq(void){}
+#include "bm_svga_port.h"
+static BmSvgaState dev, *svga_state=&dev;
 '''
-for path,name in [(k,'hlt_irq'),(e,'ack'),(e,'queue'),(e,'read_reg'),(s,'latch_irq_locked'),(s,'read_irq_status')]:
+for path,name in [(k,'hlt_irq'),(e,'ack'),(e,'queue'),(e,'read_reg'),(s,'guest_irq_enter'),(s,'guest_irq_leave'),(s,'latch_irq_locked'),(s,'read_irq_status')]:
     code+=fn(path,name)+'\n'
 code+='''
 int main(void){

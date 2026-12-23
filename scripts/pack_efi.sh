@@ -230,7 +230,7 @@ sync_if_changed() {
     fi
 }
 sync_if_changed /ws/kmod/Kbuild.builtin drivers/misc/chimeravm/Makefile
-for kmod_file in bm_ram_map.h chimera_limits.h chimeravm_el1.h chimeravm_el1_main.c chimeravm_tramp.S; do
+for kmod_file in bm_svga_port.h bm_ram_map.h chimera_limits.h chimeravm_el1.h chimeravm_el1_main.c chimeravm_tramp.S; do
     sync_if_changed "/ws/kmod/${kmod_file}" "drivers/misc/chimeravm/${kmod_file}"
 done
 # Migrate the original unconditional built-in to a named configuration.

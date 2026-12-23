@@ -172,6 +172,7 @@ struct chimera_irq_fast {
 #define CH_CTX_OFF_REQ_R1 392ULL
 #define CH_CTX_OFF_APIC_IRR 4968ULL
 #define CH_CTX_OFF_HOST_IRR 5064ULL
+#define CH_HC_PORT 7
 #define CH_HC_RDMSR 8
 #define CH_HC_CPUID 10
 #define CH_HC_YIELD 20

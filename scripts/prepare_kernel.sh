@@ -50,7 +50,7 @@ sync_if_changed() {
 }
 
 sync_if_changed "$WS/kmod/Kbuild.builtin" drivers/misc/chimeravm/Makefile
-for f in bm_ram_map.h chimera_limits.h chimeravm_el1.h chimeravm_el1_main.c chimeravm_tramp.S; do
+for f in bm_svga_port.h bm_ram_map.h chimera_limits.h chimeravm_el1.h chimeravm_el1_main.c chimeravm_tramp.S; do
   sync_if_changed "$WS/kmod/$f" "drivers/misc/chimeravm/$f"
 done
 

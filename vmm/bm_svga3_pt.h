@@ -1,6 +1,10 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include "../kmod/bm_svga_port.h"
+
+void bm_svga3_bind_selector(BmSvgaSelector *s);
+void bm_svga3_selector_cpu(unsigned cpu);
 
 /*
  * bm_svga3_pt.h — WHQL-clean SVGA2 (15ad:0405, SUBSYS_040515AD, REV_00) facade

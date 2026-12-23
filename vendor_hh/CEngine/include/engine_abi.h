@@ -90,14 +90,13 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define OFF_PCMAP2 (1692ULL << 20) // 128 MB (1692..1820 MB < 2048 MB PRIV_SIZE)
 #define CC_PART2_WORD ((OFF_CC2 - OFF_CC) / 4)
 
-// Part 0 4-slot chronological ring-generation layout + mid-cache 4 MiB Tier-2 islands:
-//   Slot 0: [0..61 MiB), Slot 1: [61..122 MiB), CC_T2: [122..126 MiB), Slot 2: [126..187 MiB), Slot 3: [187..248 MiB).
-//   Every slot word is within ±126 MiB of CC_T2 and ±126 MiB of OFF_STUBS / OFF_STUBS_HI.
+// Kernel code occupies the low half up to the T2 island. Three
+// rotating user slots share the high half. All targets stay within
+// branch reach of the existing T2 island and their nearest stub bank.
 #define P0_SLOTS 4U
-#define P0_SLOT_BYTES (61ULL << 20)
-#define P0_SLOT_WORDS ((uint32_t)(P0_SLOT_BYTES / 4ULL))
-#define P0_BLOCKS_PER_SLOT ((uint32_t)(BLOCKS_MAX / P0_SLOTS))
-#define P0_PCMAP_PER_SLOT ((uint32_t)((PCMAP_BYTES / sizeof(uint32_t)) / P0_SLOTS))
+#define P0_USER_WORDS (40U << 18)
+#define P0_USER_BLOCKS (192U << 10)
+#define P0_KERNEL_BLOCKS ((uint32_t)BLOCKS_MAX - 3U * P0_USER_BLOCKS)
 #define CC_T2_OFF (122ULL << 20)
 #define CC_T2_SIZE (4ULL << 20)
 #define CC_T2_WORDS ((uint32_t)(CC_T2_SIZE / 4ULL))
@@ -112,6 +111,28 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define OFF_SMC_LINES (1824ULL << 20)
 #define OFF_SMC_GATE (1856ULL << 20)
 #define OFF_SMC_STATS (OFF_SMC_GATE + 64)
+// Two words per physical page, 32 bytes per bit. Only the first 12 GiB
+// have this additional index. Higher GPAs retain the coarse fallback.
+// The table fits below the appliance DMA arena, outside the PC maps.
+#define OFF_SMC_FINE (1872ULL << 20)
+#define SMC_FINE_FRAMES (3U << 20)
+_Static_assert(OFF_SMC_FINE + SMC_FINE_FRAMES * 16ULL <= (1920ULL << 20), "SMC bitmap overlaps DMA");
+static inline uint64_t smc_half_mask(unsigned half, unsigned off, unsigned len) {
+    if (!len || off >= 4096 || len > 4096 - off) return ~0ULL;
+    unsigned lo = off >> 5, hi = (off + len - 1) >> 5, base = half * 64;
+    if (hi < base || lo >= base + 64) return 0;
+    return (~0ULL << (lo > base ? lo - base : 0)) &
+           (~0ULL >> (hi < base + 63 ? base + 63 - hi : 0));
+}
+static inline bool smc_fine_clear(const uint64_t *table, unsigned frame, unsigned writer,
+                                   unsigned off, unsigned len) {
+    if (frame >= SMC_FINE_FRAMES || writer >= 4096) return false;
+    const uint64_t *pair = table + 2U * frame;
+    uint64_t a = __atomic_load_n(pair, __ATOMIC_ACQUIRE);
+    uint64_t b = __atomic_load_n(pair + 1, __ATOMIC_ACQUIRE);
+    return ((writer < 2048 ? a : b) & (1ULL << ((writer >> 5) & 63))) &&
+           !(a & smc_half_mask(0,off,len)) && !(b & smc_half_mask(1,off,len));
+}
 static inline uint16_t smc_line_mask(unsigned off, unsigned len) {
     if (!len || off >= 4096 || len > 4096 - off) return 0xffff;
     return (uint16_t)((2u << ((off + len - 1) >> 8)) - (1u << (off >> 8)));
@@ -185,16 +206,32 @@ typedef struct {
 _Static_assert(sizeof(T2TrapMeta) == 64, "T2TrapMeta must be 64 bytes");
 
 static inline uint32_t engine_p0_slot_word_base(uint32_t slot) {
-    return slot < 2U ? slot * P0_SLOT_WORDS : (CC_T2_WORD0 + CC_T2_WORDS + (slot - 2U) * P0_SLOT_WORDS);
+    if (slot == P0_SLOTS) return CC_SIZE / 4;
+    return slot ? CC_T2_WORD0 + CC_T2_WORDS + (slot - 1U) * P0_USER_WORDS : 0;
+}
+static inline uint32_t engine_p0_words(uint32_t slot) {
+    return slot ? engine_p0_slot_word_base(slot+1) - engine_p0_slot_word_base(slot) : CC_T2_WORD0;
 }
 static inline int engine_p0_slot_of_word(uint32_t word) {
-    if (word < P0_SLOT_WORDS) return 0;
-    if (word < P0_SLOT_WORDS * 2U) return 1;
-    if (word >= CC_T2_WORD0 + CC_T2_WORDS && word < CC_T2_WORD0 + CC_T2_WORDS + P0_SLOT_WORDS) return 2;
-    if (word >= CC_T2_WORD0 + CC_T2_WORDS + P0_SLOT_WORDS && word < CC_T2_WORD0 + CC_T2_WORDS + P0_SLOT_WORDS * 2U) return 3;
-    return -1;
+    if (word < CC_T2_WORD0) return 0;
+    if (word < CC_T2_WORD0 + CC_T2_WORDS || word >= CC_SIZE / 4) return -1;
+    if (word < engine_p0_slot_word_base(2)) return 1;
+    return word < engine_p0_slot_word_base(3) ? 2 : 3;
 }
-_Static_assert(CC_T2_OFF + CC_T2_SIZE + 2ULL * P0_SLOT_BYTES <= CC_SIZE, "P0 ring slots + CC_T2 exceed CC_SIZE");
+static inline uint32_t engine_p0_first(uint32_t slot) {
+    return slot ? P0_KERNEL_BLOCKS + (slot - 1U) * P0_USER_BLOCKS : 0;
+}
+static inline uint32_t engine_p0_capacity(uint32_t slot) {
+    return slot ? P0_USER_BLOCKS : P0_KERNEL_BLOCKS;
+}
+static inline uint32_t engine_p0_block_slot(uint32_t idx) {
+    return idx < P0_KERNEL_BLOCKS ? 0 : 1 + (idx - P0_KERNEL_BLOCKS) / P0_USER_BLOCKS;
+}
+static inline uint32_t engine_p0_map_base(uint32_t slot) {
+    return engine_p0_first(slot) * (PCMAP_BYTES / sizeof(uint32_t) / BLOCKS_MAX);
+}
+_Static_assert(CC_T2_OFF + CC_T2_SIZE + 3ULL * P0_USER_WORDS * 4 <= CC_SIZE, "P0 slots exceed CC_SIZE");
+_Static_assert((PCMAP_BYTES / sizeof(uint32_t)) % BLOCKS_MAX == 0, "P0 map partition");
 _Static_assert(OFF_BLOCKS_T2 + 2ULL * T2_BLOCKS_MAX * 32ULL <= OFF_META_T2, "OFF_BLOCKS_T2 runs past OFF_META_T2");
 _Static_assert(OFF_META_T2 + 2ULL * T2_BLOCKS_MAX * sizeof(T2TrapMeta) <= OFF_PCMAP_T2, "OFF_META_T2 runs past OFF_PCMAP_T2");
 _Static_assert(OFF_PCMAP_T2 + 2ULL * T2_PCMAP_ENTRIES * 4ULL <= OFF_SMC_MAX, "OFF_PCMAP_T2 runs past OFF_SMC_MAX");

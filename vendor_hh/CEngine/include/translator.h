@@ -57,6 +57,7 @@ void tr_init(const TrConfig *config);
 #define TR_WALK_NXE      (1U << 3) // EFER.NXE == 1
 #define TR_WALK_AVX      (1U << 5) // Requesting vCPU has CR4.OSXSAVE and XCR0.SSE+YMM
 #define TR_WALK_FP_TRAP  (1U << 4) // (CR0 & (CR0_TS | CR0_EM)) != 0 (0xC)
+void tr_set_irq_context(bool active);
 void tr_set_walk_mode(uint32_t flags);
 
 // Translates x86 `rip` in the given view. `cr3` and `cpl` describe the view. With `single` the block is exactly one
@@ -91,6 +92,9 @@ void tr_hash_insert(int view, uint64_t rip, uint64_t arm);
 int tr_invalidate_frame(uint64_t gpa, uint32_t why);
 // Extended invalidation: len==0||len>=4096 full frame, 1..4095 exact byte range on frame, 0xFFFFFFFF single block (arg0=rip, why=key, arm_word=entry_word).
 int tr_invalidate_frame_ex(uint64_t arg0, uint32_t why, uint32_t len, uint32_t arm_word);
+// Called under the exclusive SMC gate and translator writer lock. Reject
+// a store touching its own running T1 block before changing the frame.
+bool tr_smc_around_writer(uint64_t gpa, uint32_t len, uint32_t entry, uint64_t writer);
 // Invalidates the blocks of one view at one x86 page (its mapping changed). unmoved: the page still maps the same frame.
 // keeper: this view holds the marks of a shared domain. Other views forget the domain's blocks here but do not kill them.
 int tr_invalidate_view_va(int view, uint64_t va, uint32_t why, bool unmoved, bool keeper);

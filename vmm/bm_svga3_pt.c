@@ -340,7 +340,9 @@ static uint32_t g_mob_cap = 0;
 static uint32_t g_mob_used = 0;
 static uint32_t g_mob_tomb = 0;
 static uint32_t g_cb_next_slot = 0;
-static uint64_t g_cb_active_mask = 0ULL;
+static BmSvgaState standalone;
+static BmSvgaState *svga_state = &standalone;
+#define g_cb_active_mask (svga_state->active)
 static CbTrack  g_cb_track[CB_SLOTS];
 
 /* Mapped host BARs (real SVGA3 BAR0 regs & BAR2 VRAM) */
@@ -361,6 +363,30 @@ static uint64_t g_bar2_len = 0;
 static _Atomic uint16_t g_io_base = BM_SVGA2_IO_BASE;
 static bool     g_io_probe = false;
 static _Atomic uint32_t g_svga_reg_idx = 0U;
+static BmSvgaSelector *selector;
+static _Thread_local unsigned selector_cpu = BM_SELECTOR_CPUS;
+_Static_assert(BM_SELECTOR_PORT == BM_SVGA2_IO_BASE, "default index port");
+
+static void publish_selector(void) {
+    if (selector)
+        __atomic_store_n(&selector->enabled, g_active && g_io_base == BM_SELECTOR_PORT ?
+                         BM_SELECTOR_MAGIC : 0U, __ATOMIC_RELEASE);
+}
+
+void bm_svga3_bind_selector(BmSvgaSelector *s) {
+    // Platform reset only, before starting the vCPUs.
+    if (selector == s) {
+        // Picker reset can leave the IRQ and VSYNC producers running.
+        memset(s->slot, 0, sizeof(s->slot));
+    } else {
+        *s = (BmSvgaSelector){.global = atomic_load(&g_svga_reg_idx), .state = *svga_state};
+        selector = s;
+        svga_state = &s->state;
+    }
+    publish_selector();
+}
+
+void bm_svga3_selector_cpu(unsigned cpu) { selector_cpu = cpu; }
 static uint32_t g_guest_svga_id = SVGA_ID_2;
 
 static _Atomic uint64_t g_bar1_gpa = BM_SVGA3_BAR2_GPA;
@@ -376,19 +402,19 @@ static bool     g_fifo_probe = false;
 static _Atomic bool g_warned_fifo_cmd;
 static _Atomic bool guest_cb_mode;
 /* Protected by g_cb_lock, including the physical idle observation. */
-static bool g_sync_pending;
+#define g_sync_pending (svga_state->sync_pending)
 static unsigned sync_inflight;
 static uint64_t g_sync_generation;
 
 static void mark_sync_locked(void) {
     ++g_sync_generation;
-    g_sync_pending = true;
+    __atomic_store_n(&g_sync_pending, true, __ATOMIC_RELEASE);
 }
 
 /* An idle sample that raced a new SYNC cannot acknowledge that SYNC. */
 static uint32_t accept_busy_locked(uint64_t generation, uint32_t busy) {
     if (sync_inflight || generation != g_sync_generation) return 1;
-    if (!busy) g_sync_pending = false;
+    if (!busy) __atomic_store_n(&g_sync_pending, false, __ATOMIC_RELEASE);
     return busy;
 }
 static _Thread_local uint64_t busy_wait_start_us, busy_last_cb_done;
@@ -407,10 +433,19 @@ static uint32_t g_fb_offset = 0U;
 static uint32_t g_guest_cmd_hi = 0U;
 static uint32_t g_guest_prepend_hi = 0U;
 static uint32_t g_guest_gmr_id = 0U;
-static uint32_t g_guest_irq_mask = 0U;
-/* Under g_cb_lock, track causes arriving between guest ISR read and W1C. */
-static uint32_t g_irq_sample, g_irq_reassert;
-static uint32_t g_irq_status_latch = 0U;
+#define g_guest_irq_mask (svga_state->mask)
+/* Under g_irq_lock, track causes arriving between guest ISR read and W1C. */
+#define g_irq_sample (svga_state->sample)
+#define g_irq_reassert (svga_state->reassert)
+#define g_irq_status_latch (svga_state->latch)
+
+static inline void guest_irq_enter(void) {
+    // Never hold this gate over a mutex acquisition, MMIO or notification.
+    while (!bm_irq_try(svga_state)) __asm__ volatile("yield");
+}
+static inline void guest_irq_leave(void) {
+    bm_irq_unlock(svga_state);
+}
 static bool g_guest_took_over = false;
 
 /* Immutable power-on SVGA3 capability/capacity registers cached at init */
@@ -418,7 +453,7 @@ static uint32_t g_hw_gb_mem_kb = 0U;
 
 /* IRQ forwarder thread */
 static pthread_t g_irq_th;
-static bool g_irq_th_run = false;
+#define g_irq_th_run (svga_state->forwarding)
 static bool g_irq_th_started = false;
 static bool g_irq_enabled = false;
 
@@ -1594,8 +1629,10 @@ static bool xlate_cmd_stream(uint8_t *buf, uint32_t len, uint32_t ctx_id,
 static bool latch_irq_locked(uint32_t bits) {
     if (!bits) return false;
     pthread_mutex_lock(&g_irq_lock);
+    guest_irq_enter();
     g_irq_reassert |= bits & g_irq_sample;
     uint32_t prev = __atomic_fetch_or(&g_irq_status_latch, bits, __ATOMIC_RELEASE);
+    guest_irq_leave();
     pthread_mutex_unlock(&g_irq_lock);
     return (bits & ~prev & __atomic_load_n(&g_guest_irq_mask, __ATOMIC_RELAXED)) != 0;
 }
@@ -1618,9 +1655,11 @@ static bool cb_only_mode(void) {
 }
 
 static void clear_vsync_locked(void) {
+    guest_irq_enter();
     g_irq_sample &= ~SVGA_IRQFLAG_HOST_VSYNC;
     g_irq_reassert &= ~SVGA_IRQFLAG_HOST_VSYNC;
     __atomic_fetch_and(&g_irq_status_latch, ~SVGA_IRQFLAG_HOST_VSYNC, __ATOMIC_RELEASE);
+    guest_irq_leave();
 }
 
 static uint64_t monotonic_ns(void) {
@@ -1771,6 +1810,17 @@ static bool fail_guest_cb_locked(uint64_t hdr_gpa, uint32_t flags, uint64_t id,
     return notify;
 }
 
+// g_cb_lock serializes slot selection and publication. Each active bit
+// covers the lifetime of its header, including deferred PT reclamation.
+static uint32_t next_cb_slot_locked(void) {
+    uint64_t free_mask = ~__atomic_load_n(&g_cb_active_mask, __ATOMIC_RELAXED);
+    if (!free_mask) return CB_SLOTS;
+    uint64_t tail = free_mask & (~0ULL << g_cb_next_slot);
+    uint32_t slot = __builtin_ctzll(tail ? tail : free_mask);
+    g_cb_next_slot = (slot + 1U) % CB_SLOTS;
+    return slot;
+}
+
 static bool alloc_cb_buf_locked(uint64_t alen, uint64_t *off_out);
 
 /* Submit an internal host-originated CB (never writes back to guest RAM).
@@ -1781,15 +1831,7 @@ static uint32_t submit_internal_cb_locked(uint32_t ctx_id, const void *cmd, uint
         return 0xFFFFFFFFU;
     bool notify = sync_completed_cbs_locked();
 
-    uint32_t slot = CB_SLOTS;
-    for (uint32_t i = 0; i < CB_SLOTS; i++) {
-        uint32_t cand = (g_cb_next_slot + i) % CB_SLOTS;
-        if (!g_cb_track[cand].active) {
-            slot = cand;
-            g_cb_next_slot = (cand + 1U) % CB_SLOTS;
-            break;
-        }
-    }
+    uint32_t slot = next_cb_slot_locked();
     if (slot == CB_SLOTS) {
         if (notify && notify_out) *notify_out = true;
         return 0xFFFFFFFFU;
@@ -1853,6 +1895,12 @@ static bool alloc_cb_buf_locked(uint64_t alen, uint64_t *off_out) {
 
     uint64_t active_mask = __atomic_load_n(&g_cb_active_mask, __ATOMIC_RELAXED);
     uint64_t cand = g_cb_buf_off;
+    if (!active_mask) {
+        if (cand < CB_BUF_AREA_OFF || cand > g_cb_buf_end - alen) cand = CB_BUF_AREA_OFF;
+        *off_out = cand;
+        g_cb_buf_off = cand + alen == g_cb_buf_end ? CB_BUF_AREA_OFF : cand + alen;
+        return true;
+    }
     bool wrapped = false;
     for (uint32_t iter = 0; iter < CB_SLOTS + 4U; iter++) {
         if (cand < CB_BUF_AREA_OFF || cand > g_cb_buf_end || alen > g_cb_buf_end - cand) {
@@ -1902,15 +1950,7 @@ static bool submit_guest_cb_locked(uint32_t reg_low_off, uint32_t val, uint32_t 
     SvgaCbHdr gh;
     memcpy(&gh, g_ram + hdr_gpa, sizeof(gh));
 
-    uint32_t slot = CB_SLOTS;
-    for (uint32_t i = 0; i < CB_SLOTS; i++) {
-        uint32_t cand = (g_cb_next_slot + i) % CB_SLOTS;
-        if (!g_cb_track[cand].active) {
-            slot = cand;
-            g_cb_next_slot = (cand + 1U) % CB_SLOTS;
-            break;
-        }
-    }
+    uint32_t slot = next_cb_slot_locked();
     if (slot == CB_SLOTS) {
         if (fail_guest_cb_locked(hdr_gpa, gh.flags, gh.id, ctx_id,
                                  SVGA_CB_STATUS_QUEUE_FULL, 0U, "slot-full"))
@@ -2061,6 +2101,7 @@ static bool submit_guest_cb_locked(uint32_t reg_low_off, uint32_t val, uint32_t 
     record_max(&hw_cmd_max_us,hw_start);
     g_cbs_submitted++;
     atomic_store_explicit(&guest_cb_mode, true, memory_order_release);
+    __atomic_store_n(&svga_state->cb_mode, 1U, __ATOMIC_RELEASE);
     g_guest_took_over = true;
 
     /* Fast synchronous completion check (VMware often completes CBs inline). */
@@ -2071,6 +2112,18 @@ static bool submit_guest_cb_locked(uint32_t reg_low_off, uint32_t val, uint32_t 
                 (unsigned long long)cb_seq, slot,
                 (unsigned long long)sh_hpa, (unsigned long long)scmd_hpa);
     }
+    return notify;
+}
+
+// Without an outstanding DMA header there is no status to copy before
+// latching the interrupt. The IRQ latch has its own serialization.
+static bool forward_irq(uint32_t causes) {
+    if (!__atomic_load_n(&g_cb_active_mask, __ATOMIC_ACQUIRE))
+        return latch_irq_locked(causes);
+    pthread_mutex_lock(&g_cb_lock);
+    bool notify = sync_completed_cbs_locked();
+    notify |= latch_irq_locked(causes);
+    pthread_mutex_unlock(&g_cb_lock);
     return notify;
 }
 
@@ -2096,10 +2149,7 @@ static void *irq_thread_fn(void *arg) {
             if (ctl.count != last_cnt || ctl.rsvd) {
                 last_cnt = ctl.count;
                 __atomic_fetch_add(&g_hw_irqs, 1ULL, __ATOMIC_RELAXED);
-                pthread_mutex_lock(&g_cb_lock);
-                bool notify = sync_completed_cbs_locked();
-                notify |= latch_irq_locked(ctl.rsvd);
-                pthread_mutex_unlock(&g_cb_lock);
+                bool notify = forward_irq(ctl.rsvd);
                 if (notify) svga_notify_irq();
                 if (SVGA_TRACE_COMMANDS && log_under_limit(&g_log_irq_th, 16U)) {
                     fprintf(stderr,
@@ -2198,7 +2248,7 @@ bool bm_svga3_pt_init(int dev_fd, uint8_t *ram, uint64_t ram_size, uint64_t ram_
     g_irq_sample = g_irq_reassert = 0;
     __atomic_store_n(&g_irq_status_latch, 0, __ATOMIC_RELEASE);
     g_guest_took_over = false;
-    g_sync_pending = false;
+    __atomic_store_n(&g_sync_pending, false, __ATOMIC_RELEASE);
     atomic_store(&guest_cb_mode,false);
     g_guest_cmd_hi = g_guest_prepend_hi = 0;
     g_cmd_reg = 7;
@@ -2276,6 +2326,13 @@ bool bm_svga3_pt_init(int dev_fd, uint8_t *ram, uint64_t ram_size, uint64_t ram_
     uint32_t caps2   = hw_r32(SVGA_REG_CAPS2);
 
     g_hw_gb_mem_kb = hw_r32(SVGA_REG_GBOBJECT_MEM_KB);
+    svga_state->guest_id = g_guest_svga_id;
+    svga_state->caps = caps;
+    svga_state->caps2 = caps2;
+    svga_state->gb_kb = g_hw_gb_mem_kb;
+    svga_state->fifo_size = BM_SVGA2_FIFO_SIZE;
+    svga_state->fifo_regs = SVGA_FIFO_NUM_REGS;
+    svga_state->fifo_command = svga_state->cb_mode = 0;
     hw_w32(SVGA_REG_IRQMASK, 0);
     if (caps & SVGA_CAP_PITCHLOCK) {
         hw_w32(SVGA_REG_PITCHLOCK, g_scr_w * 4U);
@@ -2341,11 +2398,13 @@ bool bm_svga3_pt_init(int dev_fd, uint8_t *ram, uint64_t ram_size, uint64_t ram_
             ctx_st, g_irq_enabled ? 1 : 0);
     start_vsync();
     atomic_store_explicit(&g_active, true, memory_order_release);
+    publish_selector();
     return true;
 }
 
 void bm_svga3_pt_shutdown(void) {
     if (!atomic_exchange(&g_active, false)) return;
+    publish_selector();
     bm_svga3_pt_suspend();
     if (g_irq_th_started) {
         __atomic_store_n(&g_irq_th_run, false, __ATOMIC_RELEASE);
@@ -2452,6 +2511,7 @@ void bm_svga3_pt_pci_write(uint8_t bus, uint8_t dev, uint8_t fn, uint32_t reg, i
             g_io_probe = true;
         } else {
             g_io_probe = false;
+            if (selector) __atomic_store_n(&selector->enabled, 0U, __ATOMIC_RELEASE);
             uint32_t p = next & ~0xFU;
             if (p >= BM_SVGA2_IO_BASE && p <= 0xFFF0U) {
                 g_io_base = (uint16_t)p;
@@ -2461,6 +2521,7 @@ void bm_svga3_pt_pci_write(uint8_t bus, uint8_t dev, uint8_t fn, uint32_t reg, i
                 rejected = true;
                 g_io_base = BM_SVGA2_IO_BASE;
             }
+            publish_selector();
         }
     } else if (aligned == 0x14) {
         if ((next & ~0xFU) == 0xFFFFFFF0U) {
@@ -2587,12 +2648,17 @@ static bool svga_reg_write_off(uint32_t off, int size, uint64_t val) {
         uint32_t req = v32;
         if (req >= SVGA_ID_0 && req <= SVGA_ID_2) g_guest_svga_id = req;
         else if (req >= SVGA_ID_3) g_guest_svga_id = SVGA_ID_2;
+        __atomic_store_n(&svga_state->guest_id, g_guest_svga_id, __ATOMIC_RELEASE);
         fprintf(stderr, "[SVGA3-PT] ID negotiate write=0x%08x -> guest_id=0x%08x (hw stays 0x%08x)\n",
                 req, g_guest_svga_id, SVGA_ID_3);
         return false;
     }
     case SVGA_REG_ENABLE:
-        if (!v32) { atomic_store(&guest_cb_mode,false); leaf_clear(&leaves); }
+        if (!v32) {
+            __atomic_store_n(&svga_state->cb_mode, 0U, __ATOMIC_RELEASE);
+            atomic_store(&guest_cb_mode,false);
+            leaf_clear(&leaves);
+        }
         if (v32) g_guest_took_over = true;
         mark_sync_locked();
         hw_w32(off, v32);
@@ -2601,7 +2667,13 @@ static bool svga_reg_write_off(uint32_t off, int size, uint64_t val) {
     case SVGA_REG_GBOBJECT_MEM_KB:
         return false; /* read-only */
     case SVGA_REG_SYNC:
+        // The guest FIFO is shadow memory. After entering command-buffer
+        // mode LOW is the hardware doorbell. With no tracked work or pending
+        // mode change there is nothing to kick, and a physical SYNC would
+        // make the guest DPC wait for an unrelated renderer round trip.
         if (!cb_only_mode()) mark_sync_locked();
+        else if (!g_sync_pending && !sync_inflight && !g_cb_active_mask)
+            return false;
         ++sync_inflight;
         pthread_mutex_unlock(&g_cb_lock);
         hw_w32(off, v32);
@@ -2693,9 +2765,11 @@ static uint32_t read_irq_status(void) {
     if (!__atomic_load_n(&g_irq_th_run, __ATOMIC_ACQUIRE))
         notify |= poll_irq_locked();
     pthread_mutex_lock(&g_irq_lock);
+    guest_irq_enter();
     uint32_t status = __atomic_load_n(&g_irq_status_latch, __ATOMIC_ACQUIRE);
     g_irq_sample = status;
     g_irq_reassert = 0;
+    guest_irq_leave();
     pthread_mutex_unlock(&g_irq_lock);
     if (notify) svga_notify_irq();
     record_max(&irq_read_max_us,start);
@@ -2708,7 +2782,9 @@ uint32_t bm_svga3_pt_io_read(uint16_t port, int size) {
         return size == 1 ? 0xFFU : (size == 2 ? 0xFFFFU : UINT32_MAX);
     atomic_fetch_add_explicit(&g_io_reads, 1, memory_order_relaxed);
     if (off == 8) return read_irq_status();
-    uint32_t idx = selected ? selected_idx : atomic_load_explicit(&g_svga_reg_idx, memory_order_acquire);
+    uint32_t idx = selector && selector_cpu < BM_SELECTOR_CPUS
+        ? bm_selector_get(selector, selector_cpu, off == 1)
+        : selected ? selected_idx : atomic_load_explicit(&g_svga_reg_idx, memory_order_acquire);
     if (off == 0) return idx;
     if (off != 1) return 0;
     selected = false;
@@ -2777,6 +2853,10 @@ void bm_svga3_pt_io_write(uint16_t port, int size, uint32_t val) {
     if (off >= BM_SVGA2_IO_SIZE || (size != 1 && size != 2 && size != 4)) return;
     atomic_fetch_add_explicit(&g_io_writes, 1, memory_order_relaxed);
     if (off == 0) {
+        if (selector && selector_cpu < BM_SELECTOR_CPUS) {
+            bm_selector_set(selector, selector_cpu, val);
+            return;
+        }
         selected_idx = val;
         selected = true;
         atomic_store_explicit(&g_svga_reg_idx, val, memory_order_release);
@@ -2784,7 +2864,9 @@ void bm_svga3_pt_io_write(uint16_t port, int size, uint32_t val) {
     }
     uint32_t reg = SVGA_REG_IRQ_STATUS;
     if (off == 1) {
-        uint32_t idx = selected ? selected_idx : atomic_load_explicit(&g_svga_reg_idx, memory_order_acquire);
+        uint32_t idx = selector && selector_cpu < BM_SELECTOR_CPUS
+            ? bm_selector_get(selector, selector_cpu, true)
+            : selected ? selected_idx : atomic_load_explicit(&g_svga_reg_idx, memory_order_acquire);
         selected = false;
         if (idx == SVGA_REG_CHIMERA_VSYNC_HZ_IDX) {
             static atomic_bool logged;
@@ -2799,20 +2881,26 @@ void bm_svga3_pt_io_write(uint16_t port, int size, uint32_t val) {
     } else if (off != 8) return;
     if (reg == SVGA_REG_IRQ_STATUS) {
         pthread_mutex_lock(&g_irq_lock);
+        guest_irq_enter();
         uint32_t again = g_irq_reassert & val;
         g_irq_sample &= ~val;
         g_irq_reassert &= ~val;
         __atomic_fetch_and(&g_irq_status_latch, ~val | again, __ATOMIC_ACQ_REL);
+        guest_irq_leave();
         pthread_mutex_unlock(&g_irq_lock);
         if (again & __atomic_load_n(&g_guest_irq_mask,__ATOMIC_ACQUIRE)) svga_notify_irq();
         return;
     }
+    // Cover header preparation as well as the actual doorbell. During
+    // this interval active may still be zero, or SYNC may drop the lock.
+    __atomic_fetch_add(&svga_state->writes_in_flight, 1U, __ATOMIC_ACQ_REL);
     uint64_t start=clock_us();
     pthread_mutex_lock(&g_cb_lock);
     record_max(&lock_wait_max_us,start);
     bool notify = svga_reg_write_off(reg, size, val);
     if (reg==SVGA_REG_CMD_LO || reg==SVGA_REG_PREPEND_LO) record_max(&cb_submit_max_us,start);
     pthread_mutex_unlock(&g_cb_lock);
+    __atomic_fetch_sub(&svga_state->writes_in_flight, 1U, __ATOMIC_RELEASE);
     if (notify) svga_notify_irq();
 }
 
@@ -2923,6 +3011,7 @@ static void mmio_write_locked(uint64_t gpa, int size, uint64_t val) {
             memcpy(&next_cmd, g_fifo + 8, 4);
             memcpy(&stop_cmd, g_fifo + 12, 4);
             if (next_cmd != stop_cmd && next_cmd >= min_cmd && next_cmd < max_cmd) {
+                __atomic_store_n(&svga_state->fifo_command, 1U, __ATOMIC_RELEASE);
                 g_warned_fifo_cmd = true;
                 fprintf(stderr, "[SVGA3-PT] WARN guest wrote legacy FIFO NEXT_CMD=0x%x != STOP=0x%x\n",
                         next_cmd, stop_cmd);
@@ -3056,6 +3145,21 @@ void bm_svga3_pt_dump_stats(void) {
         count++;
     }
     pthread_mutex_unlock(&g_cb_lock);
+    uint64_t writes = atomic_load(&g_io_writes);
+    if (selector)
+        for (unsigned i=0; i<BM_SELECTOR_CPUS; ++i)
+            writes += __atomic_load_n(&selector->slot[i].fast_writes, __ATOMIC_RELAXED);
+    if (selector) {
+        uint64_t reads=0, acks=0, busy=0, bar=0;
+        for (unsigned i=0; i<BM_SELECTOR_CPUS; ++i) {
+            reads += selector->slot[i].reads;
+            acks += selector->slot[i].acks;
+            busy += selector->slot[i].busy;
+            bar += selector->slot[i].bar_reads;
+        }
+        fprintf(stderr,"[SVGA-EL1] reads=%lu acks=%lu busy=%lu bar=%lu\n",
+                (unsigned long)reads,(unsigned long)acks,(unsigned long)busy,(unsigned long)bar);
+    }
     fprintf(stderr, "[SVGA3-PT] vsync_en=%u hz=%u virq=%llu\n", vsync_enabled(),
             atomic_load(&g_vsync_hz), (unsigned long long)atomic_load(&g_vsync_irqs));
     fprintf(stderr,
@@ -3063,8 +3167,9 @@ void bm_svga3_pt_dump_stats(void) {
             "b0=%llu/%llu b2=%llu/%llu cb=%llu/%llu/drop=%llu/preempt=%llu icb=%llu/%llu/%llu "
             "mob=%llu mobcb=%llu ot=%llu gmr=%llu pt=%llu pt_free=%u badppn=%llu hit=%llu miss=%llu evict=%llu irq=%llu st=0x%x/hw=0x%x/m=0x%x\n",
             (unsigned long long)cfg_reads, (unsigned long long)cfg_writes,
-            (unsigned long long)g_io_reads, (unsigned long long)g_io_writes,
-            g_svga_reg_idx, (unsigned)g_cmd_reg, (unsigned)g_io_base,
+            (unsigned long long)g_io_reads, (unsigned long long)writes,
+            selector ? __atomic_load_n(&selector->global, __ATOMIC_ACQUIRE) : atomic_load(&g_svga_reg_idx),
+            (unsigned)g_cmd_reg, (unsigned)g_io_base,
             (unsigned long long)g_bar1_gpa, (unsigned long long)g_fifo_gpa,
             (unsigned long long)g_bar0_reads, (unsigned long long)g_bar0_writes,
             (unsigned long long)bar2_reads, (unsigned long long)bar2_writes,

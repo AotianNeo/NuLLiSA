@@ -28,6 +28,7 @@ static uint8_t  g_irq_line = BM_UHCI_GSI;
 
 /* UHCI registers */
 static uint16_t g_usbcmd = 0;
+static uint16_t published_frame;
 static uint16_t published_status = 0x0020U;
 static uint16_t g_usbsts = 0x0020U; /* HCHalted */
 static uint16_t g_usbintr = 0;
@@ -59,6 +60,18 @@ typedef struct {
 static bool pure_move[64];
 static uint8_t last_buttons;
 static TabletRep g_rep_q[64];
+// Position is device state, independent of the USB address and configuration.
+static TabletRep tablet_state;
+static bool have_position;
+
+void bm_uhci_seed_abs(uint16_t x, uint16_t y) {
+    pthread_mutex_lock(&g_uhci_mu);
+    if (!have_position) {
+        tablet_state = (TabletRep){.x=x, .y=y};
+        have_position = true;
+    }
+    pthread_mutex_unlock(&g_uhci_mu);
+}
 static uint32_t  g_rep_h = 0, g_rep_t = 0;
 static uint64_t  g_tds_done = 0, g_reps_sent = 0, g_reps_pushed = 0;
 static uint64_t  g_io_r = 0, g_io_w = 0;
@@ -158,6 +171,9 @@ static inline void uhci_sync_shadows_locked(void) {
         else if ((g_usbsts & 0x0004U) && (g_usbintr & 0x0002U)) pend = true; /* RESUME */
     }
     bool run = rdy && ((g_usbcmd & 1U) != 0) && (g_flbase != 0);
+    if (run && !__atomic_load_n(&g_run_active, __ATOMIC_RELAXED))
+        __atomic_store_n(&g_last_frame_tick, bm_pc_cntvct(), __ATOMIC_RELEASE);
+    __atomic_store_n(&published_frame, g_frnum, __ATOMIC_RELEASE);
     __atomic_store_n(&published_status, g_usbsts, __ATOMIC_RELEASE);
     __atomic_store_n(&g_irq_pend, pend, __ATOMIC_RELEASE);
     __atomic_store_n(&g_run_active, run, __ATOMIC_RELEASE);
@@ -267,6 +283,12 @@ uint32_t bm_uhci_io_read(uint16_t port, int size) {
      * Completion stores precede the snapshot, which precedes IRQ assertion.
      * Writes, including W1C and EP1 rearming, stay serialized. */
     uint32_t status_port = (__atomic_load_n(&g_bar4, __ATOMIC_ACQUIRE) & ~31U) + 2;
+    if (port == status_port + 4 || port == status_port + 5) {
+        uint16_t frame = __atomic_load_n(&published_frame, __ATOMIC_ACQUIRE);
+        __atomic_fetch_add(&g_io_r, 1, __ATOMIC_RELAXED);
+        if (port == status_port + 5) return frame >> 8;
+        return size == 1 ? frame & 255U : frame;
+    }
     if (port == status_port || port == status_port + 1) {
         uint16_t sts = __atomic_load_n(&published_status, __ATOMIC_ACQUIRE);
         __atomic_fetch_add(&g_io_r, 1, __ATOMIC_RELAXED);
@@ -366,6 +388,9 @@ bool bm_uhci_mouse_abs(uint8_t buttons, uint16_t x, uint16_t y, int8_t wheel) {
     if (y > 32767) y = 32767;
     pthread_mutex_lock(&g_uhci_mu);
     if (!g_ready || g_dev_cfg == 0) goto out;
+    // Wheel is a delta. A control read or reconfiguration must not replay it.
+    tablet_state = (TabletRep){buttons & 7U, x, y, 0};
+    have_position = true;
     /* Coalesce consecutive pure-move reports to keep pointer latency near zero */
     uint32_t h = g_rep_h, t = g_rep_t;
     bool move = !wheel && buttons == last_buttons;
@@ -436,6 +461,17 @@ static void handle_setup(const uint8_t s[8]) {
         case 0x08: /* GET_CONFIGURATION */
             g_ep0_buf[0] = g_dev_cfg; g_ep0_len = 1; break;
         case 0x09: /* SET_CONFIGURATION */
+            // Report the physical absolute position once at enumeration.
+            // A stationary tablet otherwise stays invisible until first motion.
+            if (!wval) {
+                g_rep_h = g_rep_t = 0;
+            } else if (!g_dev_cfg && have_position && g_rep_h == g_rep_t) {
+                last_buttons = tablet_state.btns;
+                pure_move[g_rep_t] = !last_buttons;
+                g_rep_q[g_rep_t] = tablet_state;
+                g_rep_t = (g_rep_t + 1U) & 63U;
+                g_reps_pushed++;
+            }
             __atomic_store_n(&g_dev_cfg, (uint8_t)(wval & 0xFFU), __ATOMIC_RELEASE);
             g_ep1_toggle = 0;
             fprintf(stderr, "[UHCI] HID Tablet configured (addr=%u cfg=%u)\n", g_dev_addr, g_dev_cfg);
@@ -445,7 +481,12 @@ static void handle_setup(const uint8_t s[8]) {
     } else if ((bmrt & 0x60U) == 0x20U) { /* HID Class request */
         switch (breq) {
         case 0x01: /* GET_REPORT */
-            memset(g_ep0_buf, 0, 6);
+            g_ep0_buf[0] = tablet_state.btns;
+            g_ep0_buf[1] = (uint8_t)tablet_state.x;
+            g_ep0_buf[2] = tablet_state.x >> 8;
+            g_ep0_buf[3] = (uint8_t)tablet_state.y;
+            g_ep0_buf[4] = tablet_state.y >> 8;
+            g_ep0_buf[5] = 0;
             g_ep0_len = 6;
             break;
         case 0x02: /* GET_IDLE */
@@ -624,10 +665,9 @@ void bm_uhci_poll(void) {
     if (tick_ms == 0) tick_ms = 1;
     uint64_t now = bm_pc_cntvct();
     uint64_t last_fast = __atomic_load_n(&g_last_frame_tick, __ATOMIC_ACQUIRE);
-    if ((now - last_fast) < tick_ms &&
-        __atomic_load_n(&g_rep_h, __ATOMIC_ACQUIRE) == __atomic_load_n(&g_rep_t, __ATOMIC_ACQUIRE)) {
-        return;
-    }
+    // Input and W1C already try EP1 synchronously. A NAK or an unarmed
+    // TD must never manufacture frames or trigger a scan on every BSP exit.
+    if (now < last_fast || now - last_fast < tick_ms) return;
 
     pthread_mutex_lock(&g_uhci_mu);
     if (!g_ready || !(g_usbcmd & 1U) || g_flbase == 0) {
@@ -637,16 +677,17 @@ void bm_uhci_poll(void) {
     }
     now = bm_pc_cntvct();
     uint64_t elapsed = (now - g_last_frame_tick) / tick_ms;
-    if (elapsed == 0 && g_rep_h == g_rep_t) {
+    if (elapsed == 0) {
         pthread_mutex_unlock(&g_uhci_mu);
         return;
     }
-    if (elapsed == 0) elapsed = 1;
+    // Keep the fractional frame remainder even when the scan is capped.
+    __atomic_store_n(&g_last_frame_tick, g_last_frame_tick + elapsed * tick_ms, __ATOMIC_RELEASE);
     if (elapsed > 8) {
         g_frnum = (g_frnum + elapsed - 8) & 0x7ff;
         elapsed = 8;
     }
-    __atomic_store_n(&g_last_frame_tick, now, __ATOMIC_RELEASE);
+
 
     bool port1_en = (g_portsc[0] & 0x0004U) != 0;
     for (uint64_t step = 0; step < elapsed; step++) {
