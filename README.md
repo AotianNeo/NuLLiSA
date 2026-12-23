@@ -39,6 +39,16 @@ Boot it on **VMware Fusion (Apple Silicon)**, **Parallels Desktop**, **QEMU HVF/
 +-------------------------------------------------------------------+
 ```
 
+## Boot Picker
+
+<p align="center">
+  <img src="docs/boot-picker.png" alt="NuLLiSA Graphical UEFI Boot Picker" width="760" />
+</p>
+
+<p align="center">
+  <sub>Graphical UEFI boot picker with mouse &amp; keyboard navigation, live media rescan, NVRAM default selection (<code>Ctrl+Click</code>), auto-boot countdown, built-in EFI Shell, and outer UEFI handoff.</sub>
+</p>
+
 ## Capabilities
 
 - **Sub-10 MiB Self-Contained Image** — Single-copy hybrid ISO9660 + El Torito (`0xEF`) + Hybrid MBR (`0xEF`) + FAT16 ESP; write directly to USB or boot as virtual CD-ROM.
