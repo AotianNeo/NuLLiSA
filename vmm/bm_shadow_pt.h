@@ -29,7 +29,7 @@ typedef struct {
     MsiPost post;
     void (*notify)(void);
 } ShadowArgs;
-extern Shadow bm_nvme, bm_vmxnet3;
+extern Shadow bm_nvme, bm_vmxnet3, bm_xhci;
 bool shadow_start(Shadow *, ShadowArgs, unsigned, bool (*)(const struct chimera_pci_dev *));
 void shadow_stop(Shadow *);
 void shadow_dump(Shadow *);

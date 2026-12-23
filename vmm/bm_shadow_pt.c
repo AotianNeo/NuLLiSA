@@ -8,7 +8,7 @@ static int ctl(Shadow *s, unsigned op) {
 }
 static void *worker(void *arg) {
     Shadow *s = arg;
-    bm_pin_worker(s->slot == 3 ? 2 : 4);
+    bm_pin_worker(s->slot == 3 ? 2 : s->slot == 6 ? 4 : 5);
     struct chimera_irq_ctl c = s->irq;
     c.op = CHIMERA_IRQ_OP_WAIT;
     c.timeout_ms = 100;
@@ -29,7 +29,9 @@ static void *worker(void *arg) {
     }
     return NULL;
 }
-static const char *label(Shadow *s) { return s->slot == 3 ? "VMXNET3-PT" : "NVMe-PT"; }
+static const char *label(Shadow *s) {
+    return s->slot == 3 ? "VMXNET3-PT" : s->slot == 6 ? "NVMe-PT" : "xHCI-PT";
+}
 static void release(Shadow *s) {
     for (int i = 0; i < 2; i++)
         if (s->bar[i] && s->bar[i] != MAP_FAILED)
@@ -53,10 +55,11 @@ void shadow_stop(Shadow *s) {
     release(s);
 }
 bool shadow_start(Shadow *s, ShadowArgs a, unsigned slot, bool (*match)(const struct chimera_pci_dev *)) {
-    bool nic = slot == 3;
-    unsigned off = (nic ? 1990u : 1994u) << 20;
+    bool nic = slot == 3, xhci = slot == 7;
+    unsigned off = (nic ? 1990u : xhci ? 2002u : 1994u) << 20;
+    unsigned arena_sz = (nic ? 4u : 8u) << 20;
     struct chimera_pci_list list = {0};
-    if (a.bytes < off + ((nic ? 4u : 8u) << 20) || !a.pa || !a.upper ||
+    if (a.bytes < off + arena_sz || !a.pa || !a.upper ||
         ioctl(a.fd, CHIMERA_IOC_SCAN_PCI, &list))
         return false;
     for (unsigned j = 0; j < list.count && j < CHIMERA_MAX_PCI_DEVS; j++) {
@@ -64,7 +67,7 @@ bool shadow_start(Shadow *s, ShadowArgs a, unsigned slot, bool (*match)(const st
         if (!match(d))
             continue;
         bm_pci_pt_exclude_bdf(d->domain, d->bus, d->dev, d->fn);
-        if (d->bar[0].len < (nic ? 4096 : 8192) || (nic && d->bar[1].len < 4096))
+        if (d->bar[0].len < (nic || xhci ? 4096u : 8192u) || (nic && d->bar[1].len < 4096u))
             continue;
         s->slot = slot;
         s->fd = a.fd;
@@ -83,13 +86,17 @@ bool shadow_start(Shadow *s, ShadowArgs a, unsigned slot, bool (*match)(const st
                                         .fn = d->fn,
                                         .bar_idx = i,
                                         .pad = CHIMERA_BAR_MAP_F_BUS_MASTER | CHIMERA_BAR_MAP_F_UNBIND |
-                                               (nic ? 0 : CHIMERA_BAR_MAP_F_ALLOW_NVME_UNBIND)};
+                                               (nic ? 0
+                                                    : xhci ? CHIMERA_BAR_MAP_F_ALLOW_XHCI_UNBIND
+                                                           : CHIMERA_BAR_MAP_F_ALLOW_NVME_UNBIND)};
             if ((d->bar[i].start & 4095) || ioctl(a.fd, CHIMERA_IOC_MAP_BAR, &b)) {
                 if (i)
                     release(s);
                 return false;
             }
-            s->barlen[i] = nic ? 4096 : b.len > 65536 ? 65536 : b.len;
+            s->barlen[i] = nic ? 4096u
+                               : xhci ? (b.len > 524288u ? 524288u : b.len)
+                                      : (b.len > 65536u ? 65536u : b.len);
             s->bar[i] = mmap(NULL, s->barlen[i], PROT_READ | PROT_WRITE, MAP_SHARED, a.fd, b.mmap_off);
             if (s->bar[i] == MAP_FAILED) {
                 release(s);
@@ -104,18 +111,18 @@ bool shadow_start(Shadow *s, ShadowArgs a, unsigned slot, bool (*match)(const st
         s->cfg[0] = d->vendor | ((unsigned)d->device << 16);
         s->cfg[1] = 0x100006;
         s->cfg[2] = d->class_code << 8 | (nic ? 1 : d->rev);
-        s->cfg[4] = nic ? 0xfeb00000 : 0xfebc0004;
-        s->mask[0] = nic ? 0xfffff000 : 0xffff0000;
+        s->cfg[4] = nic ? 0xfeb00000u : xhci ? 0xfea00004u : 0xfebc0004u;
+        s->mask[0] = nic ? 0xfffff000u : xhci ? 0xfff80000u : 0xffff0000u;
         if (nic) {
-            s->cfg[5] = 0xfeb01000;
-            s->mask[1] = 0xfffff000;
+            s->cfg[5] = 0xfeb01000u;
+            s->mask[1] = 0xfffff000u;
         }
         unsigned x = nic ? 2 : 4;
-        s->cfg[4 + x] = nic ? 0xfeb02000 : 0xfebd0000;
-        s->mask[x] = 0xffffe000;
+        s->cfg[4 + x] = nic ? 0xfeb02000u : xhci ? 0xfea80000u : 0xfebd0000u;
+        s->mask[x] = 0xffffe000u;
         s->cfg[11] = nic ? s->cfg[0] : d->subsys_vendor | ((unsigned)d->subsys_device << 16);
         s->cfg[13] = 0x80;
-        s->cfg[15] = nic ? 0x10a : 0x10b;
+        s->cfg[15] = nic ? 0x10au : xhci ? 0x105u : 0x10bu;
         pthread_mutex_init(&s->lock, NULL);
         s->active = true;
         if (pthread_create(&s->thread, NULL, worker, s)) {
@@ -123,7 +130,7 @@ bool shadow_start(Shadow *s, ShadowArgs a, unsigned slot, bool (*match)(const st
             release(s);
             return false;
         }
-        bm_msi_init_n(slot, 0, x, nic ? 8 : 16, a.post);
+        bm_msi_init_n(slot, 0, x, nic ? 8 : xhci ? 1 : 16, a.post);
         fprintf(stderr, "[%s] %04x:%04x %02x:%02x.%u -> 0:%u.0 host_msi=%u\n", label(s), d->vendor,
                 d->device, d->bus, d->dev, d->fn, slot, s->irq.pad);
         return true;
@@ -162,10 +169,19 @@ bool shadow_mmio(Shadow *s, uint64_t g, unsigned n, bool wr, uint64_t *v) {
                 if (i >= 2) {
                     if (!bm_msix_mmio(s->slot, o, n > 4 ? 4 : n, wr, &w))
                         w = 0;
-                } else if (n >= 4 && (!wr || (s->cfg[1] & 4)))
+                } else if (n < 4) {
+                    unsigned align = o & ~3u, sh = (o & 3u) * 8u;
+                    unsigned msk = n == 1 ? 0xffu : 0xffffu;
+                    unsigned cur = s->access(align + 4096 * i, false, 0);
+                    if (wr) {
+                        s->access(align + 4096 * i, true, (cur & ~(msk << sh)) | ((w & msk) << sh));
+                        w = 0;
+                    } else {
+                        w = (cur >> sh) & msk;
+                    }
+                } else {
                     w = s->access(o + 4096 * i, wr, w);
-                else
-                    w = 0;
+                }
                 result |= (uint64_t)w << (8 * j);
             }
             if (!wr)

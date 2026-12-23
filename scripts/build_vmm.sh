@@ -27,6 +27,9 @@ CFLAGS=(
 if [ "${HDA_CAPTURE:-0}" = "1" ]; then
   CFLAGS+=(-DHDA_CAPTURE)
 fi
+if [ "${AVSYNC_PROBE:-0}" = "1" ]; then
+  CFLAGS+=(-DCHIMERA_AVSYNC_PROBE=1)
+fi
 
 echo "==> Compiling CEngine (with real pthread + tier2.c + aot_cache.c)..."
 for src in translate x86_decode emit_int emit_sse emit_x87 emit_ext tier2 aot_cache tr_profile latency; do
@@ -49,9 +52,9 @@ if [ ! -f "$WS/vmm/monitor_blob.c" ]; then
 fi
 
 echo "==> Compiling vmm/*.c..."
-for src in chimeravm_vmm linux_backends bm_pci_msi bm_shadow_pt bm_nvme_pt bm_vmxnet3_pt bm_pc bm_ide bm_ahci bm_ahci_pt bm_e1000 bm_e1000_pt bm_uhci bm_hda_alsa bm_hda_pt bm_uefi_x64 bm_bios_csm bm_smp bm_pci_pt bm_svga3_pt bm_vmware_bd monitor_blob; do
+for src in chimeravm_vmm linux_backends bm_pci_msi bm_shadow_pt bm_nvme_pt bm_vmxnet3_pt bm_xhci_pt bm_pc bm_ide bm_ahci bm_ahci_pt bm_e1000 bm_e1000_pt bm_uhci bm_hda_alsa bm_hda_pt bm_uefi_x64 bm_bios_csm bm_smp bm_pci_pt bm_svga3_pt bm_vmware_bd monitor_blob; do
   extra=()
-  if [[ "$src" = bm_shadow_pt || "$src" = bm_nvme_pt || "$src" = bm_vmxnet3_pt || "$src" = bm_pc || "$src" = bm_uefi_x64 || "$src" = chimeravm_vmm || "$src" = linux_backends || "$src" = bm_hda_alsa || "$src" = bm_ahci_pt || "$src" = bm_e1000_pt || "$src" = bm_hda_pt || "$src" = bm_bios_csm || "$src" = bm_ide ]]; then extra=(-Wall -Wextra -Werror -Wformat -Wsign-compare -Wunused-function -Wunused-parameter); fi
+  if [[ "$src" = bm_shadow_pt || "$src" = bm_nvme_pt || "$src" = bm_vmxnet3_pt || "$src" = bm_xhci_pt || "$src" = bm_pc || "$src" = bm_uefi_x64 || "$src" = chimeravm_vmm || "$src" = linux_backends || "$src" = bm_hda_alsa || "$src" = bm_ahci_pt || "$src" = bm_e1000_pt || "$src" = bm_hda_pt || "$src" = bm_bios_csm || "$src" = bm_ide ]]; then extra=(-Wall -Wextra -Werror -Wformat -Wsign-compare -Wunused-function -Wunused-parameter); fi
   "${CC[@]}" "${CFLAGS[@]}" "${extra[@]}" -c "$WS/vmm/${src}.c" -o "$OUT/vmm_obj/${src}.o"
 done
 

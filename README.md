@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/arch-ARM64%20%E2%86%92%20x86__64-FF4F00?style=flat-square&labelColor=181C23" alt="Arch" />
   <img src="https://img.shields.io/badge/ISO-%3C%2010%20MiB-0B0D11?style=flat-square&labelColor=181C23" alt="Footprint" />
   <img src="https://img.shields.io/badge/firmware-UEFI%20%2B%20BIOS%20CSM-0B0D11?style=flat-square&labelColor=181C23" alt="Firmware" />
-  <img src="https://img.shields.io/badge/passthrough-SVGA3%20%7C%20HDA%20%7C%20NIC%20%7C%20AHCI-38BDF8?style=flat-square&labelColor=181C23" alt="Passthrough" />
+  <img src="https://img.shields.io/badge/passthrough-SVGA3%20%7C%20HDA%20%7C%20NVMe%20%7C%20VMXNET3%20%7C%20xHCI-38BDF8?style=flat-square&labelColor=181C23" alt="Passthrough" />
 </p>
 
 </div>
@@ -31,7 +31,8 @@ Boot it on **VMware Fusion (Apple Silicon)**, **Parallels Desktop**, **QEMU HVF/
 |  Guest x86_64 OS (Windows / Linux / UEFI / Experimental BIOS CSM) |
 +-------------------------------------------------------------------+
 |  vmm/        UEFI Firmware · Boot Picker · EFI Shell · ACPI · I/O |
-|              Direct Shadow-DMA PT: SVGA3 · HDA · 82574L · AHCI    |
+|              Direct Shadow-DMA PT: SVGA3 · HDA · AHCI · NVMe      |
+|              VMXNET3 · 82574L · xHCI (USB 3.x)                    |
 +-------------------------------------------------------------------+
 |  vendor_hh/  Two-Tier x86_64→ARM64 JIT (CEngine) + EL1 Monitor    |
 +-------------------------------------------------------------------+
@@ -55,7 +56,7 @@ Boot it on **VMware Fusion (Apple Silicon)**, **Parallels Desktop**, **QEMU HVF/
 
 - **Sub-10 MiB Self-Contained Image** — Single-copy hybrid ISO9660 + El Torito (`0xEF`) + Hybrid MBR (`0xEF`) + FAT16 ESP; write directly to USB or boot as virtual CD-ROM.
 - **EL1 Two-Tier SMP JIT** — Multi-vCPU (up to 16 cores) x86_64 binary translation with ring-evicted translation cache, AOT cache, AVX2/BMI2/SSSE3/x87 emission, and EL1 fast-path I/O & IRQ handling.
-- **Direct PCI Shadow-DMA Passthrough** — Automatic probe & passthrough for VMware SVGA3 (`15ad:0406`, full D3D11/120 Hz VSync with zero guest driver patching), Intel HDA (`15ad:1977`), Intel 82574L NIC, and AHCI controllers (with automatic software fallback + experimental NVMe / VMXNET3 PT).
+- **Direct PCI Shadow-DMA Passthrough** — Automatic probe & passthrough for VMware SVGA3 (`15ad:0406`, full D3D11/120 Hz rational VSync with zero guest driver patching), Intel HDA (`15ad:1977`, warm-silence stream keepalive eliminating pause/seek AudioQueue stalls), AHCI, NVMe (`15ad:07f0`), VMXNET3 10 Gbps NIC (`15ad:07b0`), Intel 82574L NIC, and opt-in xHCI USB 3.x (`15ad:077a`, activated on `ExitBootServices` handoff) with automatic software fallback.
 - **VMware Backdoor Bridge** — Transparent `0x5658`/`0x5659` (RPCI/TCLO/HB) forwarding supporting unmodified WHQL VMware Tools (HGFS, clipboard, dynamic HiDPI display resize, DnD).
 - **Graphical Boot Picker, Built-in EFI Shell & BIOS CSM** — Mouse/keyboard UEFI volume picker, persistent guest NVRAM (`bcfg` / `dmpstore` / `shutdown /r /fw`), built-in `Shell>`, and experimental 16/32-bit Legacy BIOS CSM (`INT 10h/13h/15h/1Ah`) with automatic AHCI/IDE handoff.
 - **Rescue Console** — Automatic GPU/console rebind and dual-output (`tty0` + serial) rescue shell on fatal error or missing boot media.
@@ -96,6 +97,12 @@ Outputs in `build/`: `BOOTAA64.EFI`, `BOOTAA64.nosvga3.EFI`, and `ChimeraVM-Linu
 ### 3. Boot
 
 - **VMware Fusion / Parallels (Apple Silicon)**: Create an ARM64 EFI VM (`>= 12 GiB` RAM, up to 8–16 vCPUs), mount `build/ChimeraVM-Linux-arm64.iso` as CD/DVD boot device, and attach your x86_64 disk (e.g., `sata0:1`).
+  - *Recommended Fusion `.vmx` low-latency A/V tuning* (eliminates Fusion's default ~95 ms CoreAudio queue buffering):
+    ```ini
+    sound.bufferIdealMS = "20"
+    sound.bufferTotalMS = "60"
+    mks.alwaysMaxFramerate = "TRUE"
+    ```
 - **QEMU HVF (macOS Apple Silicon)**:
   ```bash
   DISK=/path/to/x86_64_guest.qcow2 bash scripts/run_qemu_linux.sh
@@ -114,7 +121,10 @@ Outputs in `build/`: `BOOTAA64.EFI`, `BOOTAA64.nosvga3.EFI`, and `ChimeraVM-Linu
 | `chimeravm_svga3=0\|1` | `1` | Auto-probe SVGA3 passthrough (`0` forces DRM `/dev/fb0`) |
 | `chimeravm_hda_pt=0\|1` | `1` | Direct HDA audio passthrough (falls back to ALSA) |
 | `chimeravm_e1000_pt=0\|1` | `1` | Direct 82574L NIC passthrough |
+| `chimeravm_vmxnet3_pt=0\|1` | `1` | Direct VMXNET3 10 Gbps NIC passthrough |
 | `chimeravm_ahci_pt=0\|1` | `1` | Direct AHCI passthrough after `ExitBootServices` |
+| `chimeravm_nvme_pt=0\|1` | `1` | Direct NVMe controller passthrough (`15ad:07f0`) |
+| `chimeravm_xhci_pt=0\|1` | `0` | Opt-in xHCI USB 3.x passthrough after `ExitBootServices` (falls back to virtual UHCI) |
 | `chimeravm_storage=auto\|ahci\|ide` | `auto` | Storage controller handoff mode |
 | `chimeravm_disk=/dev/XXX` | auto | Explicit x86_64 guest block device |
 

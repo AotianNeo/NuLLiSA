@@ -98,6 +98,7 @@ show_storage
 # Translate chimeravm_* kernel cmdline arguments into VMM CLI flags
 set --
 [ "@SVGA@" = 0 ] && set -- --no-svga3-pt
+[ "@XHCI@" = 1 ] && set -- "$@" --xhci-pt
 for tok in $(cat /proc/cmdline 2>/dev/null); do
   case "$tok" in
     CHIMERA_AOT=*|CHIMERA_AOT_MAX_MB=*) export "$tok" ;;
@@ -116,9 +117,11 @@ for tok in $(cat /proc/cmdline 2>/dev/null); do
     chimeravm_hda_pt=1) set -- "$@" --hda-pt ;;
     chimeravm_nvme_pt=0) set -- "$@" --no-nvme-pt ;;
     chimeravm_vmxnet3_pt=0) set -- "$@" --no-vmxnet3-pt ;;
+    chimeravm_xhci_pt=0) set -- "$@" --no-xhci-pt ;;
     chimeravm_e1000_pt=0) set -- "$@" --no-e1000-pt ;;
     chimeravm_nvme_pt=1) set -- "$@" --nvme-pt ;;
     chimeravm_vmxnet3_pt=1) set -- "$@" --vmxnet3-pt ;;
+    chimeravm_xhci_pt=1) set -- "$@" --xhci-pt ;;
     chimeravm_e1000_pt=1) set -- "$@" --e1000-pt ;;
     chimeravm_storage=auto|chimeravm_storage=ide|chimeravm_storage=ahci) set -- "$@" "--storage=${tok#*=}" ;;
     chimeravm_ahci_pt=0) set -- "$@" --no-ahci-pt ;;
@@ -210,7 +213,7 @@ while true; do
   /bin/sh -i </dev/console >/dev/console 2>&1 || sleep 5
 done
 INITSH
-sed -i "s/@SVGA@/${SVGA3:-1}/" "$ROOTFS/init"
+sed -i "s/@SVGA@/${SVGA3:-1}/; s/@XHCI@/${XHCI_PT:-0}/" "$ROOTFS/init"
 chmod 755 "$ROOTFS/init"
 
 (cd "$ROOTFS" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | xz --check=crc32 -9 > /out/initramfs.cpio.xz)

@@ -1687,20 +1687,66 @@ static void *vsync_main(void *arg) {
     for (unsigned i = 1; i < 5; ++i) CPU_SET(i, &workers);
     (void)pthread_setaffinity_np(pthread_self(), sizeof workers, &workers);
     (void)prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
-    uint64_t next = 0;
+    uint64_t v_base = 0, v_next = 0, v_tick = 0;
+    uint32_t v_hz = 0;
+#ifdef CHIMERA_AVSYNC_PROBE
+    uint64_t p_last_ns = 0, p_win_start = 0, p_sum_us = 0, p_min_us = UINT64_MAX, p_max_us = 0, p_cnt = 0;
+#endif
     pthread_mutex_lock(&g_irq_lock);
     while (vsync_running) {
         if (!vsync_enabled()) {
-            next = 0;
+            v_base = 0;
+            v_next = 0;
+            v_tick = 0;
             pthread_cond_wait(&vsync_cv, &g_irq_lock);
             continue;
         }
         pthread_mutex_unlock(&g_irq_lock);
-        uint64_t period = 1000000000ULL / atomic_load(&g_vsync_hz);
+        uint32_t hz = atomic_load(&g_vsync_hz);
+        if (!hz) hz = 60;
+        uint64_t period = 1000000000ULL / hz;
         uint64_t now = monotonic_ns();
-        next = (now > next + 2 * period ? now : next) + period;
-        struct timespec ts = {next / 1000000000ULL, next % 1000000000ULL};
+        if (hz != v_hz || !v_base || now > v_next + 2 * period) {
+            v_hz = hz;
+            v_base = now;
+            v_tick = 0;
+        }
+        v_tick++;
+        v_next = v_base + (v_tick * 1000000000ULL) / v_hz;
+        if (v_tick >= v_hz) {
+            v_base = v_next;
+            v_tick = 0;
+        }
+        struct timespec ts = {v_next / 1000000000ULL, v_next % 1000000000ULL};
         while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {}
+#ifdef CHIMERA_AVSYNC_PROBE
+        uint64_t wake_ns = monotonic_ns();
+        if (p_last_ns > 0) {
+            uint64_t dt_us = (wake_ns - p_last_ns) / 1000ULL;
+            if (dt_us < p_min_us) p_min_us = dt_us;
+            if (dt_us > p_max_us) p_max_us = dt_us;
+            p_sum_us += dt_us;
+            p_cnt++;
+            if (wake_ns - p_win_start >= 2000000000ULL && p_cnt > 0) {
+                uint64_t cv = 0;
+#if defined(__aarch64__)
+                __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cv));
+#endif
+                fprintf(stderr, "[AVSYNC-VSYNC] mono_ns=%llu cntvct=%llu hz=%u irqs=%llu min_us=%llu max_us=%llu avg_us=%.1f cb_done=%llu cb_sub_max_us=%llu\n",
+                        (unsigned long long)wake_ns, (unsigned long long)cv,
+                        atomic_load(&g_vsync_hz), (unsigned long long)atomic_load(&g_vsync_irqs),
+                        (unsigned long long)p_min_us, (unsigned long long)p_max_us,
+                        (double)p_sum_us / (double)p_cnt,
+                        (unsigned long long)g_cbs_completed,
+                        (unsigned long long)atomic_load(&cb_submit_max_us));
+                p_win_start = wake_ns;
+                p_sum_us = 0; p_min_us = UINT64_MAX; p_max_us = 0; p_cnt = 0;
+            }
+        } else {
+            p_win_start = wake_ns;
+        }
+        p_last_ns = wake_ns;
+#endif
         pthread_mutex_lock(&g_irq_lock);
         if (vsync_running && vsync_enabled() &&
             !(__atomic_load_n(&g_irq_status_latch, __ATOMIC_ACQUIRE) & SVGA_IRQFLAG_HOST_VSYNC)) {

@@ -33,7 +33,7 @@ static struct {
     Request req[Queues][Depth];
     bool used[Pages], enabled, fault;
     uint64_t asq, acq;
-    unsigned long long io_posted,io_done,io_errors,admin_errors,aer_posted,aer_done;
+    unsigned long long io_posted,io_done,io_errors,admin_errors,admin_unsup,aer_posted,aer_done;
     unsigned io_queues, vectors;
     unsigned aqa, stride, mask, pending, lba[256], cc;
 } n;
@@ -192,11 +192,8 @@ static bool prepare(unsigned q, SQE *e) {
             break;
         case 6:
             bytes = Page;
-            if (!(a & 255) && ns < 256) {
-                if (e->p1 & 4095)
-                    return false;
-                r->identify = guest(&S, e->p1, Page);
-            }
+            if (!(a & 255) && ns < 256)
+                r->identify = guest(&S, e->p1, 256);
             break;
         case 2:
             bytes = 4ULL * (1 + (uint64_t)(a >> 16) + ((uint64_t)(b & 65535) << 16));
@@ -219,11 +216,15 @@ static bool prepare(unsigned q, SQE *e) {
                 bytes = 256;
                 break;
             case 0x81:
+                bytes = (b & 1) ? 16 : 8;
+                break;
+            case 0x0e:
                 bytes = 8;
                 break;
-            case 0xd:
-            case 0xe:
             case 0x16:
+                bytes = 512;
+                break;
+            case 0x0d:
                 if (op == 9)
                     e->cd[1] = 0;
                 memset(e->cd + 2, 0, 16);
@@ -281,11 +282,19 @@ static void sync_all_cqs_locked(void) {
             unsigned sq = src->dw[2] >> 16;
             Request *r = sq < Queues ? lookup(sq, last & 65535, false) : NULL;
             bool ok = !(last & 0x0ffe0000);
+            unsigned status = (last >> 17) & 0x7ff;
+            bool probe_unsup = !q && r &&
+                ((r->op == 0x0a && status == 0x002) ||
+                 (r->op == 0x02 && status == 0x109));
             if (!ok || !r) {
-                if(q) n.io_errors++;
-                else n.admin_errors++;
-                if(S.errors++ < 16)
-                    fprintf(stderr,"[NVMe-PT] CQ=%u SQ=%u cid=%u op=%x id=%x status=%#x\n",q,sq,last&65535,r?r->op:255,r?r->id:0,last>>17);
+                if (probe_unsup)
+                    n.admin_unsup++;
+                else {
+                    if(q) n.io_errors++;
+                    else n.admin_errors++;
+                    if(S.errors++ < 16)
+                        fprintf(stderr,"[NVMe-PT] CQ=%u SQ=%u cid=%u op=%x id=%x status=%#x\n",q,sq,last&65535,r?r->op:255,r?r->id:0,status);
+                }
             }
             if(q)n.io_done++;
             if(!q && r && r->op==12)n.aer_done++;
@@ -363,8 +372,9 @@ static uint32_t nv_access(unsigned o, bool write, uint32_t val) {
                 SQE e;
                 memcpy(&e, entry(z, 64), 64);
                 if (!prepare(q, &e)) {
-                    fprintf(stderr, "[NVMe-PT] rejected q=%u op=%x cdw10=%x\n", q, e.dw[0] & 255,
-                            e.cd[0]);
+                    fprintf(stderr, "[NVMe-PT] rejected q=%u op=%#x dw0=%#x ns=%u p1=%#llx p2=%#llx cdw10=%#x cdw11=%#x\n",
+                            q, e.dw[0] & 255, e.dw[0], e.dw[1],
+                            (unsigned long long)e.p1, (unsigned long long)e.p2, e.cd[0], e.cd[1]);
                     goto error;
                 }
                 memcpy(z->h + z->pos * 64, &e, 64);
@@ -531,7 +541,7 @@ void bm_nvme_pt_shutdown(void) { shadow_stop(&S); }
 void bm_nvme_pt_dump(void) {
     if (!S.active) return;
     pthread_mutex_lock(&S.lock);
-    fprintf(stderr,"[NVMe-PT] IO submitted=%llu completed=%llu errors=%llu queues=%#x vectors=%#x admin_errors=%llu AER=%llu/%llu total=%llu/%llu errors=%llu\n",
-        n.io_posted,n.io_done,n.io_errors,n.io_queues,n.vectors,n.admin_errors,n.aer_done,n.aer_posted,S.completed,S.submitted,S.errors);
+    fprintf(stderr,"[NVMe-PT] IO submitted=%llu completed=%llu errors=%llu queues=%#x vectors=%#x admin_errors=%llu admin_unsup=%llu AER=%llu/%llu total=%llu/%llu errors=%llu\n",
+        n.io_posted,n.io_done,n.io_errors,n.io_queues,n.vectors,n.admin_errors,n.admin_unsup,n.aer_done,n.aer_posted,S.completed,S.submitted,S.errors);
     pthread_mutex_unlock(&S.lock);
 }

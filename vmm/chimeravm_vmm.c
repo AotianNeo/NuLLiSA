@@ -43,6 +43,7 @@
 #include "bm_e1000_pt.h"
 #include "bm_vmxnet3_pt.h"
 #include "bm_nvme_pt.h"
+#include "bm_xhci_pt.h"
 #include "bm_e1000.h"
 #include "bm_hda.h"
 #include "bm_hda_pt.h"
@@ -148,7 +149,7 @@ static uint64_t exit_status;
 static _Atomic int g_done = 0;
 static volatile int g_fatal_err = 0;
 static int g_ebs_seen;
-static bool g_enable_vmxnet3_pt=true,g_enable_nvme_pt=true;
+static bool g_enable_vmxnet3_pt=true,g_enable_nvme_pt=true,g_enable_xhci_pt=false;
 static ShadowArgs shadow_args;
 static bool nvme_boot;
 static bool g_enable_hda_pt = true, g_enable_e1000_pt = true, g_enable_ahci_pt = true;
@@ -462,11 +463,20 @@ static void claim_boot_nvme(void) {
             g_fatal_err=g_done=1;
     }
 }
+static void claim_xhci_pt(void) {
+    if (g_enable_xhci_pt && !bm_xhci.active) {
+        if (bm_xhci_pt_init(shadow_args))
+            fprintf(stderr, "[xHCI-PT] activated on OS handoff (0:7.0), hiding virtual UHCI\n");
+        else
+            fprintf(stderr, "[xHCI-PT] unavailable/failed on OS handoff -> keeping UHCI\n");
+    }
+}
 void bm_engine_notify_ebs(void) {
     if (__atomic_exchange_n(&g_ebs_seen, 1, __ATOMIC_ACQ_REL)) return;
     fprintf(stderr, "[UEFI-X64] *** ExitBootServices() CALLED! ***\n");
     pthread_mutex_lock(&g_ahci_lock);
     claim_boot_nvme();
+    claim_xhci_pt();
     g_os_handoff = true;
     pthread_mutex_unlock(&g_ahci_lock);
 }
@@ -730,8 +740,12 @@ static uint32_t poll_and_sample_dev_irqs(void) {
     if (bm_nvme.active && bm_nvme.pending && !bm_msi_enabled(6)) mask |= BM_PC_IRQ_AHCI;
     if (!bm_msi_enabled(3) && (bm_vmxnet3.active ? bm_vmxnet3.pending : bm_e1000_pt_active() ? bm_e1000_pt_irq_pending() : bm_e1000_irq_pending())) mask |= BM_PC_IRQ_E1000;
 
-    bm_uhci_poll();
-    if (bm_uhci_irq_pending()) mask |= BM_PC_IRQ_UHCI;
+    if (bm_xhci.active) {
+        if (bm_xhci.pending && !bm_msi_enabled(7)) mask |= BM_PC_IRQ_UHCI;
+    } else {
+        bm_uhci_poll();
+        if (bm_uhci_irq_pending()) mask |= BM_PC_IRQ_UHCI;
+    }
 
     if (!bm_hda_pt_active() || !bm_msi_enabled(4)) bm_hda_poll();
     if (!bm_msi_enabled(4) && (bm_hda_irq_pending())) mask |= BM_PC_IRQ_HDA;
@@ -750,7 +764,7 @@ static uint32_t sample_dev_irqs_only(void) {
     if (!bm_msi_enabled(2) && (bm_ahci_pt_active() ? bm_ahci_pt_irq_pending() : bm_ahci_irq_pending())) mask |= BM_PC_IRQ_AHCI;
     if (bm_nvme.active && bm_nvme.pending && !bm_msi_enabled(6)) mask |= BM_PC_IRQ_AHCI;
     if (!bm_msi_enabled(3) && (bm_vmxnet3.active ? bm_vmxnet3.pending : bm_e1000_pt_active() ? bm_e1000_pt_irq_pending() : bm_e1000_irq_pending())) mask |= BM_PC_IRQ_E1000;
-    if (bm_uhci_irq_pending()) mask |= BM_PC_IRQ_UHCI;
+    if (bm_xhci.active ? (bm_xhci.pending && !bm_msi_enabled(7)) : bm_uhci_irq_pending()) mask |= BM_PC_IRQ_UHCI;
     if (!bm_msi_enabled(4) && (bm_hda_irq_pending())) mask |= BM_PC_IRQ_HDA;
     if (!bm_msi_enabled(5) && (bm_svga3_pt_irq_pending())) mask |= BM_PC_IRQ_SVGA3;
     return mask;
@@ -1051,6 +1065,7 @@ static void heartbeat(void) {
     if (bm_ahci_pt_active()) bm_ahci_pt_dump_stats();
     else bm_ahci_dump_stats();
     bm_nvme_pt_dump();
+    bm_xhci_pt_dump();
     if(bm_vmxnet3.active)shadow_dump(&bm_vmxnet3);
     else if (bm_e1000_pt_active()) bm_e1000_pt_dump_stats();
     else bm_e1000_dump_stats();
@@ -1408,7 +1423,7 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
             return;
         }
         uint64_t data4b=val;
-        if (shadow_mmio(&bm_vmxnet3,gpa,sz,is_write,&data4b)||shadow_mmio(&bm_nvme,gpa,sz,is_write,&data4b)){
+        if (shadow_mmio(&bm_vmxnet3,gpa,sz,is_write,&data4b)||shadow_mmio(&bm_nvme,gpa,sz,is_write,&data4b)||shadow_mmio(&bm_xhci,gpa,sz,is_write,&data4b)){
             if(!is_write)c->req_r[0]=data4b;
             return;
         }
@@ -1493,8 +1508,9 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
                 uint8_t dev  = (uint8_t)((cf8 >> 11) & 0x1FU);
                 uint8_t func = (uint8_t)((cf8 >> 8) & 0x07U);
                 uint32_t reg = (cf8 & 0xFCU) + (uint32_t)(port - 0xCFCU);
-                if(!bus&&!func&&((dev==3&&bm_vmxnet3.active)||(dev==6&&bm_nvme.active))){
-                    unsigned data=shadow_cfg(dev==3?&bm_vmxnet3:&bm_nvme,reg,sz,is_write,val);
+                if(!bus&&!func&&((dev==3&&bm_vmxnet3.active)||(dev==6&&bm_nvme.active)||(dev==7&&bm_xhci.active))){
+                    Shadow *sh=dev==3?&bm_vmxnet3:dev==6?&bm_nvme:&bm_xhci;
+                    unsigned data=shadow_cfg(sh,reg,sz,is_write,val);
                     if(!is_write)c->req_r[0]=data;
                     return;
                 }
@@ -1548,7 +1564,7 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
                     return;
                 }
                 if (bus == 0 && dev == 4 && func == 0) {
-                    if (!bm_uhci_ready()) {
+                    if (bm_xhci.active || !bm_uhci_ready()) {
                         if (!is_write) c->req_r[0] = UINT32_MAX;
                         return;
                     }
@@ -2123,9 +2139,11 @@ static void parse_cmdline_flags(int argc, char **argv, const char **disk_out, co
         else if (!strcmp(argv[i], "--no-hda-pt")) g_enable_hda_pt = false;
         else if (!strcmp(argv[i], "--nvme-pt")) g_enable_nvme_pt = true;
         else if (!strcmp(argv[i], "--vmxnet3-pt")) g_enable_vmxnet3_pt = true;
+        else if (!strcmp(argv[i], "--xhci-pt")) g_enable_xhci_pt = true;
         else if (!strcmp(argv[i], "--e1000-pt")) g_enable_e1000_pt = true;
         else if (!strcmp(argv[i], "--no-nvme-pt")) g_enable_nvme_pt = false;
         else if (!strcmp(argv[i], "--no-vmxnet3-pt")) g_enable_vmxnet3_pt = false;
+        else if (!strcmp(argv[i], "--no-xhci-pt")) g_enable_xhci_pt = false;
         else if (!strcmp(argv[i], "--no-e1000-pt")) g_enable_e1000_pt = false;
         else if (!strncmp(argv[i], "--storage=", 10)) storage_option(argv[i]+10);
         else if (!strcmp(argv[i], "--ahci-pt")) g_enable_ahci_pt = true;
@@ -2146,9 +2164,11 @@ static void parse_cmdline_flags(int argc, char **argv, const char **disk_out, co
             if (strstr(buf, "chimeravm_hda_pt=1")) g_enable_hda_pt = true;
             if (strstr(buf, "chimeravm_nvme_pt=0")) g_enable_nvme_pt = false;
             if (strstr(buf, "chimeravm_vmxnet3_pt=0")) g_enable_vmxnet3_pt = false;
+            if (strstr(buf, "chimeravm_xhci_pt=0")) g_enable_xhci_pt = false;
             if (strstr(buf, "chimeravm_e1000_pt=0")) g_enable_e1000_pt = false;
             if (strstr(buf, "chimeravm_nvme_pt=1")) g_enable_nvme_pt = true;
             if (strstr(buf, "chimeravm_vmxnet3_pt=1")) g_enable_vmxnet3_pt = true;
+            if (strstr(buf, "chimeravm_xhci_pt=1")) g_enable_xhci_pt = true;
             if (strstr(buf, "chimeravm_e1000_pt=1")) g_enable_e1000_pt = true;
             if (strstr(buf, "chimeravm_ahci_pt=0")) g_enable_ahci_pt = false;
             if (strstr(buf, "chimeravm_ahci_pt=1")) g_enable_ahci_pt = true;
@@ -2586,6 +2606,7 @@ int main(int argc, char **argv) {
             break;
         }
         tr_aot_flush();
+        bm_xhci_pt_shutdown();
         storage_reset();
         reset_platform();
         bm_uhci_init(g_ram, bm_low(g_ram_size));
@@ -2614,13 +2635,16 @@ int main(int argc, char **argv) {
     cache_stats();
     bm_msi_dump();
     bm_svga3_pt_dump_stats();
+    bm_hda_dump_stats();
     bm_uhci_dump_stats();
     bm_ahci_pt_dump_stats();
     bm_e1000_pt_dump_stats();
     bm_nvme_pt_dump();
+    bm_xhci_pt_dump();
     shadow_dump(&bm_vmxnet3);
     tr_report_residency();
     bm_nvme_pt_shutdown();
+    bm_xhci_pt_shutdown();
     bm_vmxnet3_pt_shutdown();
     bm_ahci_pt_shutdown();
     bm_e1000_pt_shutdown();

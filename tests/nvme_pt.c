@@ -45,7 +45,19 @@ int main(void) {
         assert(((CQE *)(S.ram + g))->dw[3] == 65536);
     }
     assert(vectors == 385 && !S.errors);
+    /* Verify Set Features FID=0x0E (Timestamp 8B), FID=0x16 (Host Behavior 512B), FID=0x81 (EXHID 16B) */
+    SQE *h_admin = (void *)n.sq[0].h;
+    admin[5] = (SQE){.dw = {9 | (5u << 16)}, .p1 = 28672, .cd = {0x0e, 0}};
+    admin[6] = (SQE){.dw = {9 | (6u << 16)}, .p1 = 28672, .cd = {0x16, 0}};
+    admin[7] = (SQE){.dw = {10 | (7u << 16)}, .p1 = 28672, .cd = {0x0c, 0}};
+    nv_access(4096, true, 0);
+    assert(h_admin[5].p1 == S.pa + 28672 && h_admin[6].p1 == S.pa + 28672 && h_admin[7].p1 == S.pa + 28672 && !S.errors);
+    /* Benign unsupported Get Features probe (status=0x2) increments admin_unsup, not S.errors */
+    CQE *acq = (void *)n.cq[0].h;
+    acq[1] = (CQE){.dw = {0, 0, 0, 7u | (1u << 16) | (0x2u << 17)}};
+    sync_all_cqs_locked();
+    assert(n.admin_unsup == 1 && n.admin_errors == 0 && S.errors == 0);
     nv_access(20, true, 0);
     assert(!n.enabled && !n.sq[1].active);
-    puts("PASS NVMe Identify, PC=0/1, chained PRPs, split DMA, phase, MSI-X, reset");
+    puts("PASS NVMe Identify, PC=0/1, chained PRPs, split DMA, FID 0x0E/0x16, unsup probe, phase, MSI-X, reset");
 }
