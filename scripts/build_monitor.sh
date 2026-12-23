@@ -3,6 +3,9 @@
 set -eu
 cd /ws
 cc=(clang --target=aarch64-none-elf -march=armv8.5-a+crc)
+if [ "${USE_CCACHE:-0}" = "1" ] && command -v ccache >/dev/null 2>&1; then
+    cc=(ccache "${cc[@]}")
+fi
 "${cc[@]}" -O3 -ffreestanding -fno-stack-protector -mgeneral-regs-only -ffixed-x18 \
     -Ivendor_hh/CEngine/include -Ivendor_hh/include -Wall -Wextra -Werror \
     -c vendor_hh/Monitor/monitor.c -o /out/monitor.o

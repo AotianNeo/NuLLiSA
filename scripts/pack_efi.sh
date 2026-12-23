@@ -220,20 +220,45 @@ cd "/src/linux-${VER}"
 if ! grep -q chimera_private_cma kernel/dma/contiguous.c; then
     patch -p1 < /ws/kernel/chimera_cma.patch
 fi
-cp /ws/kmod/bm_ram_map.h /ws/kmod/chimera_limits.h /ws/kmod/chimeravm_el1.h /ws/kmod/chimeravm_el1_main.c /ws/kmod/chimeravm_tramp.S drivers/misc/chimeravm/
+if ! grep -q 'du->vkms.timer.base' drivers/gpu/drm/vmwgfx/vmwgfx_vkms.c; then
+    patch -p1 < /ws/kernel/vmwgfx_vkms_unbind.patch
+fi
+mkdir -p drivers/misc/chimeravm
+sync_if_changed() {
+    if [ ! -f "$2" ] || ! cmp -s "$1" "$2"; then
+        cp "$1" "$2"
+    fi
+}
+sync_if_changed /ws/kmod/Kbuild.builtin drivers/misc/chimeravm/Makefile
+for kmod_file in bm_ram_map.h chimera_limits.h chimeravm_el1.h chimeravm_el1_main.c chimeravm_tramp.S; do
+    sync_if_changed "/ws/kmod/${kmod_file}" "drivers/misc/chimeravm/${kmod_file}"
+done
 # Migrate the original unconditional built-in to a named configuration.
 if ! grep -q '^config CHIMERAVM_EL1$' drivers/misc/Kconfig; then
     printf '\nconfig CHIMERAVM_EL1\n\tbool "ChimeraVM EL1 monitor"\n\tdepends on ARM64\n\tdefault y\n' >> drivers/misc/Kconfig
 fi
-sed -i 's/^obj-y += chimeravm\/$/obj-$(CONFIG_CHIMERAVM_EL1) += chimeravm\//' drivers/misc/Makefile
-KCONFIG_ALLCONFIG=/ws/kernel/config.fragment make -j4 ARCH=arm64 alldefconfig
+if grep -q '^obj-y += chimeravm/$' drivers/misc/Makefile; then
+    sed -i 's/^obj-y += chimeravm\/$/obj-$(CONFIG_CHIMERAVM_EL1) += chimeravm\//' drivers/misc/Makefile
+elif ! grep -q 'chimeravm/' drivers/misc/Makefile; then
+    printf '\nobj-$(CONFIG_CHIMERAVM_EL1) += chimeravm/\n' >> drivers/misc/Makefile
+fi
+JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
+MAKE_ARGS=(ARCH=arm64)
+if [ "${USE_CCACHE:-0}" = "1" ] && command -v ccache >/dev/null 2>&1; then
+    MAKE_ARGS+=(CC="ccache gcc")
+fi
+CFG_SHA="$(sha256sum /ws/kernel/config.fragment | awk '{print $1}')"
+if [ ! -f .config ] || [ ! -f .chimera_config.sha256 ] || [ "$(cat .chimera_config.sha256)" != "$CFG_SHA" ]; then
+    KCONFIG_ALLCONFIG=/ws/kernel/config.fragment make -j"$JOBS" "${MAKE_ARGS[@]}" alldefconfig
+    printf '%s\n' "$CFG_SHA" > .chimera_config.sha256
+fi
 while read -r option; do
     grep -qxF "$option" .config || { echo "Missing $option" >&2; exit 1; }
 done < <(grep -E '^CONFIG_.*=(y|[0-9]+)$' /ws/kernel/config.fragment)
-make -j4 ARCH=arm64 Image
+make -j"$JOBS" "${MAKE_ARGS[@]}" Image
 image=arch/arm64/boot/Image
 if grep -qx CONFIG_EFI_ZBOOT=y .config; then
-    make -j4 ARCH=arm64 vmlinuz.efi
+    make -j"$JOBS" "${MAKE_ARGS[@]}" vmlinuz.efi
     image=arch/arm64/boot/vmlinuz.efi
     test "$(stat -c%s "$image")" -lt 10485760
 fi

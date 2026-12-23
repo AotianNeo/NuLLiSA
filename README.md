@@ -7,6 +7,7 @@
 **Sub-10 MiB Bare-Metal ARM64 Appliance for Native-Grade x86_64 UEFI & Legacy BIOS Virtualization**
 
 <p>
+  <a href="https://github.com/AotianNeo/NuLLiSA/actions/workflows/ci.yml"><img src="https://github.com/AotianNeo/NuLLiSA/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/license-MIT%20%2F%20GPL--2.0-0B0D11?style=flat-square&labelColor=181C23" alt="License" />
   <img src="https://img.shields.io/badge/arch-ARM64%20%E2%86%92%20x86__64-FF4F00?style=flat-square&labelColor=181C23" alt="Arch" />
   <img src="https://img.shields.io/badge/ISO-%3C%2010%20MiB-0B0D11?style=flat-square&labelColor=181C23" alt="Footprint" />
@@ -68,7 +69,7 @@ docker build -t chimeravm-builder:arm64 -f scripts/Dockerfile.builder .
 
 Fetch Linux kernel `6.12.123` (matching `kernel/VERSION`) and prepare the kernel source volume (`chimeravm-ksrc`) with `kernel/chimera_cma.patch`, `kernel/vmwgfx_vkms_unbind.patch`, `kernel/config.fragment`, and `kmod/` integrated.
 
-### 2. Build Monitor, VMM, `BOOTAA64.EFI` & Hybrid ISO
+### 2. Prepare Kernel, Build Monitor/VMM/EFI & Hybrid ISO
 
 ```bash
 docker run --rm --privileged \
@@ -76,6 +77,7 @@ docker run --rm --privileged \
   -v "$PWD":/ws \
   -v "$PWD/build":/out \
   chimeravm-builder:arm64 bash -ec '
+    bash /ws/scripts/prepare_kernel.sh
     bash /ws/scripts/build_monitor.sh
     bash /ws/scripts/build_vmm.sh
     SVGA3=0 bash /ws/scripts/pack_efi.sh

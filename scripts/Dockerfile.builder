@@ -7,4 +7,4 @@ RUN if [ -n "$ALPINE_MIRROR" ]; then \
       build-base bc bison flex openssl-dev elfutils-dev bash \
       linux-headers perl python3 xz zstd cpio findutils diffutils \
       rsync kmod coreutils dosfstools mtools busybox-static \
-      alsa-lib-dev libdrm-dev pkgconf clang lld llvm
+      alsa-lib-dev libdrm-dev pkgconf clang lld llvm ccache curl

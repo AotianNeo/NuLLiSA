@@ -1,0 +1,156 @@
+name: Build & Verify (ARM64 Cached)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-and-verify:
+    name: Build EFI/ISO & Unit Suites (ARM64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read build metadata
+        id: meta
+        run: |
+          VER="$(tr -d '[:space:]' < kernel/VERSION)"
+          echo "kernel_ver=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Runner arch: $(uname -m), CPUs: $(nproc)"
+          mkdir -p \
+            "$HOME/.cache/nullisa/kernel-tarball" \
+            "$HOME/.cache/nullisa/kbuild" \
+            "$HOME/.cache/nullisa/ccache" \
+            "$PWD/build"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build chimeravm-builder:arm64 image (GHA layer cache)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: scripts/Dockerfile.builder
+          tags: chimeravm-builder:arm64
+          load: true
+          cache-from: type=gha,scope=chimeravm-builder-arm64
+          cache-to: type=gha,mode=max,scope=chimeravm-builder-arm64
+
+      - name: Cache Linux kernel tarball
+        id: cache-tarball
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/nullisa/kernel-tarball
+          key: nullisa-ksrc-tarball-v1-${{ steps.meta.outputs.kernel_ver }}
+
+      - name: Cache prebuilt Linux kernel tree
+        id: cache-kbuild
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/nullisa/kbuild
+          key: nullisa-kbuild-arm64-v1-${{ steps.meta.outputs.kernel_ver }}-${{ hashFiles('kernel/**', 'kmod/**', 'scripts/Dockerfile.builder', 'scripts/prepare_kernel.sh') }}
+          restore-keys: |
+            nullisa-kbuild-arm64-v1-${{ steps.meta.outputs.kernel_ver }}-
+
+      - name: Cache ccache (CEngine, Zydis, VMM, Monitor, Kernel)
+        id: cache-ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/nullisa/ccache
+          key: nullisa-ccache-arm64-v1-${{ steps.meta.outputs.kernel_ver }}-${{ hashFiles('vendor_hh/**', 'vmm/**', 'kmod/**', 'kernel/**', 'scripts/Dockerfile.builder') }}
+          restore-keys: |
+            nullisa-ccache-arm64-v1-${{ steps.meta.outputs.kernel_ver }}-
+
+      - name: Build Monitor, VMM, BOOTAA64.EFI, Hybrid ISO & Run Unit Suites
+        run: |
+          set -euo pipefail
+          docker run --rm --privileged \
+            -e USE_CCACHE=1 \
+            -e CCACHE_DIR=/ccache \
+            -e CCACHE_MAXSIZE=1G \
+            -e CCACHE_COMPRESS=1 \
+            -e CCACHE_COMPRESSLEVEL=6 \
+            -e CCACHE_NOHASHDIR=1 \
+            -e CCACHE_SLOPPINESS=time_macros,file_stat_matches,include_file_mtime,include_file_ctime \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -v "$HOME/.cache/nullisa/kernel-tarball:/cache/kernel" \
+            -v "$HOME/.cache/nullisa/kbuild:/src" \
+            -v "$HOME/.cache/nullisa/ccache:/ccache" \
+            -v "$PWD:/ws" \
+            -v "$PWD/build:/out" \
+            chimeravm-builder:arm64 bash /ws/scripts/ci_build_and_test.sh
+
+      - name: Write Build & Cache Summary
+        if: always()
+        run: |
+          {
+            echo "## NuLLiSA ARM64 Cached Build & Verification"
+            echo ""
+            echo "### Cache Status"
+            echo "| Layer | Exact Hit |"
+            echo "| --- | --- |"
+            echo "| Kernel Tarball (\`${{ steps.meta.outputs.kernel_ver }}\`) | \`${{ steps.cache-tarball.outputs.cache-hit || 'false' }}\` |"
+            echo "| Kernel Build Tree | \`${{ steps.cache-kbuild.outputs.cache-hit || 'false' }}\` |"
+            echo "| Compiler ccache | \`${{ steps.cache-ccache.outputs.cache-hit || 'false' }}\` |"
+            echo ""
+            if [ -f build/timings.tsv ]; then
+              echo "### Stage Timings"
+              echo "| Stage | Duration |"
+              echo "| --- | --- |"
+              while IFS=$'\t' read -r stage dur; do
+                echo "| \`${stage}\` | ${dur} |"
+              done < build/timings.tsv
+              echo ""
+            fi
+            if [ -f build/SHA256SUMS.txt ]; then
+              echo "### Artifacts (< 10 MiB Budget)"
+              echo "| Artifact | Size | SHA-256 |"
+              echo "| --- | --- | --- |"
+              while read -r sha name; do
+                sz="$(stat -c%s "build/${name}")"
+                mib="$(awk -v s="$sz" 'BEGIN{printf "%.2f MiB", s/1048576}')"
+                echo "| \`${name}\` | ${sz} B (${mib}) | \`${sha:0:16}...\` |"
+              done < build/SHA256SUMS.txt
+              echo ""
+            fi
+            if [ -f build/test_results.tsv ]; then
+              echo "### Unit & Regression Suites"
+              echo "| Suite | Status | Duration |"
+              echo "| --- | --- | --- |"
+              while IFS=$'\t' read -r suite st dur; do
+                echo "| \`${suite}\` | **${st}** | ${dur} |"
+              done < build/test_results.tsv
+              echo ""
+            fi
+            if [ -f build/ccache_stats.txt ]; then
+              echo "### ccache Summary"
+              echo '```text'
+              cat build/ccache_stats.txt
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nullisa-arm64-${{ github.sha }}
+          retention-days: 14
+          path: |
+            build/BOOTAA64.EFI
+            build/BOOTAA64.nosvga3.EFI
+            build/ChimeraVM-Linux-arm64.iso
+            build/SHA256SUMS.txt

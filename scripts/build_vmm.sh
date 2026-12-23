@@ -4,7 +4,11 @@ WS=/ws
 OUT=/out
 mkdir -p "$OUT/vmm_obj"
 
-CC=clang
+CC=(clang)
+LINK_CC="${LINK_CC:-clang}"
+if [ "${USE_CCACHE:-0}" = "1" ] && command -v ccache >/dev/null 2>&1; then
+  CC=(ccache clang)
+fi
 CFLAGS=(
   -O2 -march=armv8.5-a+crc -ffixed-x18 -pthread -D_GNU_SOURCE
   -I"$WS/vmm/linux_compat"
@@ -27,7 +31,7 @@ fi
 echo "==> Compiling CEngine (with real pthread + tier2.c + aot_cache.c)..."
 for src in translate x86_decode emit_int emit_sse emit_x87 emit_ext tier2 aot_cache tr_profile latency; do
   if [ "${FORCE:-0}" = "1" ] || [ ! -f "$OUT/vmm_obj/${src}.o" ] || [ "$WS/vendor_hh/CEngine/${src}.c" -nt "$OUT/vmm_obj/${src}.o" ]; then
-    "$CC" "${CFLAGS[@]}" -c "$WS/vendor_hh/CEngine/${src}.c" -o "$OUT/vmm_obj/${src}.o"
+    "${CC[@]}" "${CFLAGS[@]}" -c "$WS/vendor_hh/CEngine/${src}.c" -o "$OUT/vmm_obj/${src}.o"
   fi
 done
 
@@ -35,7 +39,7 @@ echo "==> Compiling Zydis..."
 for src in $(find "$WS/vendor_hh/CEngine/third_party/zydis" -name '*.c' | sort); do
   b=$(basename "$src" .c)
   if [ "${FORCE:-0}" = "1" ] || [ ! -f "$OUT/vmm_obj/z_${b}.o" ]; then
-    "$CC" "${CFLAGS[@]}" -c "$src" -o "$OUT/vmm_obj/z_${b}.o"
+    "${CC[@]}" "${CFLAGS[@]}" -c "$src" -o "$OUT/vmm_obj/z_${b}.o"
   fi
 done
 
@@ -48,10 +52,10 @@ echo "==> Compiling vmm/*.c..."
 for src in chimeravm_vmm linux_backends bm_pci_msi bm_shadow_pt bm_nvme_pt bm_vmxnet3_pt bm_pc bm_ide bm_ahci bm_ahci_pt bm_e1000 bm_e1000_pt bm_uhci bm_hda_alsa bm_hda_pt bm_uefi_x64 bm_bios_csm bm_smp bm_pci_pt bm_svga3_pt bm_vmware_bd monitor_blob; do
   extra=()
   if [[ "$src" = bm_shadow_pt || "$src" = bm_nvme_pt || "$src" = bm_vmxnet3_pt || "$src" = bm_pc || "$src" = bm_uefi_x64 || "$src" = chimeravm_vmm || "$src" = linux_backends || "$src" = bm_hda_alsa || "$src" = bm_ahci_pt || "$src" = bm_e1000_pt || "$src" = bm_hda_pt || "$src" = bm_bios_csm || "$src" = bm_ide ]]; then extra=(-Wall -Wextra -Werror -Wformat -Wsign-compare -Wunused-function -Wunused-parameter); fi
-  "$CC" "${CFLAGS[@]}" "${extra[@]}" -c "$WS/vmm/${src}.c" -o "$OUT/vmm_obj/${src}.o"
+  "${CC[@]}" "${CFLAGS[@]}" "${extra[@]}" -c "$WS/vmm/${src}.c" -o "$OUT/vmm_obj/${src}.o"
 done
 
 echo "==> Linking static chimeravm-vmm..."
-"$CC" -static -pthread -O2 "$OUT/vmm_obj/"*.o -lm -o "$OUT/chimeravm-vmm"
+"$LINK_CC" -static -pthread -O2 "$OUT/vmm_obj/"*.o -lm -o "$OUT/chimeravm-vmm"
 ls -lh "$OUT/chimeravm-vmm"
 file "$OUT/chimeravm-vmm" 2>/dev/null || true
