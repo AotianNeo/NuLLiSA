@@ -1,0 +1,37 @@
+--- a/kernel/dma/contiguous.c
++++ b/kernel/dma/contiguous.c
+@@ -208,6 +208,8 @@
+  * has been activated and all other subsystems have already allocated/reserved
+  * memory.
+  */
++struct cma *chimera_private_cma;
++
+ void __init dma_contiguous_reserve(phys_addr_t limit)
+ {
+ 	phys_addr_t selected_size = 0;
+@@ -245,6 +247,25 @@
+ 					    selected_limit,
+ 					    &dma_contiguous_default_area,
+ 					    fixed);
++#ifdef CONFIG_CHIMERAVM_EL1
++		/* A PCI aperture can divide DRAM into two memblock ranges.
++		 * Keep guest data contiguous and put upper PRIV + FB in a second area. */
++		if (!dma_contiguous_default_area && size_cmdline == -1 &&
++		    selected_size > 3ULL * SZ_1G) {
++			phys_addr_t bytes = round_down(selected_size - 1088ULL * SZ_1M,
++						       128ULL * SZ_1M);
++
++			while (bytes >= SZ_1G) {
++				if (!dma_contiguous_reserve_area(bytes, 0, limit,
++						&dma_contiguous_default_area, false))
++					break;
++				bytes -= 128ULL * SZ_1M;
++			}
++			if (dma_contiguous_default_area)
++				dma_contiguous_reserve_area(1088ULL * SZ_1M, 0, limit,
++							    &chimera_private_cma, false);
++		}
++#endif
+ 	}
+ }
+ 

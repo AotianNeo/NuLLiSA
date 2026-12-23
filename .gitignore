@@ -1,0 +1,32 @@
+# Build & runtime outputs
+build/
+vm_fusion/
+initramfs/
+*.o
+*.a
+*.ko
+*.elf
+*.efi
+*.EFI
+*.iso
+*.img
+*.vmdk
+*.qcow2
+*.hdd
+*.raw
+*.bin
+*.aml
+*.exe
+*.pdb
+*.log
+
+# Generated C blobs & upstream kernel tarballs
+vmm/monitor_blob.c
+kernel/linux-*.tar*
+
+# OS & editor junk
+.DS_Store
+*.swp
+*.swo
+__pycache__/
+*.pyc

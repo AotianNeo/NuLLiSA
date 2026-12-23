@@ -1,0 +1,125 @@
+// Exercise the actual translator, hash key, disk format and publication gate.
+#include <assert.h>
+#include "../vendor_hh/CEngine/translate.c"
+static u32 gate;
+static u16 mask;
+static unsigned value;
+static void *stress(void *p) {
+    for (unsigned i=0;i<50000;i++) {
+        if (p) {
+            smc_enter(&gate);
+            unsigned before=value;
+            __atomic_fetch_or(&mask,smc_line_mask(256,1),__ATOMIC_RELEASE);
+            assert(value==before);
+            __atomic_fetch_sub(&gate,1,__ATOMIC_SEQ_CST);
+        } else if (smc_try_write(&gate)) {
+            value++;
+            if (i&1) mask=0;
+            __atomic_store_n(&gate,0,__ATOMIC_SEQ_CST);
+        }
+    }
+    return NULL;
+}
+static u64 run(u64 rip) {
+    TrResult res;
+    if (!tr_translate_fast(0,4096,0,false,rip,false,&res)) {
+        tr_translate_prepare();
+        assert(tr_translate_commit(&res)>0);
+        tr_translate_post();
+    }
+    assert(res.arm && !res.unprotected);
+    tr_hash_insert(0,rip,res.arm);
+    return res.arm;
+}
+int main(void) {
+    assert(smc_line_mask(254,4)==3 && smc_line_mask(4095,2)==65535);
+    assert(smc_line_mask(4095,1)==32768);
+    smc_enter(&gate); assert(!smc_try_write(&gate)); gate=0;
+    pthread_t threads[8];
+    for(int i=0;i<8;i++) assert(!pthread_create(threads+i,NULL,stress,(void *)(uintptr_t)(i&1)));
+    for(int i=0;i<8;i++) pthread_join(threads[i],NULL);
+    TrConfig tc={.priv=calloc(1,PRIV_SIZE),.ram=calloc(1,1<<22),.ram_size=1<<22,
+                 .precise_flags=true,.stub_lookup=PRIV_VA+OFF_STUBS,.no_reuse=false};
+    memset(tc.priv+OFF_PAGEINFO,PI_RAM|PI_CODE,1024);
+    *(u64 *)(tc.ram+4096+256*8)=8192|7;
+    *(u64 *)(tc.ram+8192)=12288|7;
+    *(u64 *)(tc.ram+12288)=0x87;
+    ((EngineCtx *)(tc.priv+OFF_CTX))->vcpu_count=8;
+    const char *path="/tmp/test.aot";
+    setenv("LC_HVDBT_AOT_CACHE",path,1);
+    tr_init(&tc);
+    tr_set_walk_mode(0);
+    u64 rip=0xffff800000010000ULL;
+    u8 *page=tc.ram+65536;
+    for(int i=0;i<3;i++) memcpy(page+256*i,"\xe9\xfb\x1f\0\0",5);
+    u64 a=run(rip),b=run(rip+256),d=run(rip+512);
+    u16 *bits=(u16 *)(tc.priv+OFF_SMC_LINES)+16;
+    fprintf(stderr,"lines=%x\n",*bits); assert(*bits==7);
+    assert(!(*bits & smc_line_mask(800,1)));
+    page[800]=1;
+    assert(run(rip)==a && run(rip+256)==b);
+    u64 h=aot_hash_frame_cached(aot_cache,65536,page);
+    page[1]--;
+    assert(tr_invalidate_frame_ex(65536,KILL_STORE,256,~0u)==1);
+    assert(*bits==6 && aot_hash_frame_cached(aot_cache,65536,page)!=h);
+    assert(run(rip)!=a && run(rip+256)==b);
+    assert(tr_invalidate_frame_ex(65536,KILL_STORE,512,~0u)==2);
+    assert(*bits==4 && run(rip+512)==d);
+    assert(tr_invalidate_frame(65536,KILL_STORE)==1 && !*bits);
+    AotKey key={.page_hash=aot_hash_page(page),.abi_hash=aot_abi_hash,
+                .mode_bits=aot_build_mode_bits(0,false,false),.flags=aot_build_flags()};
+    const u64 orig_rip=0xfffff80010000100ULL, new_rip=0xfffff80020000100ULL;
+    // Map the original kernel VA to the first 2 MiB physical frame.
+    *(u64 *)(tc.ram+4096+496*8)=8192|7;
+    *(u64 *)(tc.ram+12288+128*8)=0x87;
+    memcpy(tc.ram+256,"\x0f\x01\xd1",3);
+    run(orig_rip);
+    AotKey xkey=key;
+    xkey.page_hash=aot_hash_page(tc.ram);
+    xkey.page_offset=256;
+    aot_close(aot_cache,true);
+    aot_cache=aot_open(path,aot_abi_hash,1<<20);
+    AotBlockView v;
+    assert(aot_lookup(aot_cache,&key,&v));
+    u32 code[PAR_CODE_CAP]; PcMap maps[PAR_PCM_CAP];
+    assert(aot_materialize(aot_cache,&v,rip,code,PAR_CODE_CAP,maps,PAR_PCM_CAP,0,0,&aot_stubs,NULL,NULL));
+    AotBlockView x;
+    assert(aot_lookup(aot_cache,&xkey,&x) && x.orig_rip==orig_rip);
+    assert(aot_materialize(aot_cache,&x,new_rip,code,PAR_CODE_CAP,maps,PAR_PCM_CAP,0,0,&aot_stubs,NULL,NULL));
+    // Decode 64-bit move-wide instructions targeting S1 before SVC_AVX_MODE.
+    u64 loaded=0;
+    bool initialized=false, checked=false;
+    for (u32 i=0;i<x.code_words;i++) {
+        u32 w=code[i];
+        if (w==(0xd4000001u | (SVC_AVX_MODE<<5))) {
+            assert(initialized && loaded==new_rip+3);
+            checked=true;
+            break;
+        }
+        if ((w&31)!=S1 || (w&0x9f800000u)!=0x92800000u) continue;
+        unsigned shift=((w>>21)&3)*16;
+        u64 imm=(u64)((w>>5)&65535)<<shift;
+        switch ((w>>29)&3) {
+        case 0: loaded=~imm; initialized=true; break; // MOVN
+        case 2: loaded=imm; initialized=true; break; // MOVZ
+        case 3: loaded=(loaded&~(0xffffULL<<shift))|imm; break; // MOVK
+        }
+    }
+    assert(checked);
+    puts("PASS XSETBV KASLR relocation");
+    tr_aot_report();
+    AotCache *bad=aot_open(path,aot_abi_hash+1,1<<20);
+    assert(aot_get_stats(bad).abi_mismatches_ignored && !aot_lookup(bad,&key,&v));
+    aot_close(bad,false);
+    setenv("LC_HVDBT_AOT_USER_T1","1",1);
+    AotCache *restricted=aot_open("/tmp/restricted.aot",aot_abi_hash,1<<20);
+    assert(!aot_record(restricted,&v));
+    v.key.mode_bits |= 3U;
+    assert(aot_record(restricted,&v));
+    assert(aot_lookup(restricted,&v.key,NULL));
+    assert(!aot_materialize(restricted,&v,rip+4096,code,PAR_CODE_CAP,maps,PAR_PCM_CAP,0,0,&aot_stubs,NULL,NULL));
+    v.key.mode_bits |= AOT_MODE_IS_T2;
+    assert(!aot_record(restricted,&v));
+    aot_close(restricted,false);
+    puts("PASS subpage, gate, AOT reload and ABI rejection");
+}

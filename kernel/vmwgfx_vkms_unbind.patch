@@ -1,0 +1,22 @@
+--- a/drivers/gpu/drm/vmwgfx/vmwgfx_vkms.c
++++ b/drivers/gpu/drm/vmwgfx/vmwgfx_vkms.c
+@@ -308,7 +308,8 @@
+ 	if (!vmw->vkms_enabled)
+ 		return;
+ 
+-	hrtimer_cancel(&du->vkms.timer);
++	if (du->vkms.timer.base)
++		hrtimer_cancel(&du->vkms.timer);
+ 	du->vkms.surface = NULL;
+ 	du->vkms.period_ns = ktime_set(0, 0);
+ }
+@@ -339,7 +340,8 @@
+ 	if (du->vkms.surface)
+ 		vmw_surface_unreference(&du->vkms.surface);
+ 	WARN_ON(work_pending(&du->vkms.crc_generator_work));
+-	hrtimer_cancel(&du->vkms.timer);
++	if (du->vkms.timer.base)
++		hrtimer_cancel(&du->vkms.timer);
+ }
+ 
+ void

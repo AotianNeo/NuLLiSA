@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+WS=/ws
+OUT=/out
+mkdir -p "$OUT/vmm_obj"
+
+CC=clang
+CFLAGS=(
+  -O2 -march=armv8.5-a+crc -ffixed-x18 -pthread -D_GNU_SOURCE
+  -I"$WS/vmm/linux_compat"
+  -I/usr/include/libdrm
+  -I"$WS/vendor_hh/CEngine/include"
+  -I"$WS/vendor_hh/CEngine"
+  -I"$WS/vendor_hh/CEngine/third_party/zydis"
+  -I"$WS/vendor_hh/CEngine/third_party/box64"
+  -I"$WS/vmm"
+  -I"$WS/kmod"
+  -include "$WS/vmm/linux_compat/linux_pthread_compat.h"
+  -DZYDIS_STATIC_BUILD -DZYCORE_STATIC_BUILD
+  -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare -Wno-format
+)
+
+if [ "${HDA_CAPTURE:-0}" = "1" ]; then
+  CFLAGS+=(-DHDA_CAPTURE)
+fi
+
+echo "==> Compiling CEngine (with real pthread + tier2.c + aot_cache.c)..."
+for src in translate x86_decode emit_int emit_sse emit_x87 emit_ext tier2 aot_cache tr_profile latency; do
+  if [ "${FORCE:-0}" = "1" ] || [ ! -f "$OUT/vmm_obj/${src}.o" ] || [ "$WS/vendor_hh/CEngine/${src}.c" -nt "$OUT/vmm_obj/${src}.o" ]; then
+    "$CC" "${CFLAGS[@]}" -c "$WS/vendor_hh/CEngine/${src}.c" -o "$OUT/vmm_obj/${src}.o"
+  fi
+done
+
+echo "==> Compiling Zydis..."
+for src in $(find "$WS/vendor_hh/CEngine/third_party/zydis" -name '*.c' | sort); do
+  b=$(basename "$src" .c)
+  if [ "${FORCE:-0}" = "1" ] || [ ! -f "$OUT/vmm_obj/z_${b}.o" ]; then
+    "$CC" "${CFLAGS[@]}" -c "$src" -o "$OUT/vmm_obj/z_${b}.o"
+  fi
+done
+
+if [ ! -f "$WS/vmm/monitor_blob.c" ]; then
+  echo "==> Generating monitor_blob.c..."
+  bash "$WS/scripts/build_monitor.sh"
+fi
+
+echo "==> Compiling vmm/*.c..."
+for src in chimeravm_vmm linux_backends bm_pci_msi bm_shadow_pt bm_nvme_pt bm_vmxnet3_pt bm_pc bm_ide bm_ahci bm_ahci_pt bm_e1000 bm_e1000_pt bm_uhci bm_hda_alsa bm_hda_pt bm_uefi_x64 bm_bios_csm bm_smp bm_pci_pt bm_svga3_pt bm_vmware_bd monitor_blob; do
+  extra=()
+  if [[ "$src" = bm_shadow_pt || "$src" = bm_nvme_pt || "$src" = bm_vmxnet3_pt || "$src" = bm_pc || "$src" = bm_uefi_x64 || "$src" = chimeravm_vmm || "$src" = linux_backends || "$src" = bm_hda_alsa || "$src" = bm_ahci_pt || "$src" = bm_e1000_pt || "$src" = bm_hda_pt || "$src" = bm_bios_csm || "$src" = bm_ide ]]; then extra=(-Wall -Wextra -Werror -Wformat -Wsign-compare -Wunused-function -Wunused-parameter); fi
+  "$CC" "${CFLAGS[@]}" "${extra[@]}" -c "$WS/vmm/${src}.c" -o "$OUT/vmm_obj/${src}.o"
+done
+
+echo "==> Linking static chimeravm-vmm..."
+"$CC" -static -pthread -O2 "$OUT/vmm_obj/"*.o -lm -o "$OUT/chimeravm-vmm"
+ls -lh "$OUT/chimeravm-vmm"
+file "$OUT/chimeravm-vmm" 2>/dev/null || true

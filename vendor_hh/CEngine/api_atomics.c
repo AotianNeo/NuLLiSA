@@ -1,0 +1,82 @@
+// Host-side atomics on state shared with the monitor. Swift has no atomics on imported C fields.
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include "engine_abi.h"
+#include "engine_api.h"
+
+void engine_spin_hint(void) { __asm__ volatile("yield"); }
+
+void engine_ctx_post_vector(void *ctx, uint8_t vector, bool level) {
+    EngineCtx *c = ctx;
+    uint32_t bit = 1u << (vector & 31);
+    if (level)
+        __atomic_fetch_or(&c->apic_host_level[vector / 32], bit, __ATOMIC_RELEASE);
+    else
+        __atomic_fetch_and(&c->apic_host_level[vector / 32], ~bit, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&c->apic_host_irr[vector / 32], bit, __ATOMIC_RELEASE);
+}
+
+void engine_ctx_set_stop(void *ctx) { __atomic_store_n(&((EngineCtx *)ctx)->stop_requested, 1, __ATOMIC_RELEASE); }
+
+void engine_ctx_set_irq_line(void *ctx, bool level) { __atomic_store_n(&((EngineCtx *)ctx)->irq_line, level, __ATOMIC_RELEASE); }
+
+bool engine_ctx_has_fast_ipi(void *ctx) {
+    EngineCtx *c = ctx;
+    if (__atomic_load_n(&c->hybrid_fast_irr_prio, __ATOMIC_ACQUIRE) != 0)
+        return true;
+    for (int i = 0; i < 8; i++) {
+        if (__atomic_load_n(&c->apic_host_irr[i], __ATOMIC_ACQUIRE) != 0)
+            return true;
+    }
+    return false;
+}
+
+// Puts each frame of a written range that holds code or page tables on the monitor's list. True if there were any: the vCPU then needs a kick.
+// Uses CAS reservation on note_head (never advancing past NOTE_RING_CAP) + hierarchical note_summary bitmap so full-ring
+// overflow neither leaves permanent zero holes nor misses concurrent lower-frame writes.
+bool engine_ctx_note_write(void *ctx, unsigned char *page_info, uint32_t *note_ring, uint64_t *note_summary, uint64_t gpa, uint64_t bytes) {
+    EngineCtx *c = ctx;
+    bool any = false;
+    if (!bytes || gpa >= c->ram_size)
+        return false;
+    uint64_t top = (bytes < c->ram_size - gpa) ? (gpa + bytes) : c->ram_size;
+    for (uint64_t at = gpa & ~0xFFFULL; at < top; at += 4096) {
+        uint32_t fr = (uint32_t)(at >> 12);
+        unsigned char pi = __atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE);
+        if (!(pi & (PI_CODE | PI_PT)) || (pi & PI_NOTE))
+            continue;
+        if (__atomic_fetch_or(&page_info[fr], PI_NOTE, __ATOMIC_SEQ_CST) & PI_NOTE)
+            continue;
+        any = true;
+        // Publish summary bit with SEQ_CST before ring reservation or overflow flag so overflow rescans never miss fr.
+        uint32_t grp = fr >> NOTE_SUMMARY_SHIFT;
+        __atomic_fetch_or(&note_summary[grp >> 6], 1ULL << (grp & 63U), __ATOMIC_SEQ_CST);
+        uint32_t head = __atomic_load_n(&c->note_head, __ATOMIC_ACQUIRE);
+        for (;;) {
+            uint32_t tail = __atomic_load_n(&c->note_tail, __ATOMIC_ACQUIRE);
+            if ((uint32_t)(head - tail) >= NOTE_RING_CAP) {
+                __atomic_store_n(&c->note_overflow, 1, __ATOMIC_SEQ_CST);
+                break;
+            }
+            if (__atomic_compare_exchange_n(&c->note_head, &head, head + 1U, true,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&note_ring[head & NOTE_RING_MASK], fr + 1U, __ATOMIC_RELEASE);
+                break;
+            }
+        }
+    }
+    return any;
+}
+
+// RAM mapped as QEMU's memory-backend-shm does it, for the hybrid test. shm_open is variadic, so Swift can't call it.
+void *engine_test_shared_ram(uint64_t bytes) {
+    char name[] = "/lc-engine-test-ram";
+    int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    shm_unlink(name);
+    if (fd < 0 || ftruncate(fd, (off_t)bytes) != 0)
+        return NULL;
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    return p == MAP_FAILED ? NULL : p;
+}
