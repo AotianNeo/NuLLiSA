@@ -17,11 +17,23 @@ int main(void) {
     command = 6;
     bar = 0x10000;
     notify = irq;
+    assert(bm_ahci_pt_pci_read(0x34, 1) == 0x80);
+    assert(bm_ahci_pt_pci_read(6, 2) & 0x10);
     wr(GHC, 2);
     for (int mode = 0; mode <= 1; mode++) {
         msi = mode;
         edges = 0;
         regs[IS / 4] = 6;
+        irq_wait_failed = false;
+        assert(!bm_ahci_pt_needs_poll());
+        a.io = NULL; // A healthy worker owns all completion reads.
+        pthread_mutex_lock(&mu);
+        bm_ahci_pt_poll();
+        pthread_mutex_unlock(&mu);
+        assert(!edges && !bm_ahci_pt_irq_pending());
+        a.io = regs;
+        irq_wait_failed = true;
+        assert(bm_ahci_pt_needs_poll());
         bm_ahci_pt_poll();
         assert(edges == 1 && pending);
         bm_ahci_pt_mmio_write(bar + IS, 4, 2);
@@ -41,5 +53,7 @@ int main(void) {
     p->staged = 4;
     bm_ahci_pt_mmio_write(bar + base(1) + SCTL, 1, 1);
     assert(!p->issued && !p->staged && a.completed == 1);
-    puts("PASS AHCI single MSI, INTx, engine stop and COMRESET");
+    active = false;
+    assert(!bm_ahci_pt_needs_poll());
+    puts("PASS AHCI worker, WAIT failure, single MSI, INTx, engine stop and COMRESET");
 }

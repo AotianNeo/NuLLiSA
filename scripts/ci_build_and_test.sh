@@ -108,6 +108,7 @@ run_suite "ahci_pt_msi" bash /ws/tests/ahci_pt_msi.sh
 run_suite "nvme_pt" bash /ws/tests/nvme_pt.sh
 run_suite "vmxnet3_pt" bash /ws/tests/vmxnet3_pt.sh
 run_suite "idle_slots" bash /ws/tests/idle_slots.sh
+run_suite "wave3_eviction" bash /ws/tests/wave3_eviction.sh
 run_suite "wave3b" bash /ws/tests/wave3b.sh
 run_suite "wave4a" bash /ws/tests/wave4a.sh
 run_suite "vm3d_vsync" bash /ws/tests/vm3d_vsync.sh

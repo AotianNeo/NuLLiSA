@@ -334,13 +334,28 @@ static void t2_t1_map_insert(u32 idx, u32 bucket, u32 pos) {
         t2_t1_map[idx] = (bucket << 24) | (pos + 1U);
 }
 
+// Reset surviving P0 descriptors on first use. All access paths hold
+// t2_meta_lock. Preserve the T1 slot generation and never revive a kill.
+static u64 reset_epoch0;
+static T2LoopDesc *t2_refresh_locked(T2LoopDesc *ld) {
+    if (!ld->part && ld->state != T2_DEAD && reset_epoch0 &&
+        (ld->epoch >> 32) != reset_epoch0) {
+        ld->state = T2_IDLE;
+        ld->hits = ld->attempts = ld->ic_defer_cnt = 0;
+        ld->has_pending_ic = ld->prio_eager_pending = false;
+        ld->ic_wait_start_ms = 0;
+        ld->epoch = (reset_epoch0 << 32) | (ld->epoch & 0xffffffffULL);
+    }
+    return ld;
+}
+
 static T2LoopDesc *t2_t1_map_find(u32 idx) {
     if (!t2_t1_map || idx >= T2_INDEX_COUNT) return NULL;
     u32 enc = t2_t1_map[idx], b = enc >> 24, pos = (enc & 0xffffffU) - 1U;
     // Old positions may be occupied by different descriptors after recycling.
     if (b >= T2_BUCKETS || pos >= t2_bucket_cnt[b]) return NULL;
     T2LoopDesc *ld = &t2_buckets[b][pos];
-    return ld->t1_idx == idx && ld->state != T2_DEAD ? ld : NULL;
+    return ld->t1_idx == idx && ld->state != T2_DEAD ? t2_refresh_locked(ld) : NULL;
 }
 
 static void t2_t1_map_remove(u32 idx) {
@@ -5617,7 +5632,7 @@ static T2LoopDesc *t2_find_by_word_locked(u32 word) {
     if (lo == 0)
         return NULL;
     T2LoopDesc *ld = &arr[lo - 1];
-    return (word >= ld->entry_word && word < ld->entry_word + ld->arm_words) ? ld : NULL;
+    return (word >= ld->entry_word && word < ld->entry_word + ld->arm_words) ? t2_refresh_locked(ld) : NULL;
 }
 
 static void *t2_worker_main(void *arg);
@@ -5698,7 +5713,7 @@ static int t2_collect_batch_locked(T2LoopDesc batch[16], int batch_max, u32 vc,
             while (budget-- && prio_pending[b] && batch_n < prio_batch_max) {
                 if (cursor->priority_pos[b] >= cnt) cursor->priority_pos[b] = 0;
                 u32 i = cursor->priority_pos[b]++;
-                T2LoopDesc *ld = &arr[i];
+                T2LoopDesc *ld = t2_refresh_locked(&arr[i]);
                 if (ld->state != T2_IDLE || !ld->prio_eager_pending)
                     continue;
                 if (ld->attempts < 2) {
@@ -5879,7 +5894,7 @@ static void *t2_worker_main(void *arg) {
                 while (budget-- && ic_pending[b] && batch_n < batch_max) {
                     if (cursor.ic_pos[b] >= cnt) cursor.ic_pos[b] = 0;
                     u32 i = cursor.ic_pos[b]++;
-                    T2LoopDesc *ld = &arr[i];
+                    T2LoopDesc *ld = t2_refresh_locked(&arr[i]);
                     if (ld->state != T2_IDLE || !ld->has_pending_ic)
                         continue;
                     bool ready = false;
@@ -6099,6 +6114,7 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
             t2_buckets[b] = calloc(T2_MAX_LOOPS_PER_BUCKET, sizeof(T2LoopDesc));
         t2_bucket_cnt[b] = 0;
     }
+    reset_epoch0 = 0;
     t2_stat_registered = t2_stat_samples = t2_stat_compiled = t2_stat_promoted = 0;
     t2_stat_batch_backlog = t2_stat_ring_overrun = 0;
     t2_stat_unrolled = t2_stat_unrolled4 = t2_stat_ro_ymm_loops = t2_stat_res_ymm_loops = 0;
@@ -6235,30 +6251,23 @@ void t2_on_flush(bool everything, int evicted_p0_slot, bool reset_t2_p0, u64 new
         if (evicted_p0_slot >= 0 && evicted_p0_slot < (int)P0_SLOTS) {
             t2_clear_bucket((u32)evicted_p0_slot);
             if (reset_t2_p0) {
-                for (u32 b = 0; b < P0_SLOTS; b++) {
-                    if (b == (u32)evicted_p0_slot || !t2_buckets[b])
-                        continue;
-                    T2LoopDesc *arr = t2_buckets[b];
-                    u32 cnt = t2_bucket_cnt[b];
-                    for (u32 i = 0; i < cnt; i++) {
-                        if (arr[i].state != T2_DEAD) {
-                            arr[i].state = T2_IDLE;
-                            arr[i].hits = 0;
-                            arr[i].attempts = 0;
-                            arr[i].has_pending_ic = false;
-                            arr[i].prio_eager_pending = false;
-                            arr[i].ic_defer_cnt = 0;
-                            arr[i].ic_wait_start_ms = 0;
-                            arr[i].epoch = (new_epoch0 << 32) | (arr[i].epoch & 0xFFFFFFFFULL);
-                        }
-                    }
+                reset_epoch0 = new_epoch0;
+                // The old P0 pending flags now belong to the old epoch.
+                // Keep private pending work and all its counters intact.
+                for (u32 b = 0; b < P0_SLOTS; ++b) {
+                    __atomic_fetch_sub(&t2_pending_ic_cnt, ic_pending[b], __ATOMIC_RELEASE);
+                    __atomic_fetch_sub(&t2_pending_prio_cnt, prio_pending[b], __ATOMIC_RELEASE);
+                    ic_pending[b] = prio_pending[b] = 0;
                 }
             }
         } else if (evicted_p0_slot < 0) {
             t2_clear_bucket(4U); // private p1 flush
         }
     }
-    if (everything || reset_t2_p0) t2_recount_pending_ic_locked();
+    if (everything) {
+        reset_epoch0 = 0;
+        t2_recount_pending_ic_locked();
+    }
     pthread_mutex_unlock(&t2_meta_lock);
 }
 

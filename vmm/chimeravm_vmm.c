@@ -592,6 +592,16 @@ static struct { uint64_t ack, body, park, ring, tick_ms; } park_log[128];
 static unsigned park_count;
 
 static void flush_cc_smp(int owner) {
+    /* A second rotation can arrive early (e.g. kernel slot exhaustion).
+     * Finish any outstanding unlink in bounded writer sections while the
+     * peers are still running. A competing owner needs our park ack before
+     * it can retire another range. Never wait for it with tr_lock held. */
+    while (!__atomic_load_n(&g_park_req, __ATOMIC_ACQUIRE)) {
+        tr_take(false);
+        bool more = tr_reclaim_slice();
+        pthread_rwlock_unlock(&g_tr_lock);
+        if (!more) break;
+    }
     pthread_mutex_lock(&g_park_lock);
     if (g_park_req) {
         pthread_mutex_unlock(&g_park_lock);
@@ -711,7 +721,9 @@ static uint32_t poll_and_sample_dev_irqs(void) {
      * exposes lockless acquire irq_pending() (AHCI); zero locks nested with g_dev_lock. */
     uint32_t mask = 0;
     mask |= bm_ide_irq_mask();
-    if (!bm_msi_enabled(2) && bm_ahci_pt_active()) bm_ahci_pt_poll();
+    /* The IRQ worker publishes both MSI and INTx completions. Fall back
+     * to BAR reads only after a permanent WAIT failure. */
+    if (bm_ahci_pt_needs_poll()) bm_ahci_pt_poll();
     if (!bm_msi_enabled(2) && (bm_ahci_pt_active() ? bm_ahci_pt_irq_pending() : bm_ahci_irq_pending())) mask |= BM_PC_IRQ_AHCI;
 
     if (!bm_vmxnet3.active && !bm_e1000_pt_active()) bm_e1000_poll();
@@ -1180,7 +1192,7 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
                 pthread_rwlock_unlock(&g_tr_lock);
                 continue;
             }
-            // A slice may take 60 us. Keep optional reclamation out of
+            // Bound optional slices to a 12 us target. Keep optional reclamation out of
             // an ISR/DPC burst. ID allocation and parked flush retain
             // their mandatory reclamation barriers.
             if (c->cpl || c->apic_tpr < 32) tr_reclaim_cooperative(&tr_waiters);
@@ -2364,7 +2376,9 @@ int main(int argc, char **argv) {
     if (n_host > 1) {
         cpu_set_t workers;
         CPU_ZERO(&workers);
-        for (int i = 1; i < n_host && i < 8; ++i) CPU_SET(i, &workers);
+        /* IRQ workers already use 1..4. Exclude the remaining APs
+         * from the inherited service mask as well. */
+        for (int i = 1; i < n_host && i < 5; ++i) CPU_SET(i, &workers);
         pthread_setaffinity_np(pthread_self(), sizeof workers, &workers);
     }
     shadow_args=(ShadowArgs){g_dev_fd,g_ram,g_priv,g_ram_size,g_info.ram_pa,g_info.priv_upper_pa,g_info.priv_size,post_message,irq_fast_notify};

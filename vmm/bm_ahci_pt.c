@@ -54,6 +54,7 @@ typedef struct {
 } Port;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool active, pending;
+static atomic_bool irq_wait_failed;
 static _Atomic uint32_t bar, command;
 static void (*notify)(void);
 static struct {
@@ -223,6 +224,7 @@ static void *wait_irq(void *arg) {
             if (errno == EINTR)
                 continue;
             perror("[AHCI-PT] IRQ wait");
+            atomic_store_explicit(&irq_wait_failed, true, memory_order_release);
             break;
         }
         if (last == c.count)
@@ -237,9 +239,13 @@ static void *wait_irq(void *arg) {
     }
     return NULL;
 }
+bool bm_ahci_pt_needs_poll(void) {
+    return atomic_load_explicit(&irq_wait_failed, memory_order_acquire) && active;
+}
 void bm_ahci_pt_poll(void) {
+    if (!bm_ahci_pt_needs_poll()) return;
     pthread_mutex_lock(&mu);
-    Callback cb = active ? service(false) : NULL;
+    Callback cb = bm_ahci_pt_needs_poll() ? service(false) : NULL;
     pthread_mutex_unlock(&mu);
     if (cb)
         cb();
@@ -619,6 +625,7 @@ bool bm_ahci_pt_init(int fd, uint8_t *ram, uint64_t size, uint64_t pa, uint8_t *
     command = bm_ahci_pci_read(4, 2);
     fprintf(stderr, "[AHCI-PT] inherited BAR5=%#x command=%#x\n", bar, command);
     pending = false;
+    irq_wait_failed = false;
     active = true;
     if (pthread_create(&a.thread, NULL, wait_irq, NULL)) {
         active = false;

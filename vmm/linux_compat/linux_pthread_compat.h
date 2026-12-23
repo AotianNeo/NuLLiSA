@@ -7,9 +7,10 @@
 static inline void linux_background_affinity(void) {
     cpu_set_t set;
     CPU_ZERO(&set);
-    for (int i = 4; i < 8; ++i) CPU_SET(i, &set);
+    // Share the device service CPUs. Leave the other APs to runners.
+    for (int i = 1; i < 5; ++i) CPU_SET(i, &set);
     if (pthread_setaffinity_np(pthread_self(), sizeof set, &set)) {
-        for (int i = 1; i < 4; ++i) CPU_SET(i, &set);
+        for (int i = 5; i < 8; ++i) CPU_SET(i, &set);
         pthread_setaffinity_np(pthread_self(), sizeof set, &set);
     }
 }

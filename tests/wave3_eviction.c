@@ -140,6 +140,18 @@ static void test_retire(void) {
     assert(map_find(KEY_DOMAIN,4096)==1);
     tr_invalidate_frame_ex(4096,KILL_STORE,4096,~0u);
     assert(tr_reclaim_slice() && retired_done <= 64);
+    // Even under permanent contention, never force the entire old
+    // range through the next allocation or park. Model a producer that
+    // has consumed a quarter of a slot with a waiter on every call.
+    u32 original = p0_block_count[p0_cur_slot];
+    p0_block_count[p0_cur_slot] = n / 4;
+    while (retired_done < n / 2) {
+        u32 before = retired_done;
+        assert(tr_reclaim_cooperative(&waiters) && retired_done == before + 4);
+        assert(map_find(KEY_DOMAIN,4096)==1);
+    }
+    assert(tr_reclaim_cooperative(&waiters) && retired_done == n / 2);
+    p0_block_count[p0_cur_slot] = original;
     while (tr_reclaim_slice()) assert(map_find(KEY_DOMAIN,4096)==1);
     assert(map_live==1 && !map_dead && !dead_slots[ds]);
     map_remove_exact(KEY_DOMAIN,4096,1);
@@ -180,6 +192,86 @@ static void test_kernel_frontier(void) {
     tr_flush_parked(false);
     while (tr_reclaim_slice()) {}
     assert(!map_live && !frame_head[n] && !page_head[page_slot(fresh->rip)]);
+}
+
+static void test_t2_detach(void) {
+    // An old execution can still trap or be killed after T1 switches
+    // back to the original NOP, until the next park.
+    HostBlock *hb = &hblocks[7];
+    memset(hb,0,sizeof *hb);
+    hb->t2_meta_idx = 1;
+    hb->t2_entry_word = CC_T2_WORD0;
+    hb->t2_patch_word = 128;
+    cc_base[128] = 0x14000000;
+    t2_meta[0][0] = (T2BlockMeta){.t1_idx=7,.p0_slot=0,.entry_word=CC_T2_WORD0};
+    t2_pcmap_used[0] = T2_PCMAP_ENTRIES;
+    t2_block_cnt[0] = 1;
+    cc_t2_cursor[0] = cc_base + CC_T2_WORD0 + 32768;
+    memset(cc_base+CC_T2_WORD0,0x4a,32768*4);
+    for (int attempt=0; !t2_detached && attempt<10; ++attempt)
+        preclean_t2(mach_absolute_time());
+    assert(t2_detached==1 && cc_base[128]==WORD_NOP);
+    t2_check_owner(hb,7,0);
+    assert(hb->t2_entry_word && hb->t2_meta_idx==1);
+    assert(cc_base[CC_T2_WORD0]==0x4a4a4a4a);
+    p0_ring_need_evict = true;
+    tr_flush_parked(false);
+    assert(!t2_detached && !t2_block_cnt[0]);
+    for (u32 i=0; i<P0_PREFETCH_GUARD_WORDS; ++i) assert(!cc_base[CC_T2_WORD0+i]);
+    assert(cc_base[CC_T2_WORD0+16384]==0x4a4a4a4a);
+    // Simulate a new generation occupying the exact same address.
+    t2_meta[0][0].t1_idx=8;
+    t2_block_cnt[0]=1;
+    t2_check_owner(hb,7,0);
+    assert(!hb->t2_entry_word && !hb->t2_meta_idx && !t2_meta[0][0].dead);
+    t2_block_cnt[0]=0;
+    t2_guard(cc_base+CC_T2_WORD0+16384);
+    assert(!cc_base[CC_T2_WORD0+16384] && !cc_base[CC_T2_WORD0+17407]);
+}
+
+static void test_user_ring(void) {
+    // Exercise the real advance path, including the first inline switch,
+    // a stale indirect entry reinserted after preclean and a full wrap.
+    tr_cpl = 3;
+    for (unsigned step = 0; step < 9; ++step) {
+        u32 cur = p0_cur_slot, next = p0_next_ring_slot(cur);
+        u32 old = p0_next_ring_slot(next);
+        assert(next != old && !p0_block_count[next] && !retired_count);
+        u32 id = p0_claim_id(cur);
+        HostBlock *b = &hblocks[id];
+        memset(b, 0, sizeof *b);
+        memset(b->frame, 0xff, sizeof b->frame);
+        b->rip = 0x20000 + cur * 4096;
+        b->view = KEY_DOMAIN;
+        b->registered = true;
+        b->entry_word = engine_p0_slot_word_base(cur);
+        b->p0_slot = cur;
+        block_table[id].arm_off = b->entry_word;
+        block_table[id].arm_words = 4;
+        link_block(id);
+        map_insert(KEY_DOMAIN,b->rip,id+1);
+        p0_pcmap_used[cur] = engine_p0_map_base(cur+1);
+        if (!step) {
+            assert(!part_full(0) && p0_try_advance_empty_slot());
+        } else {
+            assert(part_full(0) && !p0_try_advance_empty_slot());
+            u32 victim = engine_p0_first(old);
+            HostBlock *v = &hblocks[victim];
+            u64 arm = tr_cc_va(cc_base+v->entry_word);
+            u32 h = crc32c64(v->rip) & (HASH_ENTRIES-1);
+            tr_hash_insert(0,v->rip,arm);
+            for (unsigned i=0; i<64; ++i) tr_reclaim_slice();
+            assert(hash_table(0)[2*h]==1);
+            tr_hash_insert(0,v->rip,arm);
+            tr_flush_parked(false);
+            assert(retired(victim) && !p0_block_count[old] && !p0_slot_gen[old]);
+            assert(hash_table(0)[2*h]==1 && !map_find(KEY_DOMAIN,v->rip));
+            assert(map_find(KEY_DOMAIN,b->rip)==id+1);
+            while (tr_reclaim_slice()) {}
+        }
+        assert(p0_cur_slot==next && p0_slot_gen[next] && !p0_block_count[next]);
+    }
+    tr_cpl = 0;
 }
 
 static void test_view_slices(void) {
@@ -232,6 +324,8 @@ int main(void) {
     assert(engine_p0_first(P0_SLOTS)==BLOCKS_MAX && engine_p0_map_base(P0_SLOTS)==PCMAP_ENTRIES);
     assert(engine_p0_slot_of_word(CC_T2_WORD0)==-1 && engine_p0_slot_of_word(CC_SIZE/4)==-1);
     test_kernel_frontier();
+    test_t2_detach();
+    test_user_ring();
     p0_ring_evictions=0;
     pthread_t th[8];
     pthread_barrier_init(&round_gate,NULL,8);

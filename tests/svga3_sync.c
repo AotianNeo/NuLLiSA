@@ -3,6 +3,7 @@ static void stall_write(unsigned);
 #define SVGA_TEST_WRITE(off) stall_write(off)
 #include "../vmm/bm_svga3_pt.c"
 void bm_pin_worker(unsigned core) { assert(core==5); }
+bool bm_msi_enabled(unsigned slot) { assert(slot==5); return false; }
 static void wr(unsigned idx, unsigned value) {
     bm_svga3_pt_io_write(0x1000,4,idx);
     bm_svga3_pt_io_write(0x1001,4,value);
@@ -57,8 +58,36 @@ int main(void) {
     uint32_t bar[1024]={0}, guest[16]={0}, dma[16]={SVGA_CB_STATUS_COMPLETED,7};
     g_active=true; g_io_base=0x1000; g_bar0=(void*)bar; g_bar0_len=sizeof bar;
     g_ram=(void*)guest; g_ram_size=sizeof guest; g_dma_va=(void*)dma;
+    BmSvgaSelector box={.enabled=BM_SELECTOR_MAGIC};
+    selector=&box; svga_state=&box.state;
+    uint32_t high=0xabc;
+    bm_selector_set(&box,0,49);
+    assert(bm_selector_io(&box,0,1,true,&high));
+    assert(svga_reg_read_off(SVGA_REG_CMD_HI,4)==high && !box.slot[0].pending);
+    svga_reg_write_off(SVGA_REG_CMD_HI,4,0x1234);
+    bm_selector_set(&box,1,49);
+    assert(bm_selector_io(&box,1,1,false,&high) && high==0x1234);
+    assert(!bar[49] && !bar[48]);
+    selector=NULL; svga_state=&standalone;
     contention(SVGA_REG_SYNC);
     contention(SVGA_REG_CMD_LO);
+    /* Do not wait for a descheduled latch owner on the BSP. A retry
+     * must still publish both the output header and the cause. */
+    alarm(5);
+    g_irq_th_run = true;
+    g_cb_track[0]=(CbTrack){.active=true,.cb_seq=41};
+    g_cb_active_mask=1;
+    pthread_mutex_lock(&g_irq_lock);
+    bm_svga3_pt_poll();
+    assert(g_cb_active_mask==1 && !guest[0] && !guest[1] && !g_irq_status_latch);
+    pthread_mutex_unlock(&g_irq_lock);
+    bm_svga3_pt_poll();
+    assert(!g_cb_active_mask && guest[0]==dma[0] && guest[1]==7);
+    assert(g_irq_status_latch==SVGA_IRQFLAG_COMMAND_BUFFER);
+    bm_svga3_pt_io_write(0x1008,4,SVGA_IRQFLAG_COMMAND_BUFFER);
+    assert(!g_irq_status_latch);
+    g_irq_th_run = false;
+    alarm(0);
     for (int i=0;i<3;i++) {
         g_cb_track[0]=(CbTrack){.active=true,.no_irq=true,.cb_seq=42};
         g_cb_active_mask=1;

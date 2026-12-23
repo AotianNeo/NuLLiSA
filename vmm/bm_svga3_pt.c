@@ -15,6 +15,8 @@
 #include <errno.h>
 #include <stdatomic.h>
 #include <pthread.h>
+#include <sched.h>
+#include <sys/prctl.h>
 #include <stdio.h>
 #define BM_DMA_DEVICE "SVGA3"
 #include "bm_dma_trace.h"
@@ -430,7 +432,8 @@ static uint32_t g_scr_w = 1024U;
 static uint32_t g_scr_h = 768U;
 static uint32_t g_bpl = 4096U;
 static uint32_t g_fb_offset = 0U;
-static uint32_t g_guest_cmd_hi = 0U;
+// The monitor and all fallback paths share the guest high register.
+#define g_guest_cmd_hi (svga_state->cmd_hi)
 static uint32_t g_guest_prepend_hi = 0U;
 static uint32_t g_guest_gmr_id = 0U;
 #define g_guest_irq_mask (svga_state->mask)
@@ -1625,16 +1628,22 @@ static bool xlate_cmd_stream(uint8_t *buf, uint32_t len, uint32_t ctx_id,
     return true;
 }
 
-/* Serialize latch, W1C and mask changes so unmask cannot miss a producer. */
-static bool latch_irq_locked(uint32_t bits) {
-    if (!bits) return false;
-    pthread_mutex_lock(&g_irq_lock);
+/* Caller holds g_irq_lock across the mask sample. */
+static bool latch_irq_held(uint32_t bits) {
     guest_irq_enter();
     g_irq_reassert |= bits & g_irq_sample;
     uint32_t prev = __atomic_fetch_or(&g_irq_status_latch, bits, __ATOMIC_RELEASE);
     guest_irq_leave();
-    pthread_mutex_unlock(&g_irq_lock);
     return (bits & ~prev & __atomic_load_n(&g_guest_irq_mask, __ATOMIC_RELAXED)) != 0;
+}
+
+/* Serialize latch, W1C and mask changes so unmask cannot miss a producer. */
+static bool latch_irq_locked(uint32_t bits) {
+    if (!bits) return false;
+    pthread_mutex_lock(&g_irq_lock);
+    bool notify = latch_irq_held(bits);
+    pthread_mutex_unlock(&g_irq_lock);
+    return notify;
 }
 
 /* g_irq_lock serializes the predicate, mask transitions and W1C.
@@ -1669,11 +1678,15 @@ static uint64_t monotonic_ns(void) {
 }
 
 static void *vsync_main(void *arg) {
-    /* Bound dispatch jitter behind a busy vCPU. This worker sleeps each
-     * period and never takes the command-buffer mutex. */
-    bm_pin_worker(5);
-    struct sched_param param = { .sched_priority = 1 };
-    (void)pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
+    /* Stay on the fair scheduler. Let Linux choose an available worker
+     * CPU so one runner no longer takes every VSYNC preemption.
+     * Reapply the service mask on S3 resume (created by the pinned BSP).
+     * Keep the absolute periodic sleep precise without polling. */
+    cpu_set_t workers;
+    CPU_ZERO(&workers);
+    for (unsigned i = 1; i < 5; ++i) CPU_SET(i, &workers);
+    (void)pthread_setaffinity_np(pthread_self(), sizeof workers, &workers);
+    (void)prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
     uint64_t next = 0;
     pthread_mutex_lock(&g_irq_lock);
     while (vsync_running) {
@@ -1722,7 +1735,7 @@ void bm_svga3_pt_suspend(void) {
     if (join) pthread_join(vsync_thread, NULL);
 }
 
-static bool sync_completed_cbs_locked(void) {
+static bool sync_completed_cbs(bool opportunistic) {
     uint64_t mask = __atomic_load_n(&g_cb_active_mask, __ATOMIC_RELAXED);
     if (mask == 0ULL) return false;
     bool notify = false;
@@ -1740,6 +1753,12 @@ static bool sync_completed_cbs_locked(void) {
         if (st != SVGA_CB_STATUS_NONE) {
             uint32_t err_off = __atomic_load_n((const uint32_t *)(sh_ptr + 4ULL), __ATOMIC_RELAXED);
             if (t->guest_hdr_gpa != ~0ULL) {
+                /* A successful CB trylock alone does not make the BSP
+                 * poll nonblocking. Reserve the latch before publishing
+                 * guest status, or leave the whole CB for the worker or
+                 * the next poll. NO_IRQ headers need neither IRQ lock. */
+                bool reserve = opportunistic && !t->no_irq;
+                if (reserve && pthread_mutex_trylock(&g_irq_lock)) continue;
                 /* Publish only device outputs, including for PREEMPTED.
                  * The guest retains its original MOB/PA and resume offset. */
                 if (bm_span(t->guest_hdr_gpa,8,g_ram_size)) {
@@ -1750,7 +1769,10 @@ static bool sync_completed_cbs_locked(void) {
                     uint32_t bits = SVGA_IRQFLAG_COMMAND_BUFFER;
                     if (st == SVGA_CB_STATUS_COMMAND_ERROR || st == SVGA_CB_STATUS_CB_HEADER_ERROR ||
                         st == SVGA_CB_STATUS_SUBMISSION_ERROR) bits |= SVGA_IRQFLAG_ERROR;
-                    notify |= latch_irq_locked(bits);
+                    if (reserve) {
+                        notify |= latch_irq_held(bits);
+                        pthread_mutex_unlock(&g_irq_lock);
+                    } else notify |= latch_irq_locked(bits);
                 }
                 g_cbs_completed++;
                 if (st == SVGA_CB_STATUS_PREEMPTED) {
@@ -1786,6 +1808,10 @@ static bool sync_completed_cbs_locked(void) {
         }
     }
     return notify;
+}
+
+static bool sync_completed_cbs_locked(void) {
+    return sync_completed_cbs(false);
 }
 
 static bool fail_guest_cb_locked(uint64_t hdr_gpa, uint32_t flags, uint64_t id,
@@ -2250,7 +2276,8 @@ bool bm_svga3_pt_init(int dev_fd, uint8_t *ram, uint64_t ram_size, uint64_t ram_
     g_guest_took_over = false;
     __atomic_store_n(&g_sync_pending, false, __ATOMIC_RELEASE);
     atomic_store(&guest_cb_mode,false);
-    g_guest_cmd_hi = g_guest_prepend_hi = 0;
+    __atomic_store_n(&g_guest_cmd_hi, 0U, __ATOMIC_RELEASE);
+    g_guest_prepend_hi = 0;
     g_cmd_reg = 7;
     g_guest_irq = BM_SVGA3_GUEST_GSI;
     g_bar1_probe = g_fifo_probe = false;
@@ -2589,7 +2616,7 @@ static uint64_t svga_reg_read_off(uint32_t off, int size) {
     case SVGA_REG_IRQMASK:    ret = __atomic_load_n(&g_guest_irq_mask, __ATOMIC_ACQUIRE); break;
     case SVGA_REG_GMR_ID:     ret = g_guest_gmr_id; break;
     case SVGA_REG_GMR_DESC:   ret = 0U; break;
-    case SVGA_REG_CMD_HI:     ret = g_guest_cmd_hi; break;
+    case SVGA_REG_CMD_HI:     ret = __atomic_load_n(&g_guest_cmd_hi, __ATOMIC_ACQUIRE); break;
     case SVGA_REG_PREPEND_HI: ret = g_guest_prepend_hi; break;
     default:
         if (size == 4 && (off & 3U) == 0 && off + 4U <= g_bar0_len) ret = hw_r32(off);
@@ -2704,10 +2731,10 @@ static bool svga_reg_write_off(uint32_t off, int size, uint64_t val) {
         return false;
     }
     case SVGA_REG_CMD_HI:
-        g_guest_cmd_hi = v32;
+        __atomic_store_n(&g_guest_cmd_hi, v32, __ATOMIC_RELEASE);
         return false;
     case SVGA_REG_CMD_LO:
-        return submit_guest_cb_locked(SVGA_REG_CMD_LO, v32, g_guest_cmd_hi);
+        return submit_guest_cb_locked(SVGA_REG_CMD_LO, v32, __atomic_load_n(&g_guest_cmd_hi, __ATOMIC_ACQUIRE));
     case SVGA_REG_PREPEND_HI:
         g_guest_prepend_hi = v32;
         return false;
@@ -3092,7 +3119,7 @@ void bm_svga3_pt_poll(void) {
     if (!fallback && bm_msi_enabled(5)) return;
     if (!fallback && !__atomic_load_n(&g_cb_active_mask, __ATOMIC_ACQUIRE)) return;
     if (pthread_mutex_trylock(&g_cb_lock) != 0) return;
-    bool notify = sync_completed_cbs_locked();
+    bool notify = sync_completed_cbs(!fallback);
     if (fallback) notify |= poll_irq_locked();
     pthread_mutex_unlock(&g_cb_lock);
     if (notify) svga_notify_irq();

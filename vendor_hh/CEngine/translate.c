@@ -634,6 +634,19 @@ typedef struct {
 } T2BlockMeta;
 static pthread_mutex_t t2_pub_lock = PTHREAD_MUTEX_INITIALIZER;
 static u32 *cc_t2_cursor[2];
+// Highest dirty word from a previous P0 Tier 2 generation. The publisher
+// overwrites and synchronizes every instruction before linking its T1 site.
+// Keep a zeroed prefetch guard beyond it, just as for the T1 ring.
+static u32 *t2_dirty_end, *t2_zeroed;
+static u32 t2_detached;
+static void t2_guard(u32 *end) {
+    if (t2_zeroed >= t2_dirty_end || end + P0_PREFETCH_GUARD_WORDS <= t2_zeroed)
+        return;
+    u32 *limit = end + P0_ZERO_CHUNK_WORDS;
+    if (limit > t2_dirty_end) limit = t2_dirty_end;
+    clear_code(t2_zeroed > end ? t2_zeroed : end, limit);
+    t2_zeroed = limit;
+}
 static u32 t2_block_cnt[2];
 static u32 t2_pcmap_used[2];
 static u64 t2_epoch[2];
@@ -664,6 +677,17 @@ typedef struct {
     u32 t2_entry_word; // nonzero if promoted into CC_T2
     u32 t2_meta_idx;   // index into t2_meta[part] + 1
 } HostBlock;
+
+// A pre-detached loop keeps its backlink for SMC until the park. After
+// reset, validate ownership under t2_pub_lock before using a recycled ID.
+// Only the publisher can assign a new live entry to the same T1.
+static void t2_check_owner(HostBlock *hb, u32 idx, u32 part) {
+    u32 k = hb->t2_meta_idx - 1U;
+    if (!hb->t2_entry_word || part) return;
+    if (k >= t2_block_cnt[0] || t2_meta[0][k].dead ||
+        t2_meta[0][k].t1_idx != idx || t2_meta[0][k].entry_word != hb->t2_entry_word)
+        hb->t2_entry_word = hb->t2_meta_idx = 0;
+}
 
 static inline u64 hb_next_page_frame(const HostBlock *hb) {
     u64 next_pg = (hb->rip & ~0xfffULL) + 4096ULL;
@@ -9712,6 +9736,8 @@ void tr_init(const TrConfig *config) {
         ctx_ptr->p0_slot_block_count[s] = 0;
     }
     ctx_ptr->p0_ring_active = p0_ring_enabled ? 1U : 0U;
+    t2_detached = 0;
+    t2_dirty_end = t2_zeroed = cc_base + CC_T2_WORD0;
     cc_t2_cursor[0] = cc_base + CC_T2_WORD0;
     cc_t2_cursor[1] = cc_base + CC_T2_WORD1;
     t2_block_cnt[0] = t2_block_cnt[1] = 0;
@@ -9922,6 +9948,7 @@ bool tr_t2_publish_mp(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch, u64 he
     if (t1_idx >= BLOCKS_MAX + BLOCKS_MAX_PRIV)
         goto out;
     HostBlock *hb = &hblocks[t1_idx];
+    t2_check_owner(hb, t1_idx, part);
     if ((!part && p0_ring_enabled && !p0_slot_gen[p0_slot]) || hb->dead || hb->t2_entry_word != 0 || hb->t2_patch_word != patch_word)
         goto out;
     bool need_watch[T2_MAX_PAGES];
@@ -9964,6 +9991,7 @@ bool tr_t2_publish_mp(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch, u64 he
     u32 old_watch_count;
     if (!t2_reserve_watches_locked(hb, t1_idx, snaps, snap_cnt, snap_bytes, need_watch, &old_watch_count))
         goto out;
+    if (!part && p0_ring_enabled) t2_guard(t2_start + code_words);
     memcpy(t2_start, code, (size_t)code_words * 4);
     for (u32 k = 0; k < bail_cnt; k++) {
         u32 *site = t2_start + bail_sites[k];
@@ -10742,6 +10770,7 @@ static void kill_block_ex(KillBatch *batch, u32 idx, bool dropping) {
                         ? (cc_base + hb->t2_patch_word) : NULL;
     if (t1_patch)
         *t1_patch = WORD_DEAD;
+    if (has_t2) t2_check_owner(hb, idx, idx >= BLOCK_BASE(1));
     u32 *t2_entry = hb->t2_entry_word ? (cc_base + hb->t2_entry_word) : NULL;
     if (t2_entry) {
         *t2_entry = WORD_DEAD;
@@ -11268,12 +11297,47 @@ static void sweep_hash_words(u32 slot, u32 v, u32 first, u32 end) {
     }
 }
 
+static bool t2_reset_due(void) {
+    return t2_enabled() &&
+           (cc_t2_cursor[0] - (cc_base + CC_T2_WORD0) > CC_T2_WORDS * 7U / 10U ||
+            t2_block_cnt[0] > T2_BLOCKS_MAX * 7U / 10U ||
+            t2_pcmap_used[0] > T2_PCMAP_ENTRIES * 7U / 10U);
+}
+
+// Only detach the T1 branch. A peer may already be executing the old
+// body, so retain the code, watches, ownership and trap map until STW.
+static bool t2_detach(u32 k, bool parked) {
+    T2BlockMeta *m = &t2_meta[0][k];
+    if (m->dead) return false;
+    HostBlock *hb = &hblocks[m->t1_idx];
+    if (hb->dead || hb->t2_meta_idx != k + 1 || !hb->t2_entry_word ||
+        hb->t2_patch_word == ~0U) return false;
+    u32 *patch = cc_base + hb->t2_patch_word;
+    __atomic_store_n(patch, WORD_NOP, __ATOMIC_RELEASE);
+    sys_icache_invalidate(patch, 4);
+    if (parked) hb->t2_entry_word = hb->t2_meta_idx = 0;
+    return true;
+}
+
+static void preclean_t2(u64 start) {
+    if (pthread_mutex_trylock(&t2_pub_lock)) return;
+    if (t2_reset_due()) {
+        bool changed = false;
+        for (u32 n = 0; n < 16 && t2_detached < t2_block_cnt[0]; ++n) {
+            if (!(n & 3) && invalidation_ns(mach_absolute_time() - start) >= 12000) break;
+            changed |= t2_detach(t2_detached++, false);
+        }
+        if (changed) code_published();
+    }
+    pthread_mutex_unlock(&t2_pub_lock);
+}
+
 static void preclean_hash(void) {
     static u32 cursors[P0_SLOTS];
-    // Cover all 256 views in 2048 slices, including a busy writer's
-    // short window before retirement. The parked sweep still rechecks
-    // all memberships, including entries republished during preclean.
+    // The parked sweep rechecks every membership, including entries
+    // republished while this cursor is visiting other views.
     const u32 words = HASH_ENTRIES/64, batch = 128;
+    _Static_assert(HASH_ENTRIES % (128U * 64U) == 0, "paired hash groups");
     if (!p0_ring_enabled) return;
     u32 cur = p0_cur_slot, victim = p0_next_ring_slot(p0_next_ring_slot(cur));
     for (unsigned pass = 0; pass < 2; pass++, cur = victim = 0) {
@@ -11282,19 +11346,26 @@ static void preclean_hash(void) {
         u32 map_base = engine_p0_map_base(cur);
         u32 maps = engine_p0_map_base(cur + 1) - map_base;
         u32 usable = engine_p0_words(cur) - (2u << 18);
-        if (!p0_block_count[victim] ||
-            (p0_cc_cursor[cur] - (cc_base + engine_p0_slot_word_base(cur)) < usable * 9/10 &&
-             p0_block_count[cur] < engine_p0_capacity(cur) * 9/10 &&
-             p0_pcmap_used[cur] - map_base < maps * 9/10)) continue;
-        u32 cursor = cursors[victim];
-        if (cursor >= (view_high + 1U)*words) cursor = 0;
-        for (unsigned skip = 0; skip < 8 && !hash_slots_used[cursor / words]; ++skip) {
-            cursor = (cursor / words + 1) * words;
-            if (cursor >= (view_high + 1U)*words) cursor = 0;
+        if (p0_cc_cursor[cur] - (cc_base + engine_p0_slot_word_base(cur)) < usable * 8/10 &&
+             p0_block_count[cur] < engine_p0_capacity(cur) * 8/10 &&
+             p0_pcmap_used[cur] - map_base < maps * 8/10) continue;
+        u64 start = mach_absolute_time();
+        if (p0_block_count[victim]) {
+            u32 cursor = cursors[victim];
+            // Skip clean groups quickly so republished hot entries get
+            // revisited even with sparse views or contended writers.
+            for (unsigned skip = 0; skip < 32; ++skip) {
+                if (cursor >= (view_high + 1U)*words) cursor = 0;
+                u32 v = cursor / words, j = cursor % words;
+                cursor += batch;
+                if (!hash_slots_used[v]) { cursor = (v+1)*words; continue; }
+                if (!hash_groups[victim][v][j/64] && !hash_groups[victim][v][j/64+1]) continue;
+                sweep_hash_words(victim, v, j, j + batch);
+                break;
+            }
+            cursors[victim] = cursor;
         }
-        u32 v = cursor / words, j = cursor % words;
-        if (hash_slots_used[v]) sweep_hash_words(victim, v, j, j + batch);
-        cursors[victim] = cursor + batch;
+        preclean_t2(start);
     }
 }
 
@@ -11323,8 +11394,18 @@ bool tr_reclaim_slice(void) {
 }
 
 bool tr_reclaim_cooperative(const unsigned *waiters) {
-    if (waiters && __atomic_load_n(waiters, __ATOMIC_RELAXED)) return retired_count != 0;
-    if (!retired_count) { preclean_hash(); return false; }
+    bool busy = waiters && __atomic_load_n(waiters, __ATOMIC_RELAXED);
+    if (!retired_count) {
+        // A sustained queue of translators should not starve the last
+        // lookup sweep. The writer serializes this sampling counter.
+        static unsigned contended;
+        if (!busy || !(++contended & 7)) preclean_hash();
+        return false;
+    }
+    // Keep a lead over the next rotation even if every miss contends.
+    // The caller excludes elevated kernel TPR. A waiting peer limits
+    // catch-up to one group of four IDs, then gets the writer back.
+    if (busy && retired_done >= 2U * p0_block_count[p0_cur_slot]) return true;
     u64 start = mach_absolute_time();
     u32 first = retired_base + retired_done;
     do {
@@ -11335,9 +11416,9 @@ bool tr_reclaim_cooperative(const unsigned *waiters) {
         u32 pending = retired_base + retired_done;
         evict_scan_block_slice(pending, n, pending, retired_count - retired_done, false);
         retired_done += n;
-    } while (retired_done < retired_count && retired_base + retired_done - first < 64 &&
+    } while (!busy && retired_done < retired_count && retired_base + retired_done - first < 64 &&
              (!waiters || !__atomic_load_n(waiters, __ATOMIC_RELAXED)) &&
-             invalidation_ns(mach_absolute_time() - start) < 60000);
+             invalidation_ns(mach_absolute_time() - start) < 12000);
     if (shared_hash_views)
         memset(shared_hash_views + first, 0, (retired_base + retired_done - first) * sizeof(*shared_hash_views));
     if (retired_done != retired_count) return true;
@@ -11379,25 +11460,30 @@ void tr_flush_parked(bool everything) {
             everything = true;
     }
     p0_exhausted_slots = 0;
-    // Never reuse IDs until their old chains have been unlinked.
-    if (retired_count) {
+    // The SMP owner drains before requesting the park. Direct callers
+    // still need the unlink barrier before reusing the single frontier.
+    if (retired_count && !everything) {
         drain_tails++;
         while (tr_reclaim_slice()) {}
     }
+    if (everything && retired_count) {
+        // All chains, maps and membership are rebuilt below.
+        retired_count = retired_done = 0;
+        memset(evict_page_bmap, 0, PAGE_HEADS / 8U);
+        if (evict_frame_bmap_words)
+            memset(evict_frame_bmap, 0, evict_frame_bmap_words * sizeof(u64));
+    }
     if (p0_ring_enabled && (kernel_full || p0_ring_need_evict) && !everything) {
         u32 next = kernel_full ? 0 : p0_next_ring_slot(p0_cur_slot);
+        // The initial inline advance requires two empty slots. Each
+        // rotation then retires the oldest one, leaving it empty for
+        // the next advance. Even an unexpected occupied destination
+        // can use the same ID frontier as immediate kernel reuse.
         u32 victim = (kernel_full || p0_block_count[next]) ? next : p0_next_ring_slot(next);
         if (kernel_full) kernel_resets++;
         bool reset_p1 = part_full(1);
-        bool reset_t2_p0 = false;
-        if (t2_enabled()) {
-            size_t t2_words_used = (size_t)(cc_t2_cursor[0] - (cc_base + CC_T2_WORD0));
-            if (t2_words_used > ((size_t)CC_T2_WORDS * 7U) / 10U ||
-                t2_block_cnt[0] > (T2_BLOCKS_MAX * 7U) / 10U ||
-                t2_pcmap_used[0] > (T2_PCMAP_ENTRIES * 7U) / 10U)
-                reset_t2_p0 = true;
-        }
         pthread_mutex_lock(&t2_pub_lock);
+        bool reset_t2_p0 = t2_reset_due();
         if (reset_t2_p0)
             t2_epoch[0]++;
         if (reset_p1)
@@ -11410,7 +11496,7 @@ void tr_flush_parked(bool everything) {
         ctx_ptr->tr_flushed = 1;
 
         bool can_targeted = (evict_page_bmap != NULL) && (evict_frame_bmap != NULL || evict_frame_bmap_words == 0U);
-        if (can_targeted && !reset_p1 && (kernel_full || victim != next)) {
+        if (can_targeted && !reset_p1) {
             retired_base = v_blk_base;
             retired_done = 0;
             retired_count = v_blk_cnt;
@@ -11445,20 +11531,14 @@ void tr_flush_parked(bool everything) {
         }
 
         if (reset_t2_p0) {
-            // Reclaim CC_T2[0] cleanly while all vCPUs are parked: un-patch surviving T1 headers back to WORD_NOP so hot loops re-promote freshly.
-            for (u32 k = 0; k < t2_block_cnt[0]; ++k) {
-                T2BlockMeta *m = &t2_meta[0][k];
-                if (m->dead || m->p0_slot == victim) continue;
-                HostBlock *hb = &hblocks[m->t1_idx];
-                if (hb->dead || hb->t2_meta_idx != k + 1 || !hb->t2_entry_word ||
-                    hb->t2_patch_word == ~0U) continue;
-                u32 *patch = cc_base + hb->t2_patch_word;
-                *patch = WORD_NOP;
-                sys_icache_invalidate(patch, 4);
-                hb->t2_entry_word = hb->t2_meta_idx = 0;
-            }
-            clear_code(cc_base + CC_T2_WORD0, cc_t2_cursor[0]);
-            cc_t2_cursor[0] = cc_base + CC_T2_WORD0;
+            // Publication and kills serialize on t2_pub_lock. Finish
+            // entries appended since the last cooperative pass.
+            for (u32 k = t2_detached; k < t2_block_cnt[0]; ++k)
+                if (t2_meta[0][k].p0_slot != victim) t2_detach(k, true);
+            t2_detached = 0;
+            if (cc_t2_cursor[0] > t2_dirty_end) t2_dirty_end = cc_t2_cursor[0];
+            t2_zeroed = cc_t2_cursor[0] = cc_base + CC_T2_WORD0;
+            t2_guard(cc_t2_cursor[0]);
             t2_block_cnt[0] = 0;
             t2_pcmap_used[0] = 0;
             __atomic_store_n(&ctx_ptr->t2_block_count[0], 0ULL, __ATOMIC_RELEASE);
@@ -11619,7 +11699,10 @@ void tr_flush_parked(bool everything) {
                     clear_code(zf, p0_cc_dirty_end[s]);
                 }
             }
-            clear_code(cc_base + CC_T2_WORD0, cc_t2_cursor[0]);
+            clear_code(cc_base + CC_T2_WORD0,
+                       cc_t2_cursor[0] > t2_dirty_end ? cc_t2_cursor[0] : t2_dirty_end);
+            t2_detached = 0;
+            t2_dirty_end = t2_zeroed = cc_base + CC_T2_WORD0;
         } else {
             clear_linear_part_code(0);
         }

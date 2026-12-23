@@ -21,6 +21,7 @@ typedef struct {
     uint32_t guest_id, caps, caps2, gb_kb, fifo_size, fifo_regs;
     uint64_t active;
     uint32_t cb_mode, fifo_command, sync_pending, writes_in_flight;
+    uint32_t cmd_hi;
 } BmSvgaState;
 
 typedef struct {
@@ -85,7 +86,12 @@ static inline bool bm_selector_io(BmSvgaSelector *s, unsigned cpu, unsigned off,
     if (off != 1 && off != 8) return false;
     BmSvgaState *d = &s->state;
     uint32_t idx = off == 8 ? 82 : bm_selector_get(s, cpu, false);
-    if (idx == 82) {
+    if (idx == 49) {
+        // CMD_HI is a virtual latch. Only CMD_LO submits work and
+        // translates the guest command buffer address for hardware.
+        if (write) __atomic_store_n(&d->cmd_hi, *v, __ATOMIC_RELEASE);
+        else *v = __atomic_load_n(&d->cmd_hi, __ATOMIC_ACQUIRE);
+    } else if (idx == 82) {
         if (!__atomic_load_n(&d->forwarding, __ATOMIC_ACQUIRE) ||
             !bm_irq_try(d)) return false;
         if (write) {

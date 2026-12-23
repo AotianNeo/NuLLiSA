@@ -16,6 +16,7 @@ CONFIG_NR_CPUS=64
 CONFIG_SMP=y
 CONFIG_PREEMPT=y
 CONFIG_HIGH_RES_TIMERS=y
+CONFIG_HZ_1000=y
 CONFIG_NO_HZ_FULL=y
 CONFIG_CPU_ISOLATION=y
 
@@ -30,7 +31,7 @@ CONFIG_CMA_SIZE_PERCENTAGE=88
 CONFIG_CMA_AREAS=19
 
 # Command line (built-in fallback for standalone EFI-stub boot)
-CONFIG_CMDLINE="console=ttyAMA0,115200 console=ttyS0,115200 earlycon quiet loglevel=3 usbhid.mousepoll=1 irqaffinity=1-7"
+CONFIG_CMDLINE="console=ttyAMA0,115200 console=ttyS0,115200 earlycon quiet loglevel=3 usbhid.mousepoll=1 nohz_full=1-7 rcu_nocbs=1-7 irqaffinity=0"
 CONFIG_CMDLINE_FROM_BOOTLOADER=y
 
 # Multi-host serial consoles (Parallels/QEMU PL011 + VMware/PC 16550)

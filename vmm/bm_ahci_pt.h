@@ -25,5 +25,6 @@ uint64_t bm_ahci_pt_mmio_read(uint64_t gpa, int size);
 void bm_ahci_pt_mmio_write(uint64_t gpa, int size, uint64_t val);
 bool bm_ahci_pt_irq_pending(void);
 void bm_ahci_pt_set_irq_notify(void (*notify)(void));
+bool bm_ahci_pt_needs_poll(void);
 void bm_ahci_pt_poll(void);
 void bm_ahci_pt_dump_stats(void);
