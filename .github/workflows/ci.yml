@@ -3,6 +3,7 @@ name: Build & Verify (ARM64 Cached)
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -12,7 +13,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   build-and-verify:
@@ -154,3 +155,138 @@ jobs:
             build/BOOTAA64.nosvga3.EFI
             build/ChimeraVM-Linux-arm64.iso
             build/SHA256SUMS.txt
+            build/test_results.tsv
+
+  release:
+    name: Publish GitHub Release
+    needs: build-and-verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download verified ARM64 build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: nullisa-arm64-${{ github.sha }}
+          path: dist-raw
+
+      - name: Assemble release assets and verify checksums
+        id: assets
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          ISO_NAME="NuLLiSA-${TAG}-arm64.iso"
+          cp "dist-raw/ChimeraVM-Linux-arm64.iso" "release-assets/${ISO_NAME}"
+          cp "dist-raw/BOOTAA64.EFI" "release-assets/BOOTAA64.EFI"
+          cp "dist-raw/BOOTAA64.nosvga3.EFI" "release-assets/BOOTAA64.nosvga3.EFI"
+
+          (
+            cd release-assets
+            sha256sum "${ISO_NAME}" BOOTAA64.EFI BOOTAA64.nosvga3.EFI > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          # Enforce < 10 MiB budget on every binary asset
+          for f in "release-assets/${ISO_NAME}" release-assets/BOOTAA64.EFI release-assets/BOOTAA64.nosvga3.EFI; do
+            sz="$(stat -c%s "$f")"
+            if [ "$sz" -le 0 ] || [ "$sz" -ge 10485760 ]; then
+              echo "Asset size out of < 10 MiB budget: $f ($sz bytes)" >&2
+              exit 1
+            fi
+          done
+
+          KERNEL_VER="$(tr -d '[:space:]' < kernel/VERSION)"
+          SUITE_COUNT="$(wc -l < dist-raw/test_results.tsv | tr -d '[:space:]')"
+          PASS_COUNT="$(awk -F'\t' '$2=="PASS"{c++} END{print c+0}' dist-raw/test_results.tsv)"
+          if [ "$SUITE_COUNT" -lt 15 ] || [ "$PASS_COUNT" -ne "$SUITE_COUNT" ]; then
+            echo "Unit suite check failed: ${PASS_COUNT}/${SUITE_COUNT}" >&2
+            exit 1
+          fi
+
+          {
+            echo "## NuLLiSA ${TAG}"
+            echo ""
+            echo "Sub-10 MiB bare-metal ARM64 UEFI appliance for native-grade x86_64 UEFI and experimental Legacy BIOS virtualization (Linux \`${KERNEL_VER}\` + EL1 monitor + two-tier \`CEngine\` DBT + standalone VMM)."
+            echo ""
+            echo "> **Status**: Early technical preview. Built natively on ARM64 GitHub Actions with **${PASS_COUNT}/${SUITE_COUNT}** unit & regression suites passing."
+            echo ""
+            echo "### Release Assets"
+            echo ""
+            echo "| File | Purpose | Size | SHA-256 |"
+            echo "| --- | --- | --- | --- |"
+            while read -r sha name; do
+              sz="$(stat -c%s "release-assets/${name}")"
+              mib="$(awk -v s="$sz" 'BEGIN{printf "%.2f MiB", s/1048576}')"
+              case "$name" in
+                *.iso) desc="Universal hybrid ARM64 UEFI ISO (CD-ROM & raw USB \`dd\`)" ;;
+                BOOTAA64.EFI) desc="Standalone ARM64 UEFI payload (auto SVGA3 passthrough + DRM fallback)" ;;
+                BOOTAA64.nosvga3.EFI) desc="Standalone ARM64 UEFI payload (forced DRM \`/dev/fb0\` mode)" ;;
+                *) desc="Release artifact" ;;
+              esac
+              echo "| \`${name}\` | ${desc} | ${sz} B (${mib}) | \`${sha}\` |"
+            done < release-assets/SHA256SUMS.txt
+            echo ""
+            echo "### Quick Start"
+            echo ""
+            echo "1. **Verify checksums**:"
+            echo '   ```bash'
+            echo "   shasum -a 256 -c SHA256SUMS.txt   # macOS"
+            echo "   sha256sum -c SHA256SUMS.txt       # Linux"
+            echo '   ```'
+            echo "2. **VMware Fusion / Parallels (Apple Silicon)**: Create an ARM64 UEFI VM (\`>= 12 GiB\` RAM, 8–16 vCPUs), attach \`${ISO_NAME}\` as CD/DVD, attach your x86_64 disk or installer ISO, and boot."
+            echo "3. **Bare-Metal ARM64 UEFI (USB)**:"
+            echo '   ```bash'
+            echo "   sudo dd if=${ISO_NAME} of=/dev/rdiskN bs=4m status=progress && sync"
+            echo '   ```'
+            echo ""
+            echo "### Highlights"
+            echo ""
+            echo "- **Sub-10 MiB Hybrid ISO / UEFI Payload**: Single-copy ISO9660 + El Torito (\`0xEF\`) + Hybrid MBR (\`0xEF\`) + FAT16 ESP."
+            echo "- **EL1 Two-Tier SMP JIT**: Multi-vCPU x86_64→ARM64 dynamic binary translation with AVX2/BMI2/SSSE3/x87 emission, dedicated kernel code cache + rotating user arenas, precise byte-range SMC invalidation, and AOT cache."
+            echo "- **Direct PCI Shadow-DMA Passthrough**: VMware SVGA3 (\`15ad:0406\`, EL1 SVGA2 port fast-path, unmodified guest D3D11 / 120 Hz VSync), Intel HDA (\`15ad:1977\` with ALSA fallback), Intel 82574L NIC, and AHCI (plus experimental NVMe / VMXNET3 PT)."
+            echo "- **Graphical Boot Picker, Built-in EFI Shell & BIOS CSM**: Mouse/keyboard volume picker with auto-boot countdown, live media rescan, persistent guest NVRAM, \`Shell>\`, and experimental Legacy BIOS CSM."
+            echo "- **VMware Backdoor Bridge**: Unmodified WHQL VMware Tools support (dynamic HiDPI resize, clipboard, HGFS, DnD)."
+            echo ""
+            echo "### Verification"
+            echo ""
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Workflow Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "- Native ARM64 Suites: **${PASS_COUNT}/${SUITE_COUNT} PASS**"
+            echo ""
+            echo "### Known Limitations"
+            echo ""
+            echo "- Direct PCI DMA passthrough operates without IOMMU isolation and is intended for trusted guest workloads."
+            echo "- Real-time audio DPC latency under continuous high-refresh window dragging, A/V sync tuning, and NVMe/xHCI passthrough remain under active development."
+          } > release-notes.md
+
+      - name: Create or Update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          PRERELEASE_FLAG=""
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --title "NuLLiSA ${TAG}" \
+              --notes-file release-notes.md \
+              ${PRERELEASE_FLAG}
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "NuLLiSA ${TAG}" \
+              --notes-file release-notes.md \
+              ${PRERELEASE_FLAG}
+          fi

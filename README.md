@@ -7,6 +7,7 @@
 **Sub-10 MiB Bare-Metal ARM64 Appliance for Native-Grade x86_64 UEFI & Legacy BIOS Virtualization**
 
 <p>
+  <a href="https://github.com/AotianNeo/NuLLiSA/releases/latest"><img src="https://img.shields.io/github/v/release/AotianNeo/NuLLiSA?style=flat-square&labelColor=181C23&color=FF4F00" alt="Latest Release" /></a>
   <a href="https://github.com/AotianNeo/NuLLiSA/actions/workflows/ci.yml"><img src="https://github.com/AotianNeo/NuLLiSA/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/license-MIT%20%2F%20GPL--2.0-0B0D11?style=flat-square&labelColor=181C23" alt="License" />
   <img src="https://img.shields.io/badge/arch-ARM64%20%E2%86%92%20x86__64-FF4F00?style=flat-square&labelColor=181C23" alt="Arch" />
@@ -60,6 +61,10 @@ Boot it on **VMware Fusion (Apple Silicon)**, **Parallels Desktop**, **QEMU HVF/
 - **Rescue Console** — Automatic GPU/console rebind and dual-output (`tty0` + serial) rescue shell on fatal error or missing boot media.
 
 ## Quick Start
+
+### Prebuilt Release Images
+
+Download the latest sub-10 MiB hybrid ISO (`NuLLiSA-v*-arm64.iso`), standalone `BOOTAA64.EFI`, and `SHA256SUMS.txt` from [**GitHub Releases**](https://github.com/AotianNeo/NuLLiSA/releases/latest).
 
 ### 1. Build Environment (Docker ARM64)
 
