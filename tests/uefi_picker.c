@@ -2,6 +2,18 @@
 #include "bm_uefi_x64.c"
 static bool bios_test;
 bool bm_bios_probe(int drive) { return bios_test && (drive==128 || drive==224); }
+static LinuxExtraDisk mock_extra[2];
+static int mock_extra_cnt;
+static int mock_extra_selected = -1;
+int linux_extra_disk_count(void) { return mock_extra_cnt; }
+const LinuxExtraDisk *linux_extra_disk_get(int idx) {
+    return (idx >= 0 && idx < mock_extra_cnt) ? &mock_extra[idx] : NULL;
+}
+bool linux_disk_select_extra(int idx) {
+    if (idx < 0 || idx >= mock_extra_cnt) return false;
+    mock_extra_selected = idx;
+    return true;
+}
 #include <assert.h>
 #include <sys/stat.h>
 uint64_t bm_engine_gva_to_gpa(uint64_t cr3, uint64_t va) {
@@ -339,5 +351,57 @@ int main(void) {
     close(fd);
     memset(g_vars, 0, sizeof g_vars);
     assert(nv_load() == EBADMSG);
+
+    /* Multi-disk & USB Boot Picker enumeration, icon rendering, scoped FS lookup, and Legacy USB MBR */
+    mock_extra_cnt = 1;
+    mock_extra[0] = (LinuxExtraDisk){
+        .dev_path = "/dev/sdc",
+        .label = "USB Flash Drive (32G)",
+        .esp_part = "/dev/sdc1",
+        .bytes = 32ULL << 30,
+        .esp_lba_start = 2048,
+        .esp_lba_count = 204800,
+        .esp_part_num = 1,
+        .esp_is_gpt = true,
+        .is_usb = true,
+        .removable = true,
+        .has_bios_mbr = true,
+        .has_efi = true,
+    };
+    const BmRamFile usb_files[] = {
+        {.data = pe, .size = sizeof pe, .path = "efi/microsoft/boot/bootmgfw.efi"},
+        {.path = "efi/boot/bootx64.efi"},
+        {.data = pe, .size = sizeof pe, .path = "disk0/efi/boot/bootx64.efi"},
+        {.data = pe, .size = sizeof pe, .path = "disk0/efi/boot/grubx64.efi"},
+        {.data = pe, .size = sizeof pe, .path = "disk0/efi/microsoft/boot/bcd"},
+    };
+    g_files = usb_files;
+    g_file_count = 5;
+    memset(g_vars, 0, sizeof g_vars);
+    boot_list(1, guid, true);
+    /* Expect: Boot0001 (Windows), Boot0002 (EFI Fallback), USB UEFI (grubx64 skipped as companion), Legacy USB */
+    int usb_uefi = -1, usb_bios = -1;
+    for (int i = 0; i < card_count; i++) {
+        if (cards[i].extra_disk == 1 && !cards[i].drive) usb_uefi = i;
+        if (cards[i].extra_disk == 1 && cards[i].drive == 128) usb_bios = i;
+    }
+    assert(usb_uefi >= 0 && usb_bios >= 0);
+    assert(cards[usb_uefi].usb && !strcmp(cards[usb_uefi].label, "USB Flash Drive (32G)") &&
+           !strcmp(cards[usb_uefi].path, "\\efi\\boot\\bootx64.efi"));
+    assert(cards[usb_bios].usb && !strcmp(cards[usb_bios].label, "Legacy USB Flash Drive (32G)"));
+    assert(!promote(&cards[usb_uefi]));
+    /* Verify scoped SimpleFS lookup resolves disk0/ files without leaking primary disk files */
+    snprintf(g_fs_prefix, sizeof g_fs_prefix, "disk0/");
+    bool is_d = false;
+    assert(find_ram_file("efi/microsoft/boot/bcd", &is_d) == 4 && !is_d);
+    assert(find_ram_file("efi/microsoft/boot/bootmgfw.efi", &is_d) == -2);
+    g_fs_prefix[0] = 0;
+    /* Verify USB icon renders cleanly without crashing or clobbering bounds */
+    m.sel = usb_uefi;
+    scene(&m, 0);
+    compose(&m);
+    assert(crc32_ieee(m.vfb, 768 * 4096) != idle_crc);
+    assert(linux_disk_select_extra(0) && mock_extra_selected == 0);
+    mock_extra_cnt = 0;
     puts("PASS");
 }

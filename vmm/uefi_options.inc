@@ -1,12 +1,13 @@
 static int find_ram_file(const char *, bool *);
 static void normalize_u16_path(const uint16_t *, char *, size_t);
 typedef struct {
-    int id, file, drive;
+    int id, file, drive, extra_disk; /* extra_disk: 0=primary/cdrom, >0 = extra disk index (extra_disk-1) */
+    bool usb;
     char label[96], path[132];
     const uint8_t *opts;
     unsigned len;
 } BootCard;
-static BootCard cards[BM_MAX_RAM_FILES + SLOTS + 3];
+static BootCard cards[BM_MAX_RAM_FILES + SLOTS + LINUX_MAX_EXTRA_DISKS + 4];
 static int card_count, default_card, timeout_sec;
 static uint8_t esp_hd[42];
 static uint16_t read16(const void *p) {
@@ -174,6 +175,34 @@ static void boot_list(uint32_t part, const uint8_t *guid, bool gpt) {
             j++;
         if (j < card_count)
             continue;
+        /* Extra disk (USB / secondary HDD) files use "disk<k>/" prefix */
+        if (!strncmp(s, "disk", 4) && s[4] >= '0' && s[4] <= '9' && s[5] == '/') {
+            int didx = s[4] - '0';
+            const char *sub = s + 6;
+            if (!strcmp(sub, "efi/boot/grubx64.efi")) {
+                char peer[48];
+                bool peer_dir = false;
+                snprintf(peer, sizeof peer, "disk%d/efi/boot/bootx64.efi", didx);
+                if (find_ram_file(peer, &peer_dir) >= 0) continue; /* shim companion */
+            }
+            const LinuxExtraDisk *ed = linux_extra_disk_get(didx);
+            BootCard *c = &cards[card_count++];
+            *c = (BootCard){.id = -1, .file = i, .extra_disk = didx + 1, .usb = ed ? ed->is_usb : false};
+            snprintf(c->path, sizeof c->path, "\\%s", sub);
+            for (char *p = c->path; *p; p++)
+                if (*p == '/')
+                    *p = '\\';
+            const char *base = strrchr(c->path, '\\');
+            base = base ? base + 1 : c->path;
+            const char *dlabel = (ed && ed->label[0]) ? ed->label : "Extra Disk";
+            if (strstr(sub, "bootmgfw.efi"))
+                snprintf(c->label, sizeof c->label, "Windows (%s)", dlabel);
+            else if (!strcmp(sub, "efi/boot/bootx64.efi"))
+                snprintf(c->label, sizeof c->label, "%s", dlabel);
+            else
+                snprintf(c->label, sizeof c->label, "%s (%s)", base, dlabel);
+            continue;
+        }
         BootCard *c = &cards[card_count++];
         *c = (BootCard){.id = -1, .file = i};
         snprintf(c->path, sizeof c->path, "\\%s", s);
@@ -191,11 +220,21 @@ static void boot_list(uint32_t part, const uint8_t *guid, bool gpt) {
         strcpy(item->path,d==128?"Legacy MBR / Drive 0x80":"El Torito BIOS / Drive 0xE0");
         fprintf(stderr,"[UEFI-BOOT] %s %s\n",item->label,item->path);
     }
+    int ed_cnt = linux_extra_disk_count();
+    for (int k = 0; k < ed_cnt; k++) {
+        const LinuxExtraDisk *ed = linux_extra_disk_get(k);
+        if (!ed || !ed->has_bios_mbr) continue;
+        BootCard *item = &cards[card_count++];
+        *item = (BootCard){.file = -1, .id = -1, .drive = 128, .extra_disk = k + 1, .usb = ed->is_usb};
+        snprintf(item->label, sizeof item->label, "Legacy %s", ed->label[0] ? ed->label : ed->dev_path);
+        snprintf(item->path, sizeof item->path, "Legacy MBR / %s", ed->dev_path);
+        fprintf(stderr, "[UEFI-BOOT] %s %s\n", item->label, item->path);
+    }
     fprintf(stderr, "[UEFI-BOOT] cards=%d BootOrder=%u BootNext=%d default=%d timeout=%d\n", card_count,
             count, once, default_card, timeout_sec);
 }
 static bool promote(BootCard *c) {
-    if (c->drive) return false;
+    if (c->drive || c->extra_disk) return false;
     if (c->id < 0) {
         int id = 0;
         for (;; id++) {

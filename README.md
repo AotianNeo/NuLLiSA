@@ -49,7 +49,7 @@ Boot it on **VMware Fusion (Apple Silicon)**, **Parallels Desktop**, **QEMU HVF/
 </p>
 
 <p align="center">
-  <sub>Graphical UEFI boot picker with mouse &amp; keyboard navigation, live media rescan, NVRAM default selection (<code>Ctrl+Click</code>), auto-boot countdown, built-in EFI Shell, and outer UEFI handoff.</sub>
+  <sub>Graphical UEFI boot picker with mouse &amp; keyboard navigation, multi-disk &amp; USB drive auto-discovery (UEFI + Legacy MBR), live hotplug rescan, NVRAM default selection (<code>Ctrl+Click</code>), auto-boot countdown, built-in EFI Shell, and outer UEFI handoff.</sub>
 </p>
 
 ## Capabilities
@@ -58,7 +58,7 @@ Boot it on **VMware Fusion (Apple Silicon)**, **Parallels Desktop**, **QEMU HVF/
 - **EL1 Two-Tier SMP JIT** — Multi-vCPU (up to 16 cores) x86_64 binary translation with ring-evicted translation cache, AOT cache, AVX2/BMI2/SSSE3/x87 emission, and EL1 fast-path I/O & IRQ handling.
 - **Direct PCI Shadow-DMA Passthrough** — Automatic probe & passthrough for VMware SVGA3 (`15ad:0406`, full D3D11/120 Hz rational VSync with zero guest driver patching), Intel HDA (`15ad:1977`, warm-silence stream keepalive eliminating pause/seek AudioQueue stalls), AHCI, NVMe (`15ad:07f0`), VMXNET3 10 Gbps NIC (`15ad:07b0`), Intel 82574L NIC, and opt-in xHCI USB 3.x (`15ad:077a`, activated on `ExitBootServices` handoff) with automatic software fallback.
 - **VMware Backdoor Bridge** — Transparent `0x5658`/`0x5659` (RPCI/TCLO/HB) forwarding supporting unmodified WHQL VMware Tools (HGFS, clipboard, dynamic HiDPI display resize, DnD).
-- **Graphical Boot Picker, Built-in EFI Shell & BIOS CSM** — Mouse/keyboard UEFI volume picker, persistent guest NVRAM (`bcfg` / `dmpstore` / `shutdown /r /fw`), built-in `Shell>`, and experimental 16/32-bit Legacy BIOS CSM (`INT 10h/13h/15h/1Ah`) with automatic AHCI/IDE handoff.
+- **Graphical Boot Picker, Built-in EFI Shell & BIOS CSM** — Mouse/keyboard UEFI volume picker with multi-disk & USB flash drive discovery (GPT/MBR/superfloppy ESP + Legacy USB MBR, automatic AHCI port handoff keeping the primary disk attached on Port 3), live hotplug rescan, persistent guest NVRAM (`bcfg` / `dmpstore` / `shutdown /r /fw`), built-in `Shell>`, and experimental 16/32-bit Legacy BIOS CSM (`INT 10h/13h/15h/1Ah`) with automatic AHCI/IDE handoff.
 - **Rescue Console** — Automatic GPU/console rebind and dual-output (`tty0` + serial) rescue shell on fatal error or missing boot media.
 
 ## Quick Start
@@ -97,11 +97,12 @@ Outputs in `build/`: `BOOTAA64.EFI`, `BOOTAA64.nosvga3.EFI`, and `ChimeraVM-Linu
 ### 3. Boot
 
 - **VMware Fusion / Parallels (Apple Silicon)**: Create an ARM64 EFI VM (`>= 12 GiB` RAM, up to 8–16 vCPUs), mount `build/ChimeraVM-Linux-arm64.iso` as CD/DVD boot device, and attach your x86_64 disk (e.g., `sata0:1`).
-  - *Recommended Fusion `.vmx` low-latency A/V tuning* (eliminates Fusion's default ~95 ms CoreAudio queue buffering):
+  - *Optional Fusion `.vmx` low-latency A/V tuning* (for built-in speakers / wired audio only — eliminates Fusion's default ~95 ms CoreAudio queue buffering; **omit `sound.buffer*` when using Bluetooth headsets** so CoreAudio A2DP jitter does not cause underrun crackling):
     ```ini
+    mks.alwaysMaxFramerate = "TRUE"
+    # Built-in speakers / wired audio only (remove for Bluetooth):
     sound.bufferIdealMS = "20"
     sound.bufferTotalMS = "60"
-    mks.alwaysMaxFramerate = "TRUE"
     ```
 - **QEMU HVF (macOS Apple Silicon)**:
   ```bash

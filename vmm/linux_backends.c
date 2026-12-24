@@ -20,8 +20,10 @@
 #include "bm_uhci.h"
 #include "fb_console.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <sys/mount.h>
 #include <sys/sysmacros.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -439,6 +441,19 @@ static char     g_disk_path[128];
 static uint64_t g_disk_r = 0, g_disk_w = 0;
 static volatile uint32_t g_disk_dirty = 0;
 
+/* Optional secondary disk exposed on software AHCI port 3 (e.g. primary HDD while booting USB) */
+static int      g_aux_disk_fd = -1;
+static uint64_t g_aux_disk_bytes = 0;
+static uint64_t g_aux_disk_sectors = 0;
+static char     g_aux_disk_path[128];
+static uint64_t g_aux_disk_r = 0, g_aux_disk_w = 0;
+static volatile uint32_t g_aux_disk_dirty = 0;
+
+static LinuxExtraDisk g_extra_disks[LINUX_MAX_EXTRA_DISKS];
+static int      g_extra_disk_cnt = 0;
+static int      g_active_extra_disk = -1;
+static char     g_primary_disk_path[128];
+
 static int      g_cdrom_fd = -1;
 static uint64_t g_cdrom_bytes = 0;
 static uint64_t g_cdrom_sectors = 0;
@@ -452,15 +467,22 @@ static bool host_esp(const uint8_t *sector) {
     return memmem(sector, 512, "CHIMERA_EFI", 11) || memmem(sector, 512, "LINUXESP   ", 11);
 }
 
+static bool is_fat_superfloppy(const uint8_t *m) {
+    if (host_esp(m) || m[510] != 0x55 || m[511] != 0xAA) return false;
+    return !memcmp(m + 82, "FAT32   ", 8) || !memcmp(m + 54, "FAT16   ", 8) || !memcmp(m + 54, "FAT12   ", 8);
+}
+
 static bool guest_candidate(int fd, uint64_t bytes) {
     uint8_t m[512], boot[512];
-    if (pread(fd, m, 512, 0) != 512 || m[510] != 85 || m[511] != 170 || host_esp(m))
+    if (bytes < (1ULL << 20) || pread(fd, m, 512, 0) != 512 || m[510] != 85 || m[511] != 170 || host_esp(m))
         return false;
+    if (is_fat_superfloppy(m))
+        return true;
     for (int i = 446; i < 510; i += 16) {
         if (m[i + 4] == 0xee) {
             // The protective MBR points to the GPT header, not the FAT boot sector.
             uint8_t hdr[512], entry[128];
-            if (bytes < (4ULL << 30) || pread(fd, hdr, 512, 512) != 512 || memcmp(hdr, "EFI PART", 8))
+            if (pread(fd, hdr, 512, 512) != 512 || memcmp(hdr, "EFI PART", 8))
                 return false;
             uint64_t table;
             uint32_t count, stride;
@@ -482,9 +504,337 @@ static bool guest_candidate(int fd, uint64_t bytes) {
         }
         uint32_t lba;
         memcpy(&lba, m + i + 8, 4);
-        if (lba && pread(fd, boot, 512, (off_t)lba * 512) == 512 && host_esp(boot))
+        if (lba && (uint64_t)lba < bytes / 512 && pread(fd, boot, 512, (off_t)lba * 512) == 512 && host_esp(boot))
             return false;
     }
+    return true;
+}
+
+static bool hw_read_line(const char *path, char *buf, size_t sz);
+static bool hw_is_blk_target(const char *name);
+
+static bool disk_is_usb_name(const char *name) {
+    char p[128], resolved[PATH_MAX];
+    snprintf(p, sizeof(p), "/sys/block/%.45s/device", name);
+    if (!realpath(p, resolved)) return false;
+    return strstr(resolved, "/usb") != NULL;
+}
+
+static bool disk_is_removable_name(const char *name) {
+    char p[128], buf[16];
+    snprintf(p, sizeof(p), "/sys/block/%.45s/removable", name);
+    return hw_read_line(p, buf, sizeof(buf)) && buf[0] == '1';
+}
+
+static void disk_format_size(uint64_t bytes, char *out, size_t cap) {
+    if (bytes >= (1ULL << 30)) {
+        unsigned long long gb = (bytes + (1ULL << 29)) >> 30;
+        snprintf(out, cap, "%lluG", gb);
+    } else {
+        unsigned long long mb = (bytes + (1ULL << 19)) >> 20;
+        if (!mb) mb = 1;
+        snprintf(out, cap, "%lluM", mb);
+    }
+}
+
+static void trim_spaces(char *s) {
+    char *p = s;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+    size_t n = strlen(s);
+    while (n > 0 && isspace((unsigned char)s[n - 1])) s[--n] = '\0';
+    /* Collapse internal runs of whitespace */
+    char *dst = s;
+    bool sp = false;
+    for (char *q = s; *q; q++) {
+        if (isspace((unsigned char)*q)) {
+            if (!sp) { *dst++ = ' '; sp = true; }
+        } else {
+            *dst++ = *q;
+            sp = false;
+        }
+    }
+    *dst = '\0';
+}
+
+static void disk_build_label(const char *name, uint64_t bytes, bool is_usb, char *out, size_t cap) {
+    char p[160], vend[48] = "", model[64] = "", szs[16] = "";
+    snprintf(p, sizeof(p), "/sys/block/%.45s/device/vendor", name);
+    (void)hw_read_line(p, vend, sizeof(vend));
+    snprintf(p, sizeof(p), "/sys/block/%.45s/device/model", name);
+    (void)hw_read_line(p, model, sizeof(model));
+    trim_spaces(vend);
+    trim_spaces(model);
+    disk_format_size(bytes, szs, sizeof(szs));
+
+    char combined[96] = "";
+    if (model[0] && vend[0] && strncasecmp(model, vend, strlen(vend)) != 0)
+        snprintf(combined, sizeof(combined), "%.24s %.36s", vend, model);
+    else if (model[0])
+        snprintf(combined, sizeof(combined), "%.48s", model);
+    else if (vend[0])
+        snprintf(combined, sizeof(combined), "%.48s", vend);
+
+    if (is_usb) {
+        if (combined[0])
+            snprintf(out, cap, "USB %.36s (%s)", combined, szs);
+        else
+            snprintf(out, cap, "USB Drive %.12s (%s)", name, szs);
+    } else {
+        if (combined[0])
+            snprintf(out, cap, "%.38s (%s)", combined, szs);
+        else
+            snprintf(out, cap, "Disk %.12s (%s)", name, szs);
+    }
+}
+
+static bool disk_has_bios_mbr_fd(int fd) {
+    uint8_t b[512];
+    if (pread(fd, b, 512, 0) != 512 || b[510] != 0x55 || b[511] != 0xAA)
+        return false;
+    for (int i = 0; i < 440; i++)
+        if (b[i]) return true;
+    for (int i = 446; i < 510; i += 16)
+        if (b[i] == 0x80 && b[i + 4] != 0xEE) return true;
+    return false;
+}
+
+static void make_part_path(const char *dev, uint32_t part, char *out, size_t cap) {
+    size_t len = strlen(dev);
+    if (len > 0 && isdigit((unsigned char)dev[len - 1]))
+        snprintf(out, cap, "%.64sp%u", dev, part);
+    else
+        snprintf(out, cap, "%.64s%u", dev, part);
+}
+
+static bool dir_has_efi_tree(const char *mount_root) {
+    struct stat st;
+    char p[128];
+    snprintf(p, sizeof(p), "%s/EFI", mount_root);
+    if (stat(p, &st) == 0 && S_ISDIR(st.st_mode)) return true;
+    snprintf(p, sizeof(p), "%s/efi", mount_root);
+    if (stat(p, &st) == 0 && S_ISDIR(st.st_mode)) return true;
+    return false;
+}
+
+static bool try_vfat_has_efi(const char *part_path) {
+    mkdir("/tmp/esp", 0755);
+    if (mount(part_path, "/tmp/esp", "vfat", MS_RDONLY | MS_NOATIME, NULL) != 0)
+        return false;
+    bool ok = dir_has_efi_tree("/tmp/esp");
+    umount("/tmp/esp");
+    return ok;
+}
+
+static bool probe_disk_efi_part(int fd, const char *dev_path, uint64_t bytes,
+                                char *part_out, size_t part_cap,
+                                uint32_t *part_num_out, uint64_t *lba_start_out,
+                                uint64_t *lba_count_out, bool *is_gpt_out,
+                                uint8_t guid_out[16]) {
+    static const uint8_t esp_guid[16] = {
+        0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b
+    };
+    uint8_t mbr[512], hdr[512];
+    uint64_t total_sec = bytes / 512ULL;
+    if (part_out && part_cap) part_out[0] = '\0';
+    if (part_num_out) *part_num_out = 1;
+    if (lba_start_out) *lba_start_out = 0;
+    if (lba_count_out) *lba_count_out = total_sec;
+    if (is_gpt_out) *is_gpt_out = false;
+    if (guid_out) memset(guid_out, 0, 16);
+
+    if (pread(fd, mbr, 512, 0) != 512) return false;
+
+    /* 1. GPT disk: pass 0 = official ESP GUID, pass 1 = any FAT partition with /EFI (e.g. Ventoy/Rufus) */
+    if (total_sec > 34 && mbr[510] == 0x55 && mbr[511] == 0xAA &&
+        pread(fd, hdr, 512, 512) == 512 && memcmp(hdr, "EFI PART", 8) == 0) {
+        uint64_t table = 0;
+        uint32_t nent = 0, stride = 0;
+        memcpy(&table, hdr + 72, 8);
+        memcpy(&nent, hdr + 80, 4);
+        memcpy(&stride, hdr + 84, 4);
+        if (table < total_sec && stride >= 128 && stride <= 512) {
+            uint32_t max_check = nent > 16 ? 16 : nent;
+            uint8_t ent[128];
+            for (int pass = 0; pass < 2; pass++) {
+                for (uint32_t j = 0; j < max_check; j++) {
+                    uint64_t off = table * 512ULL + (uint64_t)j * stride;
+                    if (off + 128 > bytes || pread(fd, ent, 128, (off_t)off) != 128) break;
+                    bool is_esp_type = (memcmp(ent, esp_guid, 16) == 0);
+                    if (pass == 0 && !is_esp_type) continue;
+                    if (pass == 1 && is_esp_type) continue;
+                    uint64_t s_lba = 0, e_lba = 0;
+                    memcpy(&s_lba, ent + 32, 8);
+                    memcpy(&e_lba, ent + 40, 8);
+                    if (!s_lba || e_lba <= s_lba || e_lba >= total_sec) continue;
+                    char pp[80];
+                    make_part_path(dev_path, j + 1, pp, sizeof(pp));
+                    if (try_vfat_has_efi(pp)) {
+                        if (part_out) snprintf(part_out, part_cap, "%s", pp);
+                        if (part_num_out) *part_num_out = j + 1;
+                        if (lba_start_out) *lba_start_out = s_lba;
+                        if (lba_count_out) *lba_count_out = e_lba - s_lba + 1;
+                        if (is_gpt_out) *is_gpt_out = true;
+                        if (guid_out) memcpy(guid_out, ent + 16, 16);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 2. MBR partitions (pass 0 = FAT/ESP types, pass 1 = any remaining non-empty partition) */
+    if (mbr[510] == 0x55 && mbr[511] == 0xAA) {
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < 4; i++) {
+                const uint8_t *pe = mbr + 446 + i * 16;
+                uint8_t ptype = pe[4];
+                if (!ptype || ptype == 0xEE) continue;
+                bool fat_type = (ptype == 0xEF || ptype == 0x0C || ptype == 0x0B ||
+                                 ptype == 0x0E || ptype == 0x06 || ptype == 0x04 || ptype == 0x01);
+                if (pass == 0 && !fat_type) continue;
+                if (pass == 1 && fat_type) continue;
+                uint32_t s_lba = 0, cnt = 0;
+                memcpy(&s_lba, pe + 8, 4);
+                memcpy(&cnt, pe + 12, 4);
+                if (!s_lba || !cnt || (uint64_t)s_lba + cnt > total_sec) continue;
+                char pp[80];
+                make_part_path(dev_path, (uint32_t)(i + 1), pp, sizeof(pp));
+                if (try_vfat_has_efi(pp)) {
+                    if (part_out) snprintf(part_out, part_cap, "%s", pp);
+                    if (part_num_out) *part_num_out = (uint32_t)(i + 1);
+                    if (lba_start_out) *lba_start_out = s_lba;
+                    if (lba_count_out) *lba_count_out = cnt;
+                    if (is_gpt_out) *is_gpt_out = false;
+                    return true;
+                }
+            }
+        }
+    }
+
+    /* 3. Superfloppy (whole-disk FAT32/FAT16 without partition table) */
+    if (is_fat_superfloppy(mbr) && try_vfat_has_efi(dev_path)) {
+        if (part_out) snprintf(part_out, part_cap, "%s", dev_path);
+        if (part_num_out) *part_num_out = 1;
+        if (lba_start_out) *lba_start_out = 0;
+        if (lba_count_out) *lba_count_out = total_sec;
+        if (is_gpt_out) *is_gpt_out = false;
+        return true;
+    }
+    return false;
+}
+
+static int cmp_blk_name(const void *a, const void *b) {
+    return strcmp((const char *)a, (const char *)b);
+}
+
+static int scan_all_block_names(char names[][64], int max_n) {
+    DIR *dir = opendir("/sys/block");
+    if (!dir) return 0;
+    int n = 0;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL && n < max_n) {
+        const char *name = de->d_name;
+        if (!hw_is_blk_target(name) || !strncmp(name, "sr", 2) || strlen(name) > 45) continue;
+        snprintf(names[n++], 64, "%s", name);
+    }
+    closedir(dir);
+    if (n > 1) qsort(names, (size_t)n, 64, cmp_blk_name);
+    return n;
+}
+
+static void close_aux_disk(void) {
+    if (g_aux_disk_fd >= 0) {
+        close(g_aux_disk_fd);
+        g_aux_disk_fd = -1;
+    }
+    g_aux_disk_bytes = g_aux_disk_sectors = 0;
+    g_aux_disk_path[0] = '\0';
+    g_aux_disk_dirty = 0;
+}
+
+static void linux_scan_extra_disks(void) {
+    g_extra_disk_cnt = 0;
+    memset(g_extra_disks, 0, sizeof(g_extra_disks));
+    char names[32][64];
+    int n = scan_all_block_names(names, 32);
+    for (int i = 0; i < n && g_extra_disk_cnt < LINUX_MAX_EXTRA_DISKS; i++) {
+        char dev[64];
+        snprintf(dev, sizeof(dev), "/dev/%.45s", names[i]);
+        if (g_disk_path[0] && strcmp(dev, g_disk_path) == 0)
+            continue;
+        int fd = open(dev, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        uint64_t sz = 0;
+        if (ioctl(fd, BLKGETSIZE64, &sz) < 0 || sz < (1ULL << 20) || !guest_candidate(fd, sz)) {
+            close(fd);
+            continue;
+        }
+        bool is_usb = disk_is_usb_name(names[i]);
+        bool rem = disk_is_removable_name(names[i]);
+        LinuxExtraDisk d;
+        memset(&d, 0, sizeof(d));
+        snprintf(d.dev_path, sizeof(d.dev_path), "%s", dev);
+        disk_build_label(names[i], sz, is_usb, d.label, sizeof(d.label));
+        d.bytes = sz;
+        d.is_usb = is_usb;
+        d.removable = rem;
+        d.has_bios_mbr = disk_has_bios_mbr_fd(fd);
+        bool has_esp = probe_disk_efi_part(fd, dev, sz, d.esp_part, sizeof(d.esp_part),
+                                           &d.esp_part_num, &d.esp_lba_start, &d.esp_lba_count,
+                                           &d.esp_is_gpt, d.esp_guid);
+        close(fd);
+        if (!has_esp && !d.has_bios_mbr)
+            continue;
+        g_extra_disks[g_extra_disk_cnt++] = d;
+        fprintf(stderr, "[DISK-SCAN] extra #%d: %s '%s' usb=%d rem=%d efi=%s bios=%d (%llu MiB)\n",
+                g_extra_disk_cnt - 1, d.dev_path, d.label, d.is_usb ? 1 : 0, d.removable ? 1 : 0,
+                has_esp ? d.esp_part : "(none)", d.has_bios_mbr ? 1 : 0,
+                (unsigned long long)(d.bytes >> 20));
+    }
+}
+
+int linux_extra_disk_count(void) { return g_extra_disk_cnt; }
+const LinuxExtraDisk *linux_extra_disk_get(int idx) {
+    return (idx >= 0 && idx < g_extra_disk_cnt) ? &g_extra_disks[idx] : NULL;
+}
+bool linux_disk_extra_active(void) { return g_active_extra_disk >= 0; }
+
+bool linux_disk_select_extra(int idx) {
+    if (idx < 0 || idx >= g_extra_disk_cnt) return false;
+    const LinuxExtraDisk *ed = &g_extra_disks[idx];
+    int fd = open(ed->dev_path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) fd = open(ed->dev_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        fprintf(stderr, "[DISK-SELECT] failed to open %s: %s\n", ed->dev_path, strerror(errno));
+        return false;
+    }
+    uint64_t sz = ed->bytes;
+    (void)ioctl(fd, BLKGETSIZE64, &sz);
+
+    /* Preserve original primary HDD on software AHCI port 3 so USB installers can access it */
+    close_aux_disk();
+    if (g_disk_fd >= 0 && strcmp(g_disk_path, ed->dev_path) != 0) {
+        g_aux_disk_fd = g_disk_fd;
+        g_aux_disk_bytes = g_disk_bytes;
+        g_aux_disk_sectors = g_disk_sectors;
+        snprintf(g_aux_disk_path, sizeof(g_aux_disk_path), "%s", g_disk_path);
+        g_aux_disk_dirty = g_disk_dirty;
+        g_disk_fd = -1;
+    } else if (g_disk_fd >= 0) {
+        close(g_disk_fd);
+        g_disk_fd = -1;
+    }
+
+    g_disk_fd = fd;
+    g_disk_bytes = sz;
+    g_disk_sectors = sz / 512ULL;
+    g_disk_dirty = 0;
+    snprintf(g_disk_path, sizeof(g_disk_path), "%s", ed->dev_path);
+    g_active_extra_disk = idx;
+    fprintf(stderr, "[DISK-SELECT] booting extra #%d %s ('%s', %llu MiB) on port 1 (aux=%s on port 3)\n",
+            idx, g_disk_path, ed->label, (unsigned long long)(sz >> 20),
+            g_aux_disk_fd >= 0 ? g_aux_disk_path : "none");
     return true;
 }
 
@@ -689,12 +1039,9 @@ bool linux_disk_open(const char *path_or_null) {
         }
         return false;
     }
-    static const char *const cands[] = {
-        "/dev/vda", "/dev/vdb", "/dev/sda", "/dev/sdb",
-        "/dev/nvme0n1", "/dev/nvme1n1", NULL
-    };
     if (path_or_null && path_or_null[0]) {
         int fd = open(path_or_null, O_RDWR);
+        if (fd < 0) fd = open(path_or_null, O_RDONLY);
         if (fd < 0) { perror("open disk"); return false; }
         uint64_t sz = 0;
         if (ioctl(fd, BLKGETSIZE64, &sz) < 0) {
@@ -704,24 +1051,41 @@ bool linux_disk_open(const char *path_or_null) {
         }
         g_disk_fd = fd; g_disk_bytes = sz; g_disk_sectors = sz / 512ULL;
         snprintf(g_disk_path, sizeof(g_disk_path), "%s", path_or_null);
+        snprintf(g_primary_disk_path, sizeof(g_primary_disk_path), "%s", g_disk_path);
+        g_active_extra_disk = -1;
         fprintf(stderr, "[DISK] opened %s (%llu MiB)\n", g_disk_path, (unsigned long long)(sz >> 20));
         linux_cdrom_open();
+        linux_scan_extra_disks();
         return true;
     }
-    for (int pass=0; pass<2; pass++) for (int i = 0; cands[i]; i++) {
-        int fd = open(cands[i], O_RDWR);
-        if (fd < 0) continue;
-        uint64_t sz = 0;
-        if (ioctl(fd, BLKGETSIZE64, &sz) < 0) { close(fd); continue; }
-        if (guest_candidate(fd,sz) && (pass || has_large_gpt(fd, sz))) {
-            g_disk_fd = fd; g_disk_bytes = sz; g_disk_sectors = sz / 512ULL;
-            snprintf(g_disk_path, sizeof(g_disk_path), "%s", cands[i]);
-            fprintf(stderr, "[DISK] auto-selected guest disk %s (%llu MiB)\n",
-                    g_disk_path, (unsigned long long)(sz >> 20));
-            linux_cdrom_open();
-            return true;
+    char blk_names[32][64];
+    int blk_cnt = scan_all_block_names(blk_names, 32);
+    /* Pass 0: non-USB large GPT OS disk; Pass 1: non-USB any bootable disk; Pass 2: USB bootable disk */
+    for (int pass = 0; pass < 3; pass++) {
+        for (int i = 0; i < blk_cnt; i++) {
+            bool is_usb = disk_is_usb_name(blk_names[i]);
+            if (pass < 2 && is_usb) continue;
+            if (pass == 2 && !is_usb) continue;
+            char dev[64];
+            snprintf(dev, sizeof(dev), "/dev/%.45s", blk_names[i]);
+            int fd = open(dev, O_RDWR | O_CLOEXEC);
+            if (fd < 0) fd = open(dev, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) continue;
+            uint64_t sz = 0;
+            if (ioctl(fd, BLKGETSIZE64, &sz) < 0) { close(fd); continue; }
+            if (guest_candidate(fd, sz) && (pass > 0 || has_large_gpt(fd, sz))) {
+                g_disk_fd = fd; g_disk_bytes = sz; g_disk_sectors = sz / 512ULL;
+                snprintf(g_disk_path, sizeof(g_disk_path), "%s", dev);
+                snprintf(g_primary_disk_path, sizeof(g_primary_disk_path), "%s", g_disk_path);
+                g_active_extra_disk = -1;
+                fprintf(stderr, "[DISK] auto-selected guest disk %s (%llu MiB, usb=%d)\n",
+                        g_disk_path, (unsigned long long)(sz >> 20), is_usb ? 1 : 0);
+                linux_cdrom_open();
+                linux_scan_extra_disks();
+                return true;
+            }
+            close(fd);
         }
-        close(fd);
     }
     linux_cdrom_open();
     if (g_cdrom_fd < 0) return false;
@@ -729,11 +1093,13 @@ bool linux_disk_open(const char *path_or_null) {
     // An installer may have only an unpartitioned virtual disk. Never
     // promote an arbitrary host block device just because it lacks an MBR.
     // Prefer all existing partitioned targets above, and reject ambiguity.
-    for (int i = 0; cands[i]; ++i) {
-        int fd = open(cands[i], O_RDWR | O_CLOEXEC);
+    for (int i = 0; i < blk_cnt; ++i) {
+        char dev[64];
+        snprintf(dev, sizeof(dev), "/dev/%.45s", blk_names[i]);
+        int fd = open(dev, O_RDWR | O_CLOEXEC);
         if (fd < 0) continue;
         uint64_t sz;
-        if ((strncmp(cands[i], "/dev/vd", 7) && !ahci_port_bit(fd)) ||
+        if ((strncmp(dev, "/dev/vd", 7) && !ahci_port_bit(fd)) ||
             ioctl(fd, BLKGETSIZE64, &sz) || !blank_target(fd, sz)) {
             close(fd);
             continue;
@@ -744,17 +1110,21 @@ bool linux_disk_open(const char *path_or_null) {
             g_disk_fd = -1;
             g_disk_path[0] = 0;
             fprintf(stderr, "[DISK] ambiguous blank targets, optical only\n");
+            linux_scan_extra_disks();
             return true;
         }
         g_disk_fd = fd;
         g_disk_bytes = sz;
         g_disk_sectors = sz / 512;
-        snprintf(g_disk_path, sizeof g_disk_path, "%s", cands[i]);
+        snprintf(g_disk_path, sizeof g_disk_path, "%s", dev);
+        snprintf(g_primary_disk_path, sizeof g_primary_disk_path, "%s", dev);
     }
     if (g_disk_fd >= 0) fprintf(stderr, "[DISK] blank installation target %s\n", g_disk_path);
+    linux_scan_extra_disks();
     return true;
 }
 uint32_t linux_disk_ahci_expose_mask(void) {
+    if (g_active_extra_disk >= 0) return 0; /* Extra/USB boot uses software AHCI (with aux HDD on port 3) */
     if (g_disk_fd < 0 || (!guest_candidate(g_disk_fd, g_disk_bytes) &&
         !(g_cdrom_fd >= 0 && blank_target(g_disk_fd, g_disk_bytes)))) return 0;
     uint32_t disk = ahci_port_bit(g_disk_fd);
@@ -785,6 +1155,7 @@ void linux_disk_close_for_pt(void) {
         close(g_cdrom_fd);
         g_cdrom_fd = -1;
     }
+    close_aux_disk();
     sync();
     pthread_mutex_unlock(&g_cdrom_lock);
 }
@@ -838,20 +1209,29 @@ bool linux_picker_poll(bool force) {
     if (g_cdrom_fd>=0) close(g_cdrom_fd);
     g_cdrom_fd=-1; g_cdrom_bytes=g_cdrom_sectors=0; g_cdrom_probed=0;
     linux_cdrom_open();
+    close_aux_disk();
+    g_active_extra_disk = -1;
     if (g_disk_fd>=0) close(g_disk_fd);
     g_disk_fd=-1; g_disk_bytes=g_disk_sectors=0;
-    for (int pass=0;pass<2 && g_disk_fd<0;pass++) for(unsigned i=0;i<count;i++) {
-        if (!pass && strcmp(paths[i],g_disk_path)) continue;
+    if (g_primary_disk_path[0]) snprintf(g_disk_path, sizeof(g_disk_path), "%s", g_primary_disk_path);
+    for (int pass=0;pass<3 && g_disk_fd<0;pass++) for(unsigned i=0;i<count;i++) {
+        if (pass == 0 && strcmp(paths[i], g_disk_path)) continue;
+        const char *bname = paths[i] + 5; /* skip "/dev/" */
+        bool is_usb = disk_is_usb_name(bname);
+        if (pass == 1 && is_usb) continue;
         int fd=open(paths[i],O_RDWR|O_CLOEXEC);
+        if (fd<0) fd=open(paths[i],O_RDONLY|O_CLOEXEC);
         if (fd<0) continue;
         uint64_t sz;
         if (!ioctl(fd,BLKGETSIZE64,&sz) && guest_candidate(fd,sz)) {
             g_disk_fd=fd; g_disk_bytes=sz; g_disk_sectors=sz/512;
             strcpy(g_disk_path,paths[i]);
+            snprintf(g_primary_disk_path, sizeof(g_primary_disk_path), "%s", g_disk_path);
             break;
         }
         close(fd);
     }
+    linux_scan_extra_disks();
     return true;
 }
 
@@ -864,11 +1244,13 @@ bool bm_host_ahci_init(void) {
 int bm_host_ahci_port_type(int port) {
     if (port == 1 && g_disk_fd >= 0) return BM_HOST_AHCI_HDD;
     if (port == 2 && g_cdrom_fd >= 0) return BM_HOST_AHCI_CDROM;
+    if (port == 3 && g_aux_disk_fd >= 0) return BM_HOST_AHCI_HDD;
     return BM_HOST_AHCI_NONE;
 }
 uint64_t bm_host_ahci_port_sectors(int port) {
     if (port == 1 && g_disk_fd >= 0) return g_disk_sectors;
     if (port == 2 && g_cdrom_fd >= 0) return g_cdrom_sectors;
+    if (port == 3 && g_aux_disk_fd >= 0) return g_aux_disk_sectors;
     return 0;
 }
 uint32_t bm_host_ahci_port_blocksize(int port) {
@@ -885,6 +1267,8 @@ bool bm_host_ahci_read(int port, uint64_t lba, uint32_t count, void *dst) {
         fd = g_disk_fd; bsz = 512U; total_sec = g_disk_sectors; ctr = &g_disk_r;
     } else if (port == 2 && g_cdrom_fd >= 0) {
         fd = g_cdrom_fd; bsz = g_cdrom_bsz; total_sec = g_cdrom_sectors; ctr = &g_cdrom_r;
+    } else if (port == 3 && g_aux_disk_fd >= 0) {
+        fd = g_aux_disk_fd; bsz = 512U; total_sec = g_aux_disk_sectors; ctr = &g_aux_disk_r;
     } else {
         return false;
     }
@@ -901,18 +1285,29 @@ bool bm_host_ahci_read(int port, uint64_t lba, uint32_t count, void *dst) {
     return true;
 }
 bool bm_host_ahci_write(int port, uint64_t lba, uint32_t count, const void *src) {
-    if (port != 1 || g_disk_fd < 0 || !src || count == 0) return false;
-    if (lba >= g_disk_sectors || count > g_disk_sectors - lba) return false;
+    if (!src || count == 0) return false;
+    int fd = -1;
+    uint64_t total_sec = 0;
+    volatile uint32_t *dirty = NULL;
+    uint64_t *ctr = NULL;
+    if (port == 1 && g_disk_fd >= 0) {
+        fd = g_disk_fd; total_sec = g_disk_sectors; dirty = &g_disk_dirty; ctr = &g_disk_w;
+    } else if (port == 3 && g_aux_disk_fd >= 0) {
+        fd = g_aux_disk_fd; total_sec = g_aux_disk_sectors; dirty = &g_aux_disk_dirty; ctr = &g_aux_disk_w;
+    } else {
+        return false;
+    }
+    if (lba >= total_sec || count > total_sec - lba) return false;
     size_t len = (size_t)count * 512U, done = 0;
     off_t off = (off_t)(lba * 512ULL);
     while (done < len) {
-        ssize_t n = pwrite(g_disk_fd, (const uint8_t *)src + done, len - done, off + (off_t)done);
+        ssize_t n = pwrite(fd, (const uint8_t *)src + done, len - done, off + (off_t)done);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         done += (size_t)n;
     }
-    __atomic_store_n(&g_disk_dirty, 1U, __ATOMIC_RELEASE);
-    __atomic_fetch_add(&g_disk_w, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(dirty, 1U, __ATOMIC_RELEASE);
+    __atomic_fetch_add(ctr, 1, __ATOMIC_RELAXED);
     return true;
 }
 
@@ -923,14 +1318,18 @@ static bool ahci_rwv_common(int port, uint64_t lba, uint32_t total_sectors,
     uint32_t bsz = 512U;
     uint64_t total_sec = 0;
     uint64_t *ctr = NULL;
+    volatile uint32_t *dirty = NULL;
     if (port == 1 && g_disk_fd >= 0) {
-        fd = g_disk_fd; bsz = 512U; total_sec = g_disk_sectors; ctr = &g_disk_r;
+        fd = g_disk_fd; bsz = 512U; total_sec = g_disk_sectors;
+        ctr = is_write ? &g_disk_w : &g_disk_r; dirty = &g_disk_dirty;
     } else if (port == 2 && !is_write && g_cdrom_fd >= 0) {
         fd = g_cdrom_fd; bsz = g_cdrom_bsz; total_sec = g_cdrom_sectors; ctr = &g_cdrom_r;
+    } else if (port == 3 && g_aux_disk_fd >= 0) {
+        fd = g_aux_disk_fd; bsz = 512U; total_sec = g_aux_disk_sectors;
+        ctr = is_write ? &g_aux_disk_w : &g_aux_disk_r; dirty = &g_aux_disk_dirty;
     } else {
         return false;
     }
-    if (is_write) ctr = &g_disk_w;
     if (bsz == 0 || lba >= total_sec || total_sectors > total_sec - lba) return false;
     if ((uint64_t)total_sectors > UINT64_MAX / (uint64_t)bsz) return false;
     uint64_t total_bytes = (uint64_t)total_sectors * (uint64_t)bsz;
@@ -949,7 +1348,7 @@ static bool ahci_rwv_common(int port, uint64_t lba, uint32_t total_sectors,
         break;
     }
     if (n <= 0) return false;
-    if (is_write) __atomic_store_n(&g_disk_dirty, 1U, __ATOMIC_RELEASE);
+    if (is_write && dirty) __atomic_store_n(dirty, 1U, __ATOMIC_RELEASE);
     if ((uint64_t)n < total_bytes) {
         struct iovec rem[64];
         memcpy(rem, iov, (size_t)iovcnt * sizeof(rem[0]));
@@ -999,11 +1398,19 @@ bool bm_host_ahci_writev(int port, uint64_t lba, uint32_t total_sectors,
 }
 
 bool bm_host_ahci_flush(int port) {
-    if (port != 1 || g_disk_fd < 0) return true;
+    int fd = -1;
+    volatile uint32_t *dirty = NULL;
+    if (port == 1 && g_disk_fd >= 0) {
+        fd = g_disk_fd; dirty = &g_disk_dirty;
+    } else if (port == 3 && g_aux_disk_fd >= 0) {
+        fd = g_aux_disk_fd; dirty = &g_aux_disk_dirty;
+    } else {
+        return true;
+    }
     /* Coalesce redundant back-to-back FLUSH CACHE calls when no writes intervened */
-    if (__atomic_exchange_n(&g_disk_dirty, 0U, __ATOMIC_ACQ_REL) == 0U) return true;
-    if (fdatasync(g_disk_fd) != 0) {
-        __atomic_store_n(&g_disk_dirty, 1U, __ATOMIC_RELEASE);
+    if (__atomic_exchange_n(dirty, 0U, __ATOMIC_ACQ_REL) == 0U) return true;
+    if (fdatasync(fd) != 0) {
+        __atomic_store_n(dirty, 1U, __ATOMIC_RELEASE);
         return false;
     }
     return true;
@@ -1011,6 +1418,10 @@ bool bm_host_ahci_flush(int port) {
 void bm_host_ahci_dump_stats(void) {
     fprintf(stderr, "[DISK] %s r=%llu w=%llu\n", g_disk_path,
             (unsigned long long)g_disk_r, (unsigned long long)g_disk_w);
+    if (g_aux_disk_fd >= 0) {
+        fprintf(stderr, "[DISK-AUX] %s r=%llu w=%llu\n", g_aux_disk_path,
+                (unsigned long long)g_aux_disk_r, (unsigned long long)g_aux_disk_w);
+    }
     if (g_cdrom_fd >= 0) {
         fprintf(stderr, "[ATAPI] %s r=%llu (%llu x %uB)\n", g_cdrom_path,
                 (unsigned long long)g_cdrom_r,
@@ -1209,9 +1620,10 @@ void linux_hw_inventory_dump(void) {
             n_blk, n_net, n_drm, n_snd, n_inp, n_pci);
 }
 
-/* ---- Preload bootmgfw.efi + BCD directly from Windows disk GPT p1 (FAT32 ESP) via host mount ---- */
-static void preload_dir_rec(const char *root, const char *rel, uint8_t **cur, uint8_t *end,
-                            BmRamFile *files, int max_files, int *cnt, size_t *bytes) {
+/* ---- Preload bootmgfw.efi + BCD + extra USB/disk EFI trees via host mount ---- */
+static void preload_dir_rec_prefixed(const char *root, const char *rel, const char *prefix,
+                                     uint8_t **cur, uint8_t *end, size_t max_bytes,
+                                     BmRamFile *files, int max_files, int *cnt, size_t *bytes) {
     char full[512];
     snprintf(full, sizeof(full), "%s%s%s", root, rel[0] ? "/" : "", rel);
     DIR *dp = opendir(full);
@@ -1226,10 +1638,11 @@ static void preload_dir_rec(const char *root, const char *rel, uint8_t **cur, ui
         struct stat st;
         if (stat(nfull, &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
-            preload_dir_rec(root, nrel, cur, end, files, max_files, cnt, bytes);
+            preload_dir_rec_prefixed(root, nrel, prefix, cur, end, max_bytes, files, max_files, cnt, bytes);
         } else if (S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= (64L << 20)) {
             size_t sz = (size_t)st.st_size;
             if (*cur + sz > end || *cnt >= max_files) continue;
+            if (max_bytes && *bytes + sz > max_bytes) continue;
             int fd = open(nfull, O_RDONLY);
             if (fd < 0) continue;
             size_t got = 0;
@@ -1244,7 +1657,10 @@ static void preload_dir_rec(const char *root, const char *rel, uint8_t **cur, ui
                 if (*p == '\\') *p = '/';
                 else if (*p >= 'A' && *p <= 'Z') *p = (char)(*p + 32);
             }
-            snprintf(files[*cnt].path, sizeof(files[*cnt].path), "%s", nrel);
+            if (prefix && prefix[0])
+                snprintf(files[*cnt].path, sizeof(files[*cnt].path), "%s%s", prefix, nrel);
+            else
+                snprintf(files[*cnt].path, sizeof(files[*cnt].path), "%s", nrel);
             files[*cnt].data = *cur;
             files[*cnt].size = (uint64_t)sz;
             *cur += (sz + 15ULL) & ~15ULL;
@@ -1255,30 +1671,53 @@ static void preload_dir_rec(const char *root, const char *rel, uint8_t **cur, ui
     closedir(dp);
 }
 
-#include <sys/mount.h>
-bool linux_disk_preload_esp(uint8_t *stage, uint8_t *stage_end, BmRamFile *files, int max_files, int *count_out) {
-    if (g_disk_fd < 0) return false;
-    char p1[160];
-    if (strstr(g_disk_path, "nvme")) snprintf(p1, sizeof(p1), "%sp1", g_disk_path);
-    else snprintf(p1, sizeof(p1), "%s1", g_disk_path);
+static int preload_esp_part(const char *part_path, const char *prefix, size_t max_bytes,
+                            uint8_t **cur, uint8_t *end, BmRamFile *files, int max_files, int *cnt) {
     mkdir("/tmp/esp", 0755);
-    if (mount(p1, "/tmp/esp", "vfat", MS_RDONLY, NULL) != 0) {
-        char msg[256];
-        snprintf(msg, sizeof(msg), "[ESP] mount %s failed: %s", p1, strerror(errno));
-        fprintf(stderr,"%s\n",msg);
-        return false;
+    if (mount(part_path, "/tmp/esp", "vfat", MS_RDONLY | MS_NOATIME, NULL) != 0) {
+        fprintf(stderr, "[ESP] mount %s failed: %s\n", part_path, strerror(errno));
+        return 0;
     }
-    uint8_t *cur = stage;
-    int cnt = 0; size_t bytes = 0;
-    preload_dir_rec("/tmp/esp", "EFI", &cur, stage_end, files, max_files, &cnt, &bytes);
-    if (!cnt) preload_dir_rec("/tmp/esp", "efi", &cur, stage_end, files, max_files, &cnt, &bytes);
+    int before = *cnt;
+    size_t bytes = 0;
+    preload_dir_rec_prefixed("/tmp/esp", "EFI", prefix, cur, end, max_bytes, files, max_files, cnt, &bytes);
+    if (*cnt == before)
+        preload_dir_rec_prefixed("/tmp/esp", "efi", prefix, cur, end, max_bytes, files, max_files, cnt, &bytes);
     umount("/tmp/esp");
+    int added = *cnt - before;
+    fprintf(stderr, "[ESP] preloaded %d files (%zu KiB) from %s (prefix='%s')\n",
+            added, bytes >> 10, part_path, prefix ? prefix : "");
+    return added;
+}
+
+bool linux_disk_preload_esp(uint8_t *stage, uint8_t *stage_end, BmRamFile *files, int max_files, int *count_out) {
+    uint8_t *cur = stage;
+    int cnt = 0;
+
+    /* 1. Primary disk ESP (smart GPT/MBR/superfloppy probe with p1/1 fallback) */
+    if (g_disk_fd >= 0) {
+        char p1[80] = "";
+        if (!probe_disk_efi_part(g_disk_fd, g_disk_path, g_disk_bytes, p1, sizeof(p1),
+                                 NULL, NULL, NULL, NULL, NULL)) {
+            make_part_path(g_disk_path, 1, p1, sizeof(p1));
+        }
+        (void)preload_esp_part(p1, "", 0, &cur, stage_end, files, max_files, &cnt);
+    }
+
+    /* 2. Extra disks (USB flash drives, secondary SATA/NVMe disks) */
+    for (int i = 0; i < g_extra_disk_cnt && cnt < max_files; i++) {
+        g_extra_disks[i].has_efi = false;
+        if (!g_extra_disks[i].esp_part[0]) continue;
+        char prefix[24];
+        snprintf(prefix, sizeof(prefix), "disk%d/", i);
+        int added = preload_esp_part(g_extra_disks[i].esp_part, prefix, 16ULL << 20,
+                                     &cur, stage_end, files, max_files, &cnt);
+        if (added > 0) g_extra_disks[i].has_efi = true;
+    }
+
     if (count_out) *count_out = cnt;
-    fprintf(stderr, "[ESP] preloaded %d files (%zu MiB) from %s\n", cnt, bytes >> 20, p1);
     if (cnt <= 0) {
-        char msg[256];
-        snprintf(msg, sizeof(msg), "[ESP] no EFI boot files found on %s", p1);
-        fprintf(stderr,"%s\n",msg);
+        fprintf(stderr, "[ESP] no EFI boot files found on primary or extra disks\n");
         return false;
     }
     return true;

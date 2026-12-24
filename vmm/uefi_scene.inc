@@ -72,6 +72,29 @@ static void text_at(BootMenuCtx *m, int cx, int y, const char *s, int size, int 
 static void volume(BootMenuCtx *m, int x, int y, BootCard *c) {
     const char *p = c->file < 0 ? "" : g_files[c->file].path;
     bool win = strstr(p, "bootmgfw") || strcasestr(c->label, "Windows");
+    if (c->usb) {
+        /* USB Type-A flash drive icon (metallic plug + rounded body + LED) */
+        box(m, x - 16, y - 48, 32, 22, 3, 0xd8e1ec);
+        box(m, x - 11, y - 42, 7, 8, 1, 0x3b4658);
+        box(m, x + 4, y - 42, 7, 8, 1, 0x3b4658);
+        box(m, x - 26, y - 28, 52, 62, 10, 0x5c6b80);
+        box(m, x - 23, y - 25, 46, 56, 8, 0x2d3748);
+        box(m, x - 23, y - 25, 46, 8, 4, 0xff4f00);
+        if (win) {
+            for (int i = 0; i < 4; i++)
+                box(m, x - 13 + 14 * (i % 2), y - 10 + 14 * (i / 2), 12, 12, 2,
+                    blend(0x48caff, 0x0672df, i * 75));
+        } else {
+            line(m, x, y - 10, x, y + 14, 0xc8d3e2);
+            circle(m, x, y + 15, 4, 0x55d8bc);
+            line(m, x, y + 6, x - 9, y - 2, 0xc8d3e2);
+            circle(m, x - 9, y - 4, 3, 0xc8d3e2);
+            line(m, x, y + 2, x + 9, y - 5, 0xc8d3e2);
+            box(m, x + 6, y - 9, 6, 6, 1, 0xc8d3e2);
+        }
+        circle(m, x, y + 25, 2, 0x20a275);
+        return;
+    }
     if (!win && (!strcmp(p, "efi/boot/bootx64.efi") || strcasestr(c->label, "CD/DVD"))) {
         circle(m, x, y, 37, 0xc8d3e2);
         for (int j = -35; j <= 35; j++)
@@ -159,6 +182,9 @@ static void scene(BootMenuCtx *m, int seconds) {
             box(m,x-24,306,48,20,5,0xf7b955);
             text_at(m,x,316,"BIOS",14,46,0x232936);
             text_at(m,x,378,cards[i].path,14,150,0xf7b955);
+        } else if (cards[i].usb) {
+            box(m,x-22,377,44,18,5,0xff4f00);
+            text_at(m,x,378,"USB",14,42,WHITE);
         }
         text_at(m, x, 356, cards[i].label, 14, 146, WHITE);
     }

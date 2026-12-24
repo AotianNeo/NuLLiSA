@@ -2458,7 +2458,7 @@ int main(int argc, char **argv) {
     stage = malloc(64ULL << 20);
     if (!stage) return 1;
     int nfiles = picker_files();
-    if (!nfiles && !bm_bios_probe(128) && !bm_bios_probe(224)) {
+    if (!nfiles && !bm_bios_probe(128) && !bm_bios_probe(224) && !linux_extra_disk_count()) {
         fb_console_show_error_screen("NO BOOTABLE MEDIA", "No EFI loader or BIOS boot record found");
         sleep(3);
         return 1;
@@ -2480,6 +2480,9 @@ int main(int argc, char **argv) {
             sleep(3);
             return 1;
         }
+        snprintf(g_disk_arg_saved, sizeof(g_disk_arg_saved), "%s", linux_disk_path());
+        nvme_boot = g_enable_nvme_pt && strstr(g_disk_arg_saved, "nvme");
+        bm_ahci_init(g_ram, g_ram_size);
         EngineCtx *c0 = ctx_for_cpu(0);
         int drive = bm_uefi_bios_drive();
         g_bios_boot = drive != 0;

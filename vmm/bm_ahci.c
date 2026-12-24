@@ -20,7 +20,7 @@ extern bool bm_host_ahci_writev(int port, uint64_t lba, uint32_t total_sectors,
                                 const struct iovec *iov, int iovcnt);
 #endif
 
-#define MAX_GPORTS 3
+#define MAX_GPORTS 4
 
 typedef struct {
     uint64_t clb;
@@ -884,6 +884,15 @@ void bm_ahci_init(uint8_t *guest_ram, uint64_t guest_ram_size) {
             }
         }
     }
+    /* Guest Port 3 = Optional secondary Host HDD (e.g. local disk while booting USB on Port 1) */
+    if (bm_host_ahci_port_type(3) == BM_HOST_AHCI_HDD && g_gp[1].host_port != 3) {
+        g_gp[3].host_port = 3;
+        g_gp[3].type = BM_HOST_AHCI_HDD;
+        g_gp[3].sig = 0x00000101U;
+        g_gp[3].ssts = 0x123U;
+        g_gp[3].tfd = 0x50U;
+        g_pi |= (1U << 3);
+    }
     fb_console_puts("[G-AHCI] init pi="); fb_console_put_hex(g_pi);
     for (int i = 0; i < MAX_GPORTS; i++) {
         if (!g_gp[i].type) continue;
@@ -938,7 +947,7 @@ uint64_t bm_ahci_mmio_read(uint64_t gpa, int size) {
     (void)size;
     uint64_t off = gpa - bm_ahci_bar5_addr();
     if (off < 0x100) {
-        if (off == 0x00) return 0x80201F02U; /* S64A, ISS=Gen2, NCS=32, NP=2 (3 ports: 0..2) */
+        if (off == 0x00) return 0x80201F00U | (uint32_t)(MAX_GPORTS - 1); /* S64A, ISS=Gen2, NCS=32, NP=MAX_GPORTS-1 */
         if (off == 0x04) return g_ghc;
         if (off == 0x08) return g_is;
         if (off == 0x0C) return g_pi;

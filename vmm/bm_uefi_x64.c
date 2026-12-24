@@ -11,6 +11,7 @@
  * Intercepted synchronously by bm_engine.c HC_PORT -> bm_uefi_x64_call().
  */
 #include "bm_uefi_x64.h"
+#include "linux_backends.h"
 #include "bm_pc.h"
 #include "bm_bios_csm.h"
 #include "bm_host_ahci.h"
@@ -165,6 +166,7 @@ void bm_uefi_x64_set_ahci_disk(int host_port) {
 static uint64_t g_part_lba_start = 0;
 static uint64_t g_part_lba_count = 0;
 static bool optical_boot;
+static char g_fs_prefix[16];
 static uint64_t g_blk_disk_gpa = 0, g_blk_part_gpa = 0;
 static uint64_t g_dsk_disk_gpa = 0, g_dsk_part_gpa = 0;
 static uint64_t g_blk_reads = 0;
@@ -564,6 +566,7 @@ static uint64_t disk_sectors;
 static void scan_cards(void) {
     uint8_t *raw_disk = g_raw_disk;
     uint64_t raw_disk_size = g_raw_disk_size;
+    g_fs_prefix[0] = 0;
     /* Parse real GPT ESP partition from live AHCI disk or raw_disk */
     memset(part_guid,0,16);
     part_num = 1;
@@ -650,7 +653,7 @@ static bool rescan(BootMenuCtx *m, bool force) {
     }
     m->sel=default_card;
     for (int i=0;i<card_count;i++)
-        if (old.drive==cards[i].drive && !strcmp(old.path,cards[i].path)) m->sel=i;
+        if (old.drive==cards[i].drive && old.extra_disk==cards[i].extra_disk && !strcmp(old.path,cards[i].path)) m->sel=i;
     m->last_card=-1;
     return true;
 }
@@ -1145,8 +1148,7 @@ static void normalize_u16_path(const uint16_t *in, char *out, size_t cap) {
     out[j] = 0;
 }
 
-static int find_ram_file(const char *norm, bool *is_dir) {
-    if (!norm[0]) { *is_dir = true; return -1; }
+static int find_ram_file_exact(const char *norm, bool *is_dir) {
     size_t nl = strlen(norm);
     for (int i = 0; i < g_file_count; i++) {
         if (strcmp(g_files[i].path, norm) == 0) { *is_dir = false; return i; }
@@ -1159,6 +1161,19 @@ static int find_ram_file(const char *norm, bool *is_dir) {
     }
     *is_dir = false;
     return -2;
+}
+
+static int find_ram_file(const char *norm, bool *is_dir) {
+    if (!norm[0]) { *is_dir = true; return -1; }
+    if (g_fs_prefix[0]) {
+        size_t pl = strlen(g_fs_prefix);
+        if (strncmp(norm, g_fs_prefix, pl) != 0) {
+            char scoped[160];
+            snprintf(scoped, sizeof scoped, "%s%s", g_fs_prefix, norm);
+            return find_ram_file_exact(scoped, is_dir);
+        }
+    }
+    return find_ram_file_exact(norm, is_dir);
 }
 
 static uint64_t alloc_file_handle(bool is_dir, int file_idx) {
@@ -1335,6 +1350,7 @@ bool bm_uefi_x64_init(uint8_t *guest_ram, uint64_t guest_ram_size,
     g_proto_cnt = 0;
     g_seg_cnt = 0;
     optical_boot = false;
+    g_fs_prefix[0] = 0;
     g_key_toggle_state = 0;
     g_uefi_kh = g_uefi_kt = 0;
     memset(g_open_files, 0, sizeof(g_open_files));
@@ -1405,6 +1421,23 @@ bool bm_uefi_x64_init(uint8_t *guest_ram, uint64_t guest_ram_size,
     if (selection < 0 || selection >= card_count) return false;
     last_selection = selection;
     BootCard *chosen = &cards[selection];
+    if (chosen->extra_disk > 0) {
+        int ed_idx = chosen->extra_disk - 1;
+        const LinuxExtraDisk *ed = linux_extra_disk_get(ed_idx);
+        if (!ed || !linux_disk_select_extra(ed_idx)) {
+            fb_console_puts("[UEFI-X64] ERROR: failed to select extra/USB boot disk\n");
+            return false;
+        }
+        disk_sectors = ed->bytes / 512ULL;
+        g_raw_disk_size = ed->bytes;
+        is_gpt = ed->esp_is_gpt;
+        part_num = ed->esp_part_num ? ed->esp_part_num : 1;
+        g_part_lba_start = ed->esp_lba_start;
+        g_part_lba_count = ed->esp_lba_count ? ed->esp_lba_count : disk_sectors;
+        memcpy(part_guid, ed->esp_guid, 16);
+        if (!chosen->drive)
+            snprintf(g_fs_prefix, sizeof g_fs_prefix, "disk%d/", ed_idx);
+    }
     bios_drive=chosen->drive;
     if (bios_drive == 224 && g_ram_size >= X64_ALLOC_END + 0x5000)
         acpi_base = X64_ALLOC_END;
