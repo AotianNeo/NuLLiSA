@@ -170,6 +170,19 @@ static void boot_list(uint32_t part, const uint8_t *guid, bool gpt) {
         int len = strlen(s);
         if (len < 5 || strcmp(s + len - 4, ".efi"))
             continue;
+        /* Skip real PE images built for non-x86_64 architectures (e.g. bootia32/bootaa64/bootmips on Ventoy) */
+        if (g_files[i].data && g_files[i].size >= 64 &&
+            g_files[i].data[0] == 'M' && g_files[i].data[1] == 'Z') {
+            uint32_t pe_off = 0;
+            memcpy(&pe_off, g_files[i].data + 60, 4);
+            if ((uint64_t)pe_off + 24ULL <= g_files[i].size &&
+                !memcmp(g_files[i].data + pe_off, "PE\0\0", 4)) {
+                uint16_t mach = 0;
+                memcpy(&mach, g_files[i].data + pe_off + 4, 2);
+                if (mach != 0x8664U)
+                    continue;
+            }
+        }
         int j = 0;
         while (j < card_count && cards[j].file != i)
             j++;

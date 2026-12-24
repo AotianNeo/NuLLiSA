@@ -1188,6 +1188,30 @@ bool linux_picker_poll(bool force) {
                 fclose(fp);
             }
         }
+        /* Include child partition entries so delayed USB partition nodes trigger a rescan */
+        if (!cd) {
+            snprintf(buf, sizeof buf, "/sys/block/%s", name);
+            DIR *sdir = opendir(buf);
+            if (sdir) {
+                size_t nlen = strlen(name);
+                struct dirent *sde;
+                while ((sde = readdir(sdir))) {
+                    if (strncmp(sde->d_name, name, nlen) != 0 || sde->d_name[nlen] == '\0')
+                        continue;
+                    uint64_t ph = 5381;
+                    for (const char *p = sde->d_name; *p; ++p) ph = ph * 33 + (uint8_t)*p;
+                    snprintf(buf, sizeof buf, "/sys/block/%s/%.48s/size", name, sde->d_name);
+                    FILE *fp = fopen(buf, "r");
+                    if (fp) {
+                        unsigned long long psz = 0;
+                        if (fscanf(fp, "%llu", &psz) == 1) ph = ph * 1000003 + psz;
+                        fclose(fp);
+                    }
+                    h ^= ph * 1099511628211ULL;
+                }
+                closedir(sdir);
+            }
+        }
         if (cd) {
             int fd=open(path,O_RDONLY|O_NONBLOCK|O_CLOEXEC);
             if (fd>=0) {

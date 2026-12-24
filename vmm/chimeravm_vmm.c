@@ -811,6 +811,15 @@ static void drain_and_poll_irqs(int self_cpu) {
 
 static void *vcpu_thread(void *arg);
 
+static int vcpu_pthread_create(pthread_t *th, int cpu) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    (void)pthread_attr_setstacksize(&attr, 1U << 20); /* 1 MiB stack (musl default is 128 KiB) */
+    int err = pthread_create(th, &attr, vcpu_thread, (void *)(uintptr_t)cpu);
+    pthread_attr_destroy(&attr);
+    return err;
+}
+
 static void wake_ap(int k, uint32_t vec) {
     if (k <= 0 || k >= g_ncpus) return;
     pthread_mutex_lock(&g_park_lock);
@@ -830,7 +839,7 @@ static void wake_ap(int k, uint32_t vec) {
     /* Reap a previous failed trampoline before retrying its SIPI. */
     if (__atomic_exchange_n(&g_vcpu_th_ready[k], 0U, __ATOMIC_ACQ_REL))
         pthread_join(g_vcpu_th[k], NULL);
-    int err = pthread_create(&g_vcpu_th[k], NULL, vcpu_thread, (void *)(uintptr_t)k);
+    int err = vcpu_pthread_create(&g_vcpu_th[k], k);
     if (!err) {
         __atomic_store_n(&g_vcpu_th_ready[k], 1U, __ATOMIC_RELEASE);
     } else {
@@ -2241,10 +2250,13 @@ int main(int argc, char **argv) {
     const char *disk_arg = NULL, *net_arg = NULL;
     signal(SIGUSR1, sigusr1_noop);
     {
+        static uint8_t alt_stack[65536];
+        stack_t ss = { .ss_sp = alt_stack, .ss_flags = 0, .ss_size = sizeof(alt_stack) };
+        (void)sigaltstack(&ss, NULL);
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_sigaction = crash_handler;
-        sa.sa_flags = SA_SIGINFO;
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
         sigaction(SIGTRAP, &sa, NULL);
         sigaction(SIGSEGV, &sa, NULL);
         sigaction(SIGBUS, &sa, NULL);
@@ -2569,7 +2581,7 @@ int main(int argc, char **argv) {
         __atomic_store_n(&g_ap_started[0], 1U, __ATOMIC_RELEASE);
         g_last_hb = bm_pc_cntvct();
         pthread_mutex_lock(&bsp_signal_lock);
-        if (pthread_create(&g_vcpu_th[0], NULL, vcpu_thread, (void *)0) != 0) {
+        if (vcpu_pthread_create(&g_vcpu_th[0], 0) != 0) {
             pthread_mutex_unlock(&bsp_signal_lock);
             __atomic_store_n(&g_ap_started[0], 0U, __ATOMIC_RELEASE);
             fb_console_show_error_screen("VMM THREAD ERROR", "pthread_create(vcpu0) failed");

@@ -1219,7 +1219,7 @@ static int describe_memory(XMemDesc *tmp){
     return n;
 }
 static uint64_t build_memmap(uint64_t *size_io, uint64_t buf_gpa, uint64_t *key_out, uint64_t *dsz_out, uint32_t *dver_out) {
-    XMemDesc tmp[MAP_CAPACITY];
+    static XMemDesc tmp[MAP_CAPACITY];
     int n=describe_memory(tmp);
     if (optical_boot) n = optical_map(tmp, n);
     uint64_t need = (uint64_t)n * sizeof(XMemDesc);
@@ -2257,8 +2257,11 @@ void bm_uefi_x64_call(EngineCtx *ctx, uint32_t id) {
     case SVC_BS_STALL: bm_pc_stall_us(a0); ret = XEFI_SUCCESS; break;
     case SVC_BS_SET_WDT: ret = XEFI_SUCCESS; break;
     case SVC_BS_CRC32: {
+        if (!a0 || !a2 || !bm_span(a0, a1, g_ram_size) || !bm_span(a2, 4, g_ram_size)) {
+            ret = XEFI_INVALID_PARAMETER; break;
+        }
         uint64_t c = crc32_ieee(g_ram + a0, (size_t)a1);
-        if (a2 && bm_span(a2, 4, g_ram_size)) *(uint32_t *)(g_ram + a2) = (uint32_t)c;
+        *(uint32_t *)(g_ram + a2) = (uint32_t)c;
         ret = XEFI_SUCCESS; break;
     }
     case SVC_BS_COPYMEM:
@@ -2562,6 +2565,7 @@ void bm_uefi_x64_call(EngineCtx *ctx, uint32_t id) {
             for (const char *p = nm; *p; p++) if (*p == '/') sl = p + 1;
             uint64_t need = 80 + (strlen(sl) + 1) * 2;
             if (*bsz < need) { *bsz = need; ret = XEFI_BUFFER_TOO_SMALL; break; }
+            if (!a3 || !bm_span(a3, need, g_ram_size)) { ret = XEFI_INVALID_PARAMETER; break; }
             uint8_t *info = g_ram + a3;
             memset(info, 0, (size_t)need);
             *(uint64_t *)(info + 0) = need;
@@ -2575,6 +2579,7 @@ void bm_uefi_x64_call(EngineCtx *ctx, uint32_t id) {
         } else if (guid_eq(g, &G_FS_INFO)) {
             uint64_t need = 36 + 20;
             if (*bsz < need) { *bsz = need; ret = XEFI_BUFFER_TOO_SMALL; break; }
+            if (!a3 || !bm_span(a3, need, g_ram_size)) { ret = XEFI_INVALID_PARAMETER; break; }
             uint8_t *info = g_ram + a3;
             memset(info, 0, (size_t)need);
             *(uint64_t *)(info + 0) = need;
@@ -2588,6 +2593,7 @@ void bm_uefi_x64_call(EngineCtx *ctx, uint32_t id) {
         } else if (guid_eq(g, &G_FS_VOL_LABEL)) {
             uint64_t need = 20;
             if (*bsz < need) { *bsz = need; ret = XEFI_BUFFER_TOO_SMALL; break; }
+            if (!a3 || !bm_span(a3, need, g_ram_size)) { ret = XEFI_INVALID_PARAMETER; break; }
             write_u16_str(a3, "CHIMERABM");
             *bsz = need;
             ret = XEFI_SUCCESS;
