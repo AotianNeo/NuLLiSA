@@ -220,7 +220,9 @@ static uint64_t g_blk_reads = 0;
 #define H_EDK2     0x00120700ULL
 #define H_PCI_ROOT 0x00120800ULL
 
-#define SELECTION_EDK2_SHELL (-2)
+#define SELECTION_EDK2_SHELL     (-2)
+#define SELECTION_DIRECT_OVMF    (-3)
+#define SELECTION_DIRECT_SEABIOS (-4)
 #ifndef NULLISA_EDK2_SHELL_PATH
 #define NULLISA_EDK2_SHELL_PATH "/usr/share/nullisa/shellx64.efi"
 #endif
@@ -573,7 +575,11 @@ static bool pop_uefi_key(uint16_t *sc_out, uint16_t *un_out) {
 
 #include "uefi_nvram.inc"
 static FirmwareMode picker_choice;
+static bool picker_optical;
+static bool picker_force_native;
 FirmwareMode bm_picker_firmware(void) { return picker_choice; }
+bool bm_picker_boot_optical(void) { return picker_optical; }
+void bm_uefi_x64_set_force_native(bool force) { picker_force_native = force; }
 #include "uefi_options.inc"
 #include "uefi_input.inc"
 
@@ -950,6 +956,10 @@ static int run_uefi_boot_menu(bool force) {
             if (result == SHELL_RET_MENU)
                 continue;
             a = result;
+        }
+        if (a == BOOT_OVMF || a == BOOT_SEABIOS) {
+            bmenu_close_io(&m);
+            return a == BOOT_OVMF ? SELECTION_DIRECT_OVMF : SELECTION_DIRECT_SEABIOS;
         }
         if ((a == BOOT_FIRMWARE || a == BOOT) && cards[m.sel].firmware != FW_NATIVE)
             break;
@@ -1526,6 +1536,7 @@ bool bm_uefi_x64_init(uint8_t *guest_ram, uint64_t guest_ram_size,
                       uint8_t *raw_disk, uint64_t raw_disk_size,
                       uint64_t *entry_rip_out, uint64_t *img_handle_out, uint64_t *sys_table_out) {
     picker_choice = FW_NATIVE;
+    picker_optical = false;
     g_ram = guest_ram;
     g_ram_size = guest_ram_size;
     g_fb_gpa = fb_gpa;
@@ -1632,6 +1643,10 @@ bool bm_uefi_x64_init(uint8_t *guest_ram, uint64_t guest_ram_size,
     int selection = retry_selection;
     retry_selection = -1;
     if (selection < 0) selection = run_uefi_boot_menu(force_menu);
+    if (selection == SELECTION_DIRECT_OVMF || selection == SELECTION_DIRECT_SEABIOS) {
+        picker_choice = (selection == SELECTION_DIRECT_OVMF) ? FW_OVMF : FW_SEABIOS;
+        return true;
+    }
     bool edk2_shell_boot = (selection == SELECTION_EDK2_SHELL && g_edk2_shell_buf && g_edk2_shell_sz >= 0x100);
     if (!edk2_shell_boot && (selection < 0 || selection >= card_count)) return false;
     BootCard shell_card = {.id = -1, .file = -1, .label = "EDK2 UEFI Shell", .path = "\\EFI\\BOOT\\Shell.efi"};
@@ -1640,8 +1655,6 @@ bool bm_uefi_x64_init(uint8_t *guest_ram, uint64_t guest_ram_size,
         picker_choice = chosen->firmware;
         return true; /* VMM consumes this before using any EFI output */
     }
-    if (g_prep_wait_fn) g_prep_wait_fn();
-    if (!edk2_shell_boot) last_selection = selection;
     if (chosen->extra_disk > 0) {
         int ed_idx = chosen->extra_disk - 1;
         const LinuxExtraDisk *ed = linux_extra_disk_get(ed_idx);
@@ -1659,6 +1672,24 @@ bool bm_uefi_x64_init(uint8_t *guest_ram, uint64_t guest_ram_size,
         if (!chosen->drive)
             snprintf(g_fs_prefix, sizeof g_fs_prefix, "disk%d/", ed_idx);
     }
+    if (!edk2_shell_boot && !picker_force_native) {
+        if (chosen->drive && fw_image_available("seabios.bin")) {
+            picker_optical = (chosen->drive == 224);
+            picker_choice = FW_SEABIOS;
+            fprintf(stderr, "[UEFI-BOOT] routing Legacy BIOS '%s' (drive=0x%x optical=%d) -> SeaBIOS\n",
+                    chosen->label, chosen->drive, picker_optical ? 1 : 0);
+            return true;
+        }
+        if (!chosen->drive && fw_image_available("ovmf_code.fd")) {
+            picker_optical = (chosen->file >= 0 && !strncmp(g_files[chosen->file].path, "cdrom/", 6));
+            picker_choice = FW_OVMF;
+            fprintf(stderr, "[UEFI-BOOT] routing UEFI '%s' (path=%s optical=%d) -> EDK2 OVMF\n",
+                    chosen->label, chosen->path, picker_optical ? 1 : 0);
+            return true;
+        }
+    }
+    if (g_prep_wait_fn) g_prep_wait_fn();
+    if (!edk2_shell_boot) last_selection = selection;
     bios_drive=chosen->drive;
     if (bios_drive) {
         g_fw_end = 0;

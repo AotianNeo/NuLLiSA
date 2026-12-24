@@ -171,7 +171,7 @@ static int bmenu_poll_event(BootMenuCtx *m) {
     }
     return 0;
 }
-enum { WAIT, BOOT, SET_DEFAULT, BOOT_FIRMWARE, SHELL, OUTER, RESTART, SHUTDOWN };
+enum { WAIT, BOOT, SET_DEFAULT, BOOT_FIRMWARE, BOOT_OVMF, BOOT_SEABIOS, SHELL, OUTER, RESTART, SHUTDOWN };
 static void cancel_countdown(BootMenuCtx *m) {
     if (m->countdown)
         fprintf(stderr, "[UEFI-BOOT] auto-boot countdown cancelled\n");
@@ -194,6 +194,8 @@ static int action(BootMenuCtx *m, int k, uint64_t now) {
                 m->sel = i;
                 return BOOT_FIRMWARE;
             }
+        if (fw_image_available(target == FW_OVMF ? "ovmf_code.fd" : "seabios.bin"))
+            return target == FW_OVMF ? BOOT_OVMF : BOOT_SEABIOS;
         return WAIT;
     }
     if (k == KEY_S)

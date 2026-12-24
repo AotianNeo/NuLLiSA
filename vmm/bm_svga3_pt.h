@@ -38,6 +38,8 @@ bool     bm_svga3_pt_init(int dev_fd, uint8_t *ram, uint64_t ram_size, uint64_t 
                           uint32_t scr_w, uint32_t scr_h);
 void     bm_svga3_pt_shutdown(void);
 bool     bm_svga3_pt_active(void);
+void     bm_svga3_pt_set_guest_hidden(bool hidden);
+bool     bm_svga3_pt_guest_visible(void);
 bool     bm_svga3_pt_host_bdf(uint32_t *dom, uint8_t *bus, uint8_t *dev, uint8_t *fn);
 
 /* Guest PCI config space (0:5.0). */

@@ -301,6 +301,7 @@ static pthread_mutex_t g_reg_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_cb_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_cfg_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic bool g_active = false;
+static _Atomic bool g_guest_hidden = false;
 static int      g_dev_fd = -1;
 static struct chimera_pci_dev g_host;
 static uint8_t *g_ram = NULL;
@@ -2561,8 +2562,17 @@ bool bm_svga3_pt_host_bdf(uint32_t *dom, uint8_t *bus, uint8_t *dev, uint8_t *fn
     return true;
 }
 
+void bm_svga3_pt_set_guest_hidden(bool hidden) {
+    atomic_store_explicit(&g_guest_hidden, hidden, memory_order_release);
+}
+
+bool bm_svga3_pt_guest_visible(void) {
+    return atomic_load_explicit(&g_active, memory_order_acquire) &&
+           !atomic_load_explicit(&g_guest_hidden, memory_order_acquire);
+}
+
 bool bm_svga3_pt_pci_hit(uint8_t bus, uint8_t dev, uint8_t fn) {
-    return g_active && bus == 0 && dev == BM_SVGA3_GUEST_DEV && fn == 0;
+    return bm_svga3_pt_guest_visible() && bus == 0 && dev == BM_SVGA3_GUEST_DEV && fn == 0;
 }
 
 static uint32_t svga_cfg_read_dw(uint32_t reg) {
@@ -2628,7 +2638,7 @@ void bm_svga3_pt_pci_write(uint8_t bus, uint8_t dev, uint8_t fn, uint32_t reg, i
             g_io_probe = false;
             if (selector) __atomic_store_n(&selector->enabled, 0U, __ATOMIC_RELEASE);
             uint32_t p = next & ~0xFU;
-            if (p >= BM_SVGA2_IO_BASE && p <= 0xFFF0U) {
+            if (p >= 0x1000U && p <= 0xFFF0U) {
                 g_io_base = (uint16_t)p;
             } else if (p == 0U) {
                 g_io_base = 0U;
@@ -2644,9 +2654,13 @@ void bm_svga3_pt_pci_write(uint8_t bus, uint8_t dev, uint8_t fn, uint32_t reg, i
         } else {
             g_bar1_probe = false;
             uint64_t b = next & ~0xFU;
-            if (b >= BM_SVGA3_BAR0_GPA && b + g_bar1_asize <= BM_SVGA3_GPA_RELOC_LIMIT &&
-                (b & (g_bar1_asize - 1ULL)) == 0 &&
-                !(b < g_fifo_gpa + BM_SVGA2_FIFO_SIZE && b + g_bar1_asize > g_fifo_gpa)) {
+            uint64_t min_gpa = bm_low(g_ram_size);
+            if (min_gpa < 0x80000000ULL) min_gpa = 0x80000000ULL;
+            bool overlaps_fifo = g_fifo_gpa &&
+                (b < g_fifo_gpa + BM_SVGA2_FIFO_SIZE && b + g_bar1_asize > g_fifo_gpa);
+            if (b >= min_gpa && b + g_bar1_asize <= BM_SVGA3_GPA_RELOC_LIMIT &&
+                (b & (g_bar1_asize - 1ULL)) == 0 && (!overlaps_fifo || !(g_cmd_reg & 2U))) {
+                if (overlaps_fifo) g_fifo_gpa = 0;
                 g_bar1_gpa = b;
             } else if (b == 0) {
                 g_bar1_gpa = 0;
@@ -2661,9 +2675,13 @@ void bm_svga3_pt_pci_write(uint8_t bus, uint8_t dev, uint8_t fn, uint32_t reg, i
         } else {
             g_fifo_probe = false;
             uint64_t b = next & ~0xFU;
-            if (b >= BM_SVGA3_BAR0_GPA && b + BM_SVGA2_FIFO_SIZE <= BM_SVGA3_GPA_RELOC_LIMIT &&
-                (b & (BM_SVGA2_FIFO_SIZE - 1ULL)) == 0 &&
-                !(b < g_bar1_gpa + g_bar1_asize && b + BM_SVGA2_FIFO_SIZE > g_bar1_gpa)) {
+            uint64_t min_gpa = bm_low(g_ram_size);
+            if (min_gpa < 0x80000000ULL) min_gpa = 0x80000000ULL;
+            bool overlaps_bar1 = g_bar1_gpa &&
+                (b < g_bar1_gpa + g_bar1_asize && b + BM_SVGA2_FIFO_SIZE > g_bar1_gpa);
+            if (b >= min_gpa && b + BM_SVGA2_FIFO_SIZE <= BM_SVGA3_GPA_RELOC_LIMIT &&
+                (b & (BM_SVGA2_FIFO_SIZE - 1ULL)) == 0 && (!overlaps_bar1 || !(g_cmd_reg & 2U))) {
+                if (overlaps_bar1) g_bar1_gpa = 0;
                 g_fifo_gpa = b;
             } else if (b == 0) {
                 g_fifo_gpa = 0;
@@ -2866,7 +2884,7 @@ static _Thread_local uint32_t selected_idx;
 static _Thread_local bool selected;
 
 static uint32_t io_offset(uint16_t port) {
-    if (!bm_svga3_pt_active()) return UINT32_MAX;
+    if (!bm_svga3_pt_guest_visible()) return UINT32_MAX;
     uint16_t base = atomic_load_explicit(&g_io_base, memory_order_acquire);
     return base ? (uint32_t)port - base : UINT32_MAX;
 }
@@ -3069,7 +3087,7 @@ bool bm_svga3_pt_store(uint64_t gpa, const void *src, int size) {
 }
 
 bool bm_svga3_pt_mmio_hit(uint64_t gpa) {
-    if (!bm_svga3_pt_active()) return false;
+    if (!bm_svga3_pt_guest_visible()) return false;
     uint64_t vram = atomic_load_explicit(&g_bar1_gpa, memory_order_acquire);
     uint64_t fifo = atomic_load_explicit(&g_fifo_gpa, memory_order_acquire);
     if (g_bar2 && vram && gpa >= vram && gpa < vram + g_bar2_len) return true;

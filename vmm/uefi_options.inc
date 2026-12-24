@@ -269,10 +269,15 @@ static void boot_list(uint32_t part, const uint8_t *guid, bool gpt) {
         snprintf(item->path, sizeof item->path, "Legacy MBR / %s", ed->dev_path);
         fprintf(stderr, "[UEFI-BOOT] %s %s\n", item->label, item->path);
     }
-    if (fw_image_available("ovmf_code.fd"))
+    bool have_uefi_card = false, have_bios_card = false;
+    for (int i = 0; i < card_count; i++) {
+        if (cards[i].drive) have_bios_card = true;
+        else if (cards[i].file >= 0) have_uefi_card = true;
+    }
+    if (fw_image_available("ovmf_code.fd") && (picker_force_native || !have_uefi_card))
         cards[card_count++] = (BootCard){.id = -1, .file = -1, .firmware = FW_OVMF,
             .label = "EDK2 OVMF (UEFI)", .path = "O  /  Start OVMF from reset"};
-    if (fw_image_available("seabios.bin"))
+    if (fw_image_available("seabios.bin") && (picker_force_native || !have_bios_card))
         cards[card_count++] = (BootCard){.id = -1, .file = -1, .firmware = FW_SEABIOS,
             .label = "SeaBIOS (Legacy BIOS)", .path = "B  /  Start SeaBIOS from reset"};
     fprintf(stderr, "[UEFI-BOOT] cards=%d BootOrder=%u BootNext=%d default=%d timeout=%d\n", card_count,

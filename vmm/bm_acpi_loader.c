@@ -238,12 +238,20 @@ static void pci_root(Aml *a, uint32_t hole_start, uint32_t hole_end)
     BYTES(a, 15 * 4);
     for (unsigned slot = 1; slot <= 15; ++slot) {
         for (unsigned pin = 0; pin < 4; ++pin) {
+            unsigned gsi = 10 + ((slot + pin) & 1);
+            if (slot == 2 && pin == 0) gsi = 11;      /* AHCI */
+            else if (slot == 3 && pin == 0) gsi = 10; /* NIC (VMXNET3/E1000) */
+            else if (slot == 4 && pin == 0) gsi = 5;  /* UHCI */
+            else if (slot == 4 && pin == 1) gsi = 17; /* HDA */
+            else if (slot == 5 && pin == 0) gsi = 16; /* SVGA3 / VGA */
+            else if (slot == 6 && pin == 0) gsi = 11; /* NVMe */
+            else if (slot == 7 && pin == 0) gsi = 5;  /* xHCI */
             size_t route = pkg_begin(a, 0x12);
             BYTES(a, 4);
             aml_integer(a, (slot << 16) | 0xffff);
             aml_integer(a, pin);
             aml_integer(a, 0); /* Direct GSI, no link device. */
-            aml_integer(a, 10 + ((slot + pin) & 1));
+            aml_integer(a, gsi);
             pkg_end(a, route);
         }
     }

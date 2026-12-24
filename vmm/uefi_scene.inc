@@ -165,9 +165,13 @@ static void scene(BootMenuCtx *m, int seconds) {
         for (unsigned x = 0; x < m->w; x++)
             m->back[y * m->w + x] = col;
     }
-    text_at(m, cx, 62, "ChimeraVM", 22, 300, WHITE);
-    snprintf(s, sizeof s, "UEFI x86_64   /   %d Cores", g_uefi_ncpus);
-    text_at(m, cx, 99, s, 14, 300, MUTED);
+    text_at(m, cx, 62, "NuLLiSA", 22, 300, WHITE);
+    snprintf(s, sizeof s, "%s   /   %d Cores",
+             (!picker_force_native && fw_image_available("ovmf_code.fd"))
+                 ? "OVMF + SeaBIOS x86_64"
+                 : "UEFI x86_64",
+             g_uefi_ncpus);
+    text_at(m, cx, 99, s, 14, 340, MUTED);
     int first = first_card(m);
     for (int i = first; i < card_count && i < first + PAGE; i++) {
         int x = card_x(m, i);

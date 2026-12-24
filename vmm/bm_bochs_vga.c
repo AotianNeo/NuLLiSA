@@ -366,17 +366,29 @@ static inline uint8_t *lfb_ptr(size_t off, size_t n) {
     return vga.vram + off;
 }
 
+static inline uint8_t lfb_read_byte(size_t off) {
+    if (vga.direct && off < vga.direct_len) return vga.direct[off];
+    return vga.vram[off];
+}
+
+static inline void lfb_write_byte(size_t off, uint8_t b) {
+    vga.vram[off] = b;
+    if (vga.direct && off < vga.direct_len) vga.direct[off] = b;
+}
+
 bool bm_bochs_vga_transfer(uint64_t gpa, void *bytes, unsigned n, bool wr) {
     if (!n || n > 32) return false;
     bm_spin_lock(&lock);
     unsigned off;
     bool ok = decode(gpa, n, &off) == LFB;
-    if (ok && wr) {
-        uint8_t *p = lfb_ptr(off, n);
-        memcpy(p, bytes, n);
-        if (p != vga.vram + off) memcpy(vga.vram + off, bytes, n);
+    if (ok) {
+        uint8_t *buf = bytes;
+        if (wr) {
+            for (unsigned i = 0; i < n; ++i) lfb_write_byte((size_t)off + i, buf[i]);
+        } else {
+            for (unsigned i = 0; i < n; ++i) buf[i] = lfb_read_byte((size_t)off + i);
+        }
     }
-    if (ok && !wr) memcpy(bytes, lfb_ptr(off, n), n);
     bm_spin_unlock(&lock);
     return ok;
 }
@@ -495,14 +507,27 @@ bool bm_bochs_vga_blit_fb(uint32_t *dst, uint32_t w, uint32_t h, uint32_t pitch)
         const uint16_t *r = vga.dispi;
         unsigned bytes = bytes_per_pixel(), stride = r[VIRT_WIDTH] * bytes;
         size_t base_off = (size_t)r[Y_OFFSET] * stride + (size_t)r[X_OFFSET] * bytes;
-        size_t frame_bytes = (size_t)r[YRES] * stride;
-        const uint8_t *src = lfb_ptr(base_off, frame_bytes);
         bool be = vga.endian == ENDIAN_BE;
         for (uint32_t y = 0; y < h; ++y) {
-            const uint8_t *row = src + ((uint64_t)y * r[YRES] / h) * stride;
+            size_t row_off = base_off + (size_t)(((uint64_t)y * r[YRES] / h) * stride);
             uint32_t *out = dst + (size_t)y * pitch;
-            for (uint32_t x = 0; x < w; ++x)
-                out[x] = pixel(row + ((uint64_t)x * r[XRES] / w) * bytes, r[BPP], be);
+            if (vga.direct && row_off + stride <= vga.direct_len) {
+                const uint8_t *row = vga.direct + row_off;
+                for (uint32_t x = 0; x < w; ++x)
+                    out[x] = pixel(row + ((uint64_t)x * r[XRES] / w) * bytes, r[BPP], be);
+            } else if (!vga.direct || row_off >= vga.direct_len) {
+                const uint8_t *row = vga.vram + row_off;
+                for (uint32_t x = 0; x < w; ++x)
+                    out[x] = pixel(row + ((uint64_t)x * r[XRES] / w) * bytes, r[BPP], be);
+            } else {
+                for (uint32_t x = 0; x < w; ++x) {
+                    size_t poff = row_off + (size_t)(((uint64_t)x * r[XRES] / w) * bytes);
+                    uint8_t px[4] = {0, 0, 0, 0};
+                    for (unsigned b = 0; b < bytes && poff + b < LFB_SIZE; ++b)
+                        px[b] = lfb_read_byte(poff + b);
+                    out[x] = pixel(px, r[BPP], be);
+                }
+            }
         }
     }
     bm_spin_unlock(&lock);

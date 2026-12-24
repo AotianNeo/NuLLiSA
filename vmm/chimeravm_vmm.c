@@ -124,6 +124,8 @@ static int wake_pipe[2], autowake_ms;
 static int      g_ncpus;
 static LinuxCpuTopology g_topology;
 static FirmwareMode fw = FW_NATIVE;
+static bool g_explicit_fw = false;
+static bool g_picker_optical = false;
 static FirmwareMode parse_firmware(const char *s) {
     if (s && !strcmp(s, "native")) return FW_NATIVE;
     if (s && !strcmp(s, "ovmf")) return FW_OVMF;
@@ -585,7 +587,20 @@ static bool publish_firmware_tables(uint8_t *packed) {
               ADD("etc/smbios/smbios-tables", smbios_tables);
 #undef ADD
     bm_acpi_blobs_free(&b);
-    return ok;
+    if (!ok) return false;
+    if (fw == FW_OVMF) {
+        const char *bo = g_picker_optical
+            ? "/pci@i0cf8/pci8086,2922@2/drive@2/disk@0\n/pci@i0cf8/pci8086,2922@2/drive@1/disk@0\n"
+            : "/pci@i0cf8/pci8086,2922@2/drive@1/disk@0\n/pci@i0cf8/pci8086,2922@2/drive@2/disk@0\n";
+        if (!bm_fwcfg_add_file("bootorder", bo, (uint32_t)strlen(bo))) return false;
+    } else if (fw == FW_SEABIOS) {
+        bm_fwcfg_set_boot_device(g_picker_optical ? 'd' : 'c');
+        const char *bo = g_picker_optical
+            ? "/pci@i0cf8/*@1,1/drive@1/disk@0\n/pci@i0cf8/*@1,1/drive@0/disk@0\n"
+            : "/pci@i0cf8/*@1,1/drive@0/disk@0\n/pci@i0cf8/*@1,1/drive@1/disk@0\n";
+        if (!bm_fwcfg_add_file("bootorder", bo, (uint32_t)strlen(bo))) return false;
+    }
+    return true;
 }
 
 static void reset_platform(void) {
@@ -1849,7 +1864,7 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
                 if (!bus && reg>=0x80 && ((dev==2 && !func && g_storage_mode!=STORAGE_IDE && g_enable_ahci_pt) ||
                     (dev==3 && !func && bm_e1000_pt_active()) ||
                     (dev==4 && func==1 && bm_hda_pt_active()) ||
-                    (dev==5 && !func && bm_svga3_pt_active()))) {
+                    (dev==5 && !func && bm_svga3_pt_guest_visible()))) {
                     uint32_t data=val;
                     bool old=bm_msi_enabled(dev);
                     if (bm_msi_cfg(dev,reg,sz,is_write,&data)) {
@@ -1913,7 +1928,7 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
                     else c->req_r[0] = bm_hda_pci_read(reg, sz);
                     return;
                 }
-                if (bus == 0 && dev == BM_SVGA3_GUEST_DEV && func == 0) {
+                if (bus == 0 && dev == BM_SVGA3_GUEST_DEV && func == 0 && bm_svga3_pt_guest_visible()) {
                     if (is_write) bm_svga3_pt_pci_write(bus, dev, func, reg, sz, val);
                     else c->req_r[0] = bm_svga3_pt_pci_read(bus, dev, func, reg, sz);
                     return;
@@ -2472,8 +2487,8 @@ static void parse_cmdline_flags(int argc, char **argv, const char **disk_out, co
     long requested = 0;
     *disk_out = NULL; *net_out = NULL;
     for (int i = 1; i < argc; i++) {
-        if (!strncmp(argv[i], "--fw=", 5)) fw = parse_firmware(argv[i] + 5);
-        else if (!strcmp(argv[i], "--fw")) fw = parse_firmware(++i < argc ? argv[i] : NULL);
+        if (!strncmp(argv[i], "--fw=", 5)) { fw = parse_firmware(argv[i] + 5); g_explicit_fw = true; }
+        else if (!strcmp(argv[i], "--fw")) { fw = parse_firmware(++i < argc ? argv[i] : NULL); g_explicit_fw = true; }
         else if (!strcmp(argv[i], "--cpus") && i + 1 < argc) requested = strtol(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--t2")) g_enable_t2 = true;
         else if (!strcmp(argv[i], "--no-avx2")) avx2 = false;
@@ -2509,13 +2524,14 @@ static void parse_cmdline_flags(int argc, char **argv, const char **disk_out, co
             if ((p = strstr(buf, "chimeravm_s3_autowake_ms=")))
                 autowake_ms = atoi(p + strlen("chimeravm_s3_autowake_ms="));
             if ((p = strstr(buf, "chimeravm_storage="))) storage_option(p + strlen("chimeravm_storage="));
-            if (fw == FW_NATIVE && (p = strstr(buf, "chimeravm_fw="))) {
+            if (!g_explicit_fw && (p = strstr(buf, "chimeravm_fw="))) {
                 char fwbuf[32];
                 size_t fk = strcspn(p + 13, " \t\n\r");
                 if (fk >= sizeof(fwbuf)) fk = sizeof(fwbuf) - 1;
                 memcpy(fwbuf, p + 13, fk);
                 fwbuf[fk] = '\0';
                 fw = parse_firmware(fwbuf);
+                g_explicit_fw = true;
             }
             if (!requested && (p = strstr(buf, "chimeravm_cpus=")) != NULL)
                 requested = strtol(p + strlen("chimeravm_cpus="), NULL, 10);
@@ -2570,18 +2586,19 @@ static bool vga_text_nonempty(const uint8_t *vram) {
 static void *svga3_fb_thread(void *arg) {
     (void)arg;
     while (__atomic_load_n(&g_svga3_fb_run, __ATOMIC_ACQUIRE) && !g_done) {
-        if (fw != FW_NATIVE) {
+        if (fw != FW_NATIVE && !bm_svga3_guest_display()) {
             uint32_t *dst = (uint32_t *)g_vfb;
             if (!bm_bochs_vga_blit_fb(dst, FB_W, FB_H, FB_W) &&
                 !bm_fwcfg_blit_ramfb(dst, FB_W, FB_H, FB_W) &&
                 fw == FW_SEABIOS && vga_text_nonempty(g_ram + 0xb8000))
                 bm_text_scanout(g_ram + 0xb8000, dst, FB_W, FB_H);
-        } else if (bm_bios_vga_enabled() && !bm_svga3_guest_display()) {
+        } else if (fw == FW_NATIVE && bm_bios_vga_enabled() && !bm_svga3_guest_display()) {
             pthread_mutex_lock(&g_dev_lock);
             bm_bios_render();
             pthread_mutex_unlock(&g_dev_lock);
         }
-        if (bm_svga3_pt_active()) bm_svga3_pt_blit_fb((const uint32_t *)g_vfb, FB_W, FB_H, FB_W);
+        if (bm_svga3_pt_active() && !bm_svga3_guest_display())
+            bm_svga3_pt_blit_fb((const uint32_t *)g_vfb, FB_W, FB_H, FB_W);
         usleep(bm_svga3_guest_display() ? 250000 : 33000);
     }
     return NULL;
@@ -2688,7 +2705,8 @@ static uint8_t *build_ovmf_vars_template(size_t vars_len) {
 static void sync_bochs_direct_lfb(void) {
     if (fw == FW_NATIVE || !bm_bochs_vga_active() || !g_priv || !g_vfb) return;
     if (g_info.fb_size < (8ULL << 20)) return;
-    const size_t direct_sz = 4ULL << 20;
+    const size_t direct_off = 3ULL << 20;
+    const size_t direct_sz  = 5ULL << 20;
     uint64_t base = bm_bochs_vga_lfb_gpa();
     bool valid = (base >= 0x40000000ULL && base < 0xFF000000ULL &&
                   (base & 0xFFFFFU) == 0 && base >= bm_low(g_ram_size));
@@ -2699,11 +2717,11 @@ static void sync_bochs_direct_lfb(void) {
     }
     volatile uint64_t *bm_env = (volatile uint64_t *)(g_priv + OFF_MON_DATA + 0x82000ULL);
     if (target) {
-        uint8_t *direct_va = g_vfb + (4ULL << 20);
+        uint8_t *direct_va = g_vfb + direct_off;
         bm_bochs_vga_set_direct_vram(direct_va, direct_sz);
-        bm_env[3] = target;                       /* fb_gpa */
-        bm_env[4] = g_info.fb_pa + (4ULL << 20);  /* fb_pa */
-        bm_env[5] = direct_sz;                    /* fb_size */
+        bm_env[3] = target;                     /* fb_gpa */
+        bm_env[4] = g_info.fb_pa + direct_off;  /* fb_pa */
+        bm_env[5] = direct_sz;                  /* fb_size */
         __atomic_thread_fence(__ATOMIC_RELEASE);
         memset(g_priv + OFF_PAGEINFO + (target >> 12), PI_DIRECT, direct_sz >> 12);
     } else {
@@ -2731,13 +2749,24 @@ static bool load_firmware(void) {
     size_t span = 0;
     reset_code = bm_pflash_code_ptr(reset_base, &span);
     if (!reset_code || span != n) return false;
-    uint8_t *vga = ovmf ? NULL : read_fd_image("vgabios-stdvga.bin", 39424U);
-    if (!ovmf && !vga) return false;
-    ok = bm_bochs_vga_init(BM_BOCHS_VGA_DEFAULT_DEV, vga, vga ? 39424U : 0U);
-    free(vga);
-    if (ok) {
+    if (ovmf && bm_svga3_pt_active()) {
+        /* Keep PCI 0:5.0 exclusively for SVGA3-PT (15AD:0405); OVMF uses QemuRamfbDxe (etc/ramfb)
+         * for zero-trap GOP display and hands off cleanly to vm3dmp.sys with zero dual-GPU conflict. */
+        bm_svga3_pt_set_guest_hidden(false);
+        bm_bochs_vga_shutdown();
         g_bochs_direct_gpa = 0;
-        sync_bochs_direct_lfb();
+        ok = true;
+    } else {
+        if (bm_svga3_pt_active())
+            bm_svga3_pt_set_guest_hidden(true);
+        uint8_t *vga = ovmf ? NULL : read_fd_image("vgabios-stdvga.bin", 39424U);
+        if (!ovmf && !vga) return false;
+        ok = bm_bochs_vga_init(BM_BOCHS_VGA_DEFAULT_DEV, vga, vga ? 39424U : 0U);
+        free(vga);
+        if (ok) {
+            g_bochs_direct_gpa = 0;
+            sync_bochs_direct_lfb();
+        }
     }
     return ok && publish_firmware_tables(packed_ram);
 }
@@ -2832,7 +2861,14 @@ static bool start_firmware(EngineCtx *bsp) {
     fb_console_draw_boot_splash((uint32_t *)g_vfb, FB_W, FB_H, FB_W,
                                 fw == FW_OVMF ? "Starting EDK2 OVMF (UEFI)..." : "Starting SeaBIOS (Legacy BIOS)...",
                                 "Initializing x86_64 firmware and display...");
-    linux_display_start(g_vfb, FB_W, FB_H, FB_W);
+    if (bm_svga3_pt_active()) {
+        fprintf(stderr, "[SVGA3-PT] mirroring %s display via BAR2 (%s)\n",
+                fw == FW_OVMF ? "OVMF/ramfb" : "SeaBIOS/Bochs",
+                bm_svga3_pt_guest_visible() ? "SVGA3-PT visible at 0:5.0" : "Bochs VGA at 0:5.0");
+        bm_svga3_pt_blit_fb((const uint32_t *)g_vfb, FB_W, FB_H, FB_W);
+    } else {
+        linux_display_start(g_vfb, FB_W, FB_H, FB_W);
+    }
     linux_set_input_hooks(dev_lock_cb, dev_unlock_cb, input_notify_cb);
     linux_input_start(FB_W, FB_H);
     __atomic_store_n(&g_svga3_fb_run, true, __ATOMIC_RELEASE);
@@ -3137,11 +3173,12 @@ int main(int argc, char **argv) {
     }
     parse_cmdline_flags(argc, argv, &disk_arg, &net_arg);
     if (fw != FW_NATIVE) {
-        g_enable_svga3_pt = g_enable_ahci_pt = g_enable_hda_pt = false;
-        g_enable_nvme_pt = g_enable_xhci_pt = g_enable_vmxnet3_pt = g_enable_e1000_pt = false;
+        g_enable_ahci_pt = g_enable_nvme_pt = g_enable_xhci_pt = false;
+        if (fw == FW_SEABIOS) g_enable_vmxnet3_pt = false;
         if (g_forced_mode == STORAGE_PROBE)
             g_forced_mode = fw == FW_SEABIOS ? STORAGE_IDE : STORAGE_AHCI;
     }
+    bm_uefi_x64_set_force_native(g_explicit_fw && fw == FW_NATIVE);
     g_bg_net_arg = net_arg;
     /* Event, display, input and power threads inherit main's service mask. */
     if (linux_background_affinity() && g_topology.first_guest_host_cpu) return 1;
@@ -3255,11 +3292,34 @@ int main(int argc, char **argv) {
             return 1;
         }
         if (fw == FW_NATIVE && bm_picker_firmware() != FW_NATIVE) {
-            int rc = bm_picker_firmware() == FW_OVMF ? 82 : 83;
-            bg_prep_abort_and_join();
-            linux_backends_stop();
-            bm_svga3_pt_shutdown();
-            return rc;
+            FirmwareMode target_fw = bm_picker_firmware();
+            g_picker_optical = bm_picker_boot_optical();
+            bg_prep_wait();
+            if (!g_bg_prep_ok) {
+                fb_console_show_error_screen("VMM INIT FAILED",
+                                             g_bg_prep_err[0] ? g_bg_prep_err : "background prep failed");
+                sleep(3);
+                return 1;
+            }
+            fw = target_fw;
+            g_enable_ahci_pt = g_enable_nvme_pt = g_enable_xhci_pt = false;
+            g_forced_mode = g_storage_mode = (fw == FW_SEABIOS) ? STORAGE_IDE : STORAGE_AHCI;
+            if (!packed_ram && !map_packed_guest_ram(g_dev_fd, g_ram_size)) {
+                fb_console_show_error_screen("FIRMWARE RAM MAP FAILED", "map_packed_guest_ram() failed");
+                sleep(3);
+                return 1;
+            }
+            memset(g_priv + OFF_PAGEINFO + (FB_GPA >> 12), 0, (g_info.fb_size + 4095ULL) >> 12);
+            reset_platform();
+            if (!load_firmware()) {
+                fb_console_show_error_screen("FIRMWARE LOAD FAILED",
+                                             fw == FW_OVMF ? "load_firmware(OVMF) failed" : "load_firmware(SeaBIOS) failed");
+                sleep(3);
+                return 1;
+            }
+            fprintf(stderr, "[FW] single-process handoff -> %s (optical=%d svga3=%d)\n",
+                    fw == FW_OVMF ? "EDK2 OVMF" : "SeaBIOS", g_picker_optical ? 1 : 0,
+                    bm_svga3_pt_active() ? 1 : 0);
         }
         bg_prep_wait();
         if (!g_bg_prep_ok) {
