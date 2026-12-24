@@ -32,6 +32,8 @@ bool linux_disk_extra_active(void);
 bool linux_net_open(const char *ifname_or_null);
 void linux_hw_inventory_dump(void);
 void linux_display_start(const uint8_t *vfb, uint32_t w, uint32_t h, uint32_t pitch_px);
+void fb_console_draw_boot_splash(uint32_t *vfb, uint32_t w, uint32_t h, uint32_t pitch_px,
+                                 const char *title, const char *detail);
 void linux_set_input_hooks(void (*lock_fn)(void), void (*unlock_fn)(void), void (*notify_fn)(void));
 void linux_input_start(uint32_t scr_w, uint32_t scr_h);
 void linux_console_stop(void);

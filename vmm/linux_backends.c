@@ -220,6 +220,25 @@ static void render_toast32(uint8_t *dst, uint32_t dw, uint32_t dh, uint32_t pitc
     fb_draw_text_wrapped32(dst, dw, dh, pitch_bytes, 8U, y + 6U, dw - 16U, dh, msg, 0x00FFFFFFU, 1U);
 }
 
+void fb_console_draw_boot_splash(uint32_t *vfb, uint32_t w, uint32_t h, uint32_t pitch_px,
+                                 const char *title, const char *detail) {
+    if (!vfb || w < 160 || h < 120) return;
+    uint32_t pitch_bytes = (pitch_px ? pitch_px : w) * 4U;
+    uint8_t *dst = (uint8_t *)vfb;
+    fb_fill_rect32(dst, w, h, pitch_bytes, 0, 0, w, h, 0x000E1116U);
+    uint32_t scale = (w >= 640 && h >= 400) ? 2U : 1U;
+    uint32_t tw = title ? (uint32_t)strlen(title) * 6U * scale : 0U;
+    uint32_t tx = (tw < w) ? (w - tw) / 2U : 16U;
+    uint32_t ty = h / 2U - 24U * scale;
+    if (title)
+        fb_draw_text_wrapped32(dst, w, h, pitch_bytes, tx, ty, w - 32U, h, title, 0x00F0F4F8U, scale);
+    if (detail) {
+        uint32_t dw = (uint32_t)strlen(detail) * 6U;
+        uint32_t dx = (dw < w) ? (w - dw) / 2U : 16U;
+        fb_draw_text_wrapped32(dst, w, h, pitch_bytes, dx, ty + 16U * scale, w - 32U, h, detail, 0x008A95A5U, 1U);
+    }
+}
+
 void fb_console_show_error_screen(const char *title, const char *detail) {
     const char *t = title ? title : "CHIMERAVM ERROR";
     const char *d = detail ? detail : "";
@@ -1849,10 +1868,13 @@ static void blit_fb(uint8_t *dst, uint32_t dw, uint32_t dh, uint32_t dpitch_byte
 
 static void *display_thread(void *arg) {
     (void)arg;
-    /* Wait briefly for DRM/fb0 probe on slow physical hardware */
-    for (int retry = 0; retry < 20 && !g_stop; retry++) {
-        int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
-        if (fd >= 0) {
+    /* Wait briefly for DRM/fb0 probe on slow physical hardware or post-rebind */
+    for (int retry = 0; retry < 30 && !g_stop; retry++) {
+        for (int card = 0; card < 4 && !g_stop; card++) {
+            char card_path[32];
+            snprintf(card_path, sizeof(card_path), "/dev/dri/card%d", card);
+            int fd = open(card_path, O_RDWR | O_CLOEXEC);
+            if (fd < 0) continue;
             struct drm_mode_card_res res;
             memset(&res, 0, sizeof(res));
             if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) == 0 && res.count_connectors > 0 && res.count_crtcs > 0) {
@@ -1865,8 +1887,21 @@ static void *display_thread(void *arg) {
                 if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) == 0) {
                     struct drm_mode_get_connector conn;
                     memset(&conn, 0, sizeof(conn));
-                    conn.connector_id = conns[0];
-                    if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) == 0 && conn.count_modes > 0) {
+                    uint32_t best_cid = 0;
+                    for (uint32_t pass = 0; pass < 2 && !best_cid; pass++) {
+                        for (uint32_t ci = 0; ci < res.count_connectors; ci++) {
+                            struct drm_mode_get_connector probe;
+                            memset(&probe, 0, sizeof(probe));
+                            probe.connector_id = conns[ci];
+                            if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &probe) == 0 && probe.count_modes > 0) {
+                                if (pass == 0 && probe.connection != 1) continue;
+                                conn = probe;
+                                best_cid = conns[ci];
+                                break;
+                            }
+                        }
+                    }
+                    if (best_cid && conn.count_modes > 0) {
                         struct drm_mode_modeinfo modes[64];
                         uint32_t props[32]; uint64_t pvals[32]; uint32_t encs[16];
                         memset(modes, 0, sizeof(modes));
@@ -1895,7 +1930,7 @@ static void *display_thread(void *arg) {
                                     if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) == 0) {
                                         uint8_t *map = mmap(0, creq.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)mreq.offset);
                                         if (map != MAP_FAILED) {
-                                            uint32_t cid = conns[0];
+                                            uint32_t cid = best_cid;
                                             struct drm_mode_crtc crtc = {
                                                 .set_connectors_ptr = (uintptr_t)&cid,
                                                 .count_connectors = 1,
@@ -1905,8 +1940,14 @@ static void *display_thread(void *arg) {
                                                 .mode = mode
                                             };
                                             int crc = ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &crtc);
-                                            fprintf(stderr, "[DRM] active %ux%u pitch=%u setcrtc=%d errno=%d\n",
-                                                    mode.hdisplay, mode.vdisplay, creq.pitch, crc, crc < 0 ? errno : 0);
+                                            fprintf(stderr, "[DRM] %s conn=%u active %ux%u pitch=%u setcrtc=%d errno=%d\n",
+                                                    card_path, cid, mode.hdisplay, mode.vdisplay, creq.pitch, crc, crc < 0 ? errno : 0);
+                                            if (crc < 0) {
+                                                munmap(map, creq.size);
+                                                close(fd);
+                                                fd = -1;
+                                                continue;
+                                            }
                                             struct drm_mode_crtc_page_flip pf;
                                             (void)pf;
                                             struct drm_clip_rect clip = {0, 0, mode.hdisplay, mode.vdisplay};
@@ -1975,7 +2016,7 @@ static void *display_thread(void *arg) {
                     }
                 }
             }
-            close(fd);
+            if (fd >= 0) close(fd);
         }
         int fbfd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
         if (fbfd >= 0) {

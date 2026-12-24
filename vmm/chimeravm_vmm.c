@@ -2560,13 +2560,21 @@ static void parse_cmdline_flags(int argc, char **argv, const char **disk_out, co
             g_ncpus > available ? " oversubscribed (wrapping guest bindings)" : "");
 }
 
+static bool vga_text_nonempty(const uint8_t *vram) {
+    for (size_t i = 0; i < 80U * 25U * 2U; i += 2U) {
+        if (vram[i] > 0x20U && vram[i] < 0x7FU) return true;
+    }
+    return false;
+}
+
 static void *svga3_fb_thread(void *arg) {
     (void)arg;
     while (__atomic_load_n(&g_svga3_fb_run, __ATOMIC_ACQUIRE) && !g_done) {
         if (fw != FW_NATIVE) {
             uint32_t *dst = (uint32_t *)g_vfb;
             if (!bm_bochs_vga_blit_fb(dst, FB_W, FB_H, FB_W) &&
-                !bm_fwcfg_blit_ramfb(dst, FB_W, FB_H, FB_W) && fw == FW_SEABIOS)
+                !bm_fwcfg_blit_ramfb(dst, FB_W, FB_H, FB_W) &&
+                fw == FW_SEABIOS && vga_text_nonempty(g_ram + 0xb8000))
                 bm_text_scanout(g_ram + 0xb8000, dst, FB_W, FB_H);
         } else if (bm_bios_vga_enabled() && !bm_svga3_guest_display()) {
             pthread_mutex_lock(&g_dev_lock);
@@ -2821,6 +2829,9 @@ static bool start_firmware(EngineCtx *bsp) {
         .io_write = reset_out, .rdmsr = reset_msr_read, .wrmsr = reset_msr_write,
         .cpuid = reset_cpuid, .poll_irq = reset_irq, .should_stop = reset_stop,
     };
+    fb_console_draw_boot_splash((uint32_t *)g_vfb, FB_W, FB_H, FB_W,
+                                fw == FW_OVMF ? "Starting EDK2 OVMF (UEFI)..." : "Starting SeaBIOS (Legacy BIOS)...",
+                                "Initializing x86_64 firmware and display...");
     linux_display_start(g_vfb, FB_W, FB_H, FB_W);
     linux_set_input_hooks(dev_lock_cb, dev_unlock_cb, input_notify_cb);
     linux_input_start(FB_W, FB_H);

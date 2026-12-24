@@ -145,41 +145,7 @@ for tok in $(cat /proc/cmdline 2>/dev/null); do
   esac
 done
 
-echo 0 > /proc/sys/kernel/ctrl-alt-del 2>/dev/null || true
-. /aot_init.sh
-aot_start
-while :; do
-  echo "[INIT] Launching /bin/chimeravm-vmm $*"
-  if [ "$#" -gt 0 ]; then
-    /bin/chimeravm-vmm "$@"
-  else
-    /bin/chimeravm-vmm
-  fi
-  RC=$?
-  case "$RC" in
-    82) set -- "$@" --fw=ovmf ;;
-    83) set -- "$@" --fw=seabios ;;
-    *) break ;;
-  esac
-done
-if [ "$RC" = 80 ] || [ "$RC" = 81 ]; then
-  aot_save_esp || echo "[AOT] persistence skipped"
-  sync
-  if [ "$RC" = 80 ]; then poweroff -f; else reboot -f; fi
-fi
-
-print_rescue_banner() {
-  echo ""
-  echo "============================================================"
-  echo "[INIT] chimeravm-vmm exited (rc=$RC) -> Rescue Shell"
-  echo "  Attach an x86_64 disk/ISO and run: /bin/chimeravm-vmm [--disk /dev/sdX]"
-  echo "  Optional flags: --cpus N | --t2 | --no-t2 | --pt-bdf B:D.F | --svga3-pt | --net IF"
-  echo "============================================================"
-  show_storage
-}
-
-reset_rescue_display() {
-  # Re-probe detached display, storage, Ethernet and audio devices.
+rebind_pci_devices() {
   for p in /sys/bus/pci/devices/*; do
     [ -r "$p/class" ] || continue
     cls="$(cat "$p/class" 2>/dev/null || true)"
@@ -202,13 +168,51 @@ reset_rescue_display() {
     esac
   done
   FBW=0
-  while [ ! -c /dev/fb0 ] && [ "$FBW" -lt 2 ]; do
-    sleep 1
+  while [ ! -c /dev/dri/card0 ] && [ ! -c /dev/dri/card1 ] && [ ! -c /dev/fb0 ] && [ "$FBW" -lt 30 ]; do
+    usleep 100000
     FBW=$((FBW + 1))
   done
   for b in /sys/class/graphics/fb*/blank; do
     [ -w "$b" ] && echo 0 > "$b" 2>/dev/null || true
   done
+}
+
+echo 0 > /proc/sys/kernel/ctrl-alt-del 2>/dev/null || true
+. /aot_init.sh
+aot_start
+while :; do
+  echo "[INIT] Launching /bin/chimeravm-vmm $*"
+  if [ "$#" -gt 0 ]; then
+    /bin/chimeravm-vmm "$@"
+  else
+    /bin/chimeravm-vmm
+  fi
+  RC=$?
+  case "$RC" in
+    82) rebind_pci_devices; set -- "$@" --fw=ovmf ;;
+    83) rebind_pci_devices; set -- "$@" --fw=seabios ;;
+    *) break ;;
+  esac
+done
+if [ "$RC" = 80 ] || [ "$RC" = 81 ]; then
+  aot_save_esp || echo "[AOT] persistence skipped"
+  sync
+  if [ "$RC" = 80 ]; then poweroff -f; else reboot -f; fi
+fi
+
+print_rescue_banner() {
+  echo ""
+  echo "============================================================"
+  echo "[INIT] chimeravm-vmm exited (rc=$RC) -> Rescue Shell"
+  echo "  Attach an x86_64 disk/ISO and run: /bin/chimeravm-vmm [--disk /dev/sdX]"
+  echo "  Optional flags: --cpus N | --t2 | --no-t2 | --pt-bdf B:D.F | --svga3-pt | --net IF"
+  echo "============================================================"
+  show_storage
+}
+
+reset_rescue_display() {
+  # Re-probe detached display, storage, Ethernet and audio devices.
+  rebind_pci_devices
   for v in /sys/class/vtconsole/vtcon*/bind; do
     [ -w "$v" ] && echo 1 > "$v" 2>/dev/null || true
   done
