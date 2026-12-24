@@ -12,13 +12,7 @@
 
 /* ---- Helper: Guest Pool Allocation (reuses alloc_pages_internal) ---- */
 static uint64_t uefi_pool_alloc(uint64_t bytes) {
-    uint64_t pages = (bytes + 4095ULL) >> 12;
-    if (!pages) pages = 1;
-    uint64_t addr = 0;
-    if (alloc_pages_internal(0, 4 /* EfiBootServicesData */, pages, &addr) != XEFI_SUCCESS)
-        return 0;
-    memset(g_ram + addr, 0, (size_t)(pages << 12));
-    return addr;
+    return uefi_pool_alloc_typed(4 /* EfiBootServicesData */, bytes);
 }
 
 static uint64_t uefi_alloc_handle(void) {
@@ -189,14 +183,14 @@ static void con_apply_mode(uint32_t mode) {
     }
 }
 
-static void con_init(uint64_t mode_gpa, bool active) {
+static void con_init(uint64_t mode_gpa, bool active, bool clear_now) {
     memset(&g_con, 0, sizeof(g_con));
     g_con.mode_gpa = mode_gpa;
     g_con.attr = 0x07; /* LightGray on Black */
-    g_con.cursor_vis = true;
+    g_con.cursor_vis = clear_now;
     g_con.active = active;
     con_apply_mode(1); /* default full 128x48 */
-    if (active) con_clear_screen();
+    if (active && clear_now) con_clear_screen();
     else con_sync_guest_mode();
 }
 
@@ -238,6 +232,10 @@ static char con_map_ucs2(uint16_t ch) {
     if (ch == 0x2018 || ch == 0x2019) return '\'';
     if (ch == 0x201C || ch == 0x201D) return '"';
     if (ch == 0x2022) return '*';
+    if (ch == 0x2191 || ch == 0x25B2) return '^';
+    if (ch == 0x2193 || ch == 0x25BC) return 'v';
+    if (ch == 0x2190 || ch == 0x25C0) return '<';
+    if (ch == 0x2192 || ch == 0x25B6) return '>';
     return '?';
 }
 
@@ -738,6 +736,8 @@ static uint64_t dp_from_text_pool(uint64_t text_gpa, bool single_node) {
     return out;
 }
 
+#include "uefi_dyn_fs.inc"
+
 /* =========================================================================
  * 5. Nested Image Loader & Execution Stack (LoadImage / StartImage / Exit)
  * ========================================================================= */
@@ -811,30 +811,54 @@ static uint64_t uefi_load_child_image(uint64_t parent_h, uint64_t dp_gpa,
                                       uint64_t src_buf, uint64_t src_sz,
                                       uint64_t *handle_out) {
     const uint8_t *data = NULL;
+    uint8_t *dyn_owned = NULL;
     uint64_t sz = 0;
     char norm[160] = {0};
     if (src_buf && src_sz >= 0x100 && bm_span(src_buf, src_sz, g_ram_size)) {
         data = g_ram + src_buf;
         sz = src_sz;
     } else if (dp_gpa && extract_filepath_from_dp(dp_gpa, norm, sizeof(norm))) {
-        bool is_dir = false;
-        int idx = find_ram_file(norm, &is_dir);
-        if (idx >= 0 && !is_dir) {
-            data = g_files[idx].data;
-            sz = g_files[idx].size;
+        /* First check if dp_gpa targets a mounted DynFs (El Torito / MBR / GPT FAT child) */
+        uint64_t req_sz = dp_size_bytes(dp_gpa);
+        int matched_dfi = -1;
+        uint64_t best_pre = 0;
+        for (int i = 0; i < MAX_DYN_FS; i++) {
+            if (!g_dyn_fs[i].used || !g_dyn_fs[i].dp_gpa) continue;
+            uint64_t hsz = dp_size_bytes(g_dyn_fs[i].dp_gpa);
+            if (hsz < 4 || hsz > req_sz) continue;
+            uint64_t pre = hsz - 4ULL;
+            if (pre >= best_pre && (!pre || memcmp(g_ram + dp_gpa, g_ram + g_dyn_fs[i].dp_gpa, (size_t)pre) == 0)) {
+                best_pre = pre;
+                matched_dfi = i;
+            }
+        }
+        if (matched_dfi >= 0) {
+            if (dyn_fs_read_whole_file(matched_dfi, norm, &dyn_owned, &sz) == XEFI_SUCCESS) {
+                data = dyn_owned;
+            }
+        } else {
+            bool is_dir = false;
+            int idx = find_ram_file(norm, &is_dir);
+            if (idx >= 0 && !is_dir) {
+                data = g_files[idx].data;
+                sz = g_files[idx].size;
+            }
         }
     }
-    if (!data || !x64_header(data, sz)) return XEFI_LOAD_ERROR;
+    if (!data || !x64_header(data, sz)) { free(dyn_owned); return XEFI_LOAD_ERROR; }
     uint32_t pe_off = *(const uint32_t *)(data + 0x3C);
     uint32_t img_size = *(const uint32_t *)(data + pe_off + 24 + 56);
     uint64_t pages = ((uint64_t)img_size + 4095ULL) >> 12;
-    if (!pages) return XEFI_LOAD_ERROR;
+    if (!pages) { free(dyn_owned); return XEFI_LOAD_ERROR; }
     uint64_t base = 0;
-    if (alloc_pages_internal(0, 1 /* EfiLoaderCode */, pages, &base) != XEFI_SUCCESS)
-        return XEFI_OUT_OF_RESOURCES;
+    if (alloc_pages_internal(0, 1 /* EfiLoaderCode */, pages, &base) != XEFI_SUCCESS) {
+        free(dyn_owned); return XEFI_OUT_OF_RESOURCES;
+    }
     uint64_t entry = 0, loaded_sz = 0;
-    if (!load_pe32plus_x64(data, sz, base, &entry, &loaded_sz))
-        return XEFI_LOAD_ERROR;
+    if (!load_pe32plus_x64(data, sz, base, &entry, &loaded_sz)) {
+        free(dyn_owned); return XEFI_LOAD_ERROR;
+    }
+    free(dyn_owned);
 
     int slot = -1;
     for (int i = 0; i < MAX_LOADED_CHILDREN; i++) {
@@ -847,11 +871,41 @@ static uint64_t uefi_load_child_image(uint64_t parent_h, uint64_t dp_gpa,
     if (!li) return XEFI_OUT_OF_RESOURCES;
     uint64_t dp_dup = dp_gpa ? dp_duplicate(dp_gpa) : 0;
 
+    /* Match DeviceHandle via longest DevicePath prefix (SimpleFS preferred, then BlockIO) */
+    uint64_t dev_h = H_FS;
+    uint64_t rel_fp_gpa = dp_dup;
+    if (dp_dup) {
+        uint64_t req_sz = dp_size_bytes(dp_dup);
+        uint64_t best_h = 0, best_len = 0;
+        for (int pass = 0; pass < 2 && !best_h; pass++) {
+            const XGuid *want = (pass == 0) ? &G_SIMPLE_FS : &G_BLOCK_IO;
+            for (int i = 0; i < g_proto_cnt; i++) {
+                if (!guid_eq(&g_protos[i].guid, want)) continue;
+                uint64_t hdp = find_proto(g_protos[i].handle, &G_DEVICE_PATH);
+                if (!hdp) continue;
+                uint64_t hsz = dp_size_bytes(hdp);
+                if (hsz < 4 || hsz > req_sz) continue;
+                uint64_t pre = hsz - 4ULL;
+                if (pre >= best_len && (!pre || memcmp(g_ram + dp_dup, g_ram + hdp, (size_t)pre) == 0)) {
+                    best_len = pre;
+                    best_h = g_protos[i].handle;
+                }
+            }
+        }
+        if (best_h) {
+            dev_h = best_h;
+            if (best_len < req_sz) {
+                uint64_t rem = dp_duplicate(dp_dup + best_len);
+                if (rem) rel_fp_gpa = rem;
+            }
+        }
+    }
+
     *(uint32_t *)(g_ram + li + 0x00) = 0x1000;
     *(uint64_t *)(g_ram + li + 0x08) = parent_h;
     *(uint64_t *)(g_ram + li + 0x10) = g_st_gpa;
-    *(uint64_t *)(g_ram + li + 0x18) = H_FS;
-    *(uint64_t *)(g_ram + li + 0x20) = dp_dup;
+    *(uint64_t *)(g_ram + li + 0x18) = dev_h;
+    *(uint64_t *)(g_ram + li + 0x20) = rel_fp_gpa;
     *(uint64_t *)(g_ram + li + 0x40) = base;
     *(uint64_t *)(g_ram + li + 0x48) = loaded_sz;
     *(uint32_t *)(g_ram + li + 0x50) = 1;
@@ -1155,6 +1209,1014 @@ static void register_edk2_shell_protocols(void) {
     *(uint32_t *)(g_ram + prb + 144) = 0; /* SegmentNumber */
     register_proto(H_PCI_ROOT, &G_PCI_ROOT_IO, prb);
     register_proto(H_PCI_ROOT, &G_DEVICE_PATH, prb_dp);
+}
+
+/* =========================================================================
+ * 7. OpenProtocol Tracking, Auto-DiskIo, and Unified Host-to-Guest Coroutines
+ *    (ConnectController, DisconnectController, Dynamic DiskIo, Guest-FS LoadImage)
+ * ========================================================================= */
+#define MAX_OPEN_PROTOS 128
+typedef struct {
+    bool     used;
+    uint64_t handle;
+    XGuid    guid;
+    uint64_t agent;
+    uint64_t controller;
+    uint32_t attrs;
+} OpenProtoEntry;
+
+static OpenProtoEntry g_open_protos[MAX_OPEN_PROTOS];
+
+typedef struct {
+    uint64_t disk_io_gpa;
+    uint64_t block_io_gpa;
+} DynDiskIo;
+#define MAX_DYN_DISKIO 64
+static DynDiskIo g_dyn_diskios[MAX_DYN_DISKIO];
+static int       g_dyn_diskio_cnt = 0;
+
+enum {
+    CORO_NONE = 0,
+    CORO_CONNECT,
+    CORO_DISCONNECT,
+    CORO_DISK_IO,
+    CORO_LOAD_IMG_FS
+};
+
+#define MAX_CORO_DEPTH 16
+#define CORO_STACK_SZ  (64ULL * 1024ULL)
+
+typedef struct {
+    int      kind;
+    uint64_t saved_x[16];
+    uint64_t parent_ret_rip;
+    uint64_t parent_rsp;
+    uint64_t stk_top;
+    int      stage;
+    /* CORO_CONNECT / CORO_DISCONNECT */
+    uint64_t ctrl_q[16];
+    int      ctrl_q_head, ctrl_q_tail;
+    uint64_t drvs[32];
+    int      drv_cnt, drv_idx;
+    uint64_t rem_dp;
+    bool     recursive;
+    bool     any_ok;
+    int      proto_before;
+    uint64_t cur_ctrl;
+    uint64_t cur_drv_h;
+    /* CORO_DISK_IO */
+    bool     dio_write;
+    bool     dio_in_bounce;
+    bool     dio_rmw_read;
+    uint64_t dio_bio;
+    uint32_t dio_media_id;
+    uint32_t dio_blk_sz;
+    uint64_t dio_rd_fn, dio_wr_fn;
+    uint64_t dio_off, dio_dst, dio_rem;
+    uint64_t dio_skip, dio_take, dio_lba;
+    /* CORO_LOAD_IMG_FS */
+    uint64_t ld_parent_h, ld_dp_gpa, ld_ih_gpa, ld_fs_gpa;
+    uint64_t ld_scratch, ld_root, ld_file;
+    uint64_t ld_img_buf, ld_img_pages, ld_got_sz;
+    uint64_t ld_err;
+    bool     ld_retried_rel;
+    /* Built-in PartitionDxe + FAT probe inside CORO_CONNECT */
+    bool     pp_done;
+    bool     pp_is_cdrom, pp_is_gpt;
+    uint32_t pp_part_num;
+    uint8_t  pp_part_sig[16];
+    uint64_t pp_bio, pp_rd_fn;
+    uint32_t pp_media_id, pp_blk_sz;
+    uint64_t pp_disk_bytes;
+    uint64_t pp_part_off, pp_part_sz, pp_part_lba, pp_part_blks;
+    uint64_t pp_read_cur, pp_chunk_off, pp_chunk_take;
+    uint8_t *pp_buf;
+} UefiCoro;
+
+static UefiCoro g_coros[MAX_CORO_DEPTH];
+static uint64_t g_coro_stacks[MAX_CORO_DEPTH];
+static uint64_t g_coro_bounce_gpa = 0;
+static int      g_coro_depth = 0;
+
+static void coro_reset_all(void) {
+    memset(g_open_protos, 0, sizeof(g_open_protos));
+    memset(g_dyn_diskios, 0, sizeof(g_dyn_diskios));
+    g_dyn_diskio_cnt = 0;
+    memset(g_coros, 0, sizeof(g_coros));
+    memset(g_coro_stacks, 0, sizeof(g_coro_stacks));
+    g_coro_bounce_gpa = 0;
+    g_coro_depth = 0;
+}
+
+static uint64_t uefi_open_protocol(uint64_t handle, uint64_t guid_gpa, uint64_t iface_out_gpa,
+                                   uint64_t agent, uint64_t ctrl, uint32_t attrs) {
+    const XGuid *g = guid_gpa && bm_span(guid_gpa, 16, g_ram_size) ? (const XGuid *)(g_ram + guid_gpa) : NULL;
+    if (!handle || !g) return XEFI_INVALID_PARAMETER;
+    uint64_t found = find_proto(handle, g);
+    if (!found) return XEFI_UNSUPPORTED;
+    if (attrs == 0x04U /* TEST_PROTOCOL */) return XEFI_SUCCESS;
+    if (!iface_out_gpa || !bm_span(iface_out_gpa, 8, g_ram_size)) return XEFI_INVALID_PARAMETER;
+
+    if (attrs & 0x10U /* BY_DRIVER */) {
+        for (int i = 0; i < MAX_OPEN_PROTOS; i++) {
+            if (!g_open_protos[i].used) continue;
+            if (g_open_protos[i].handle == handle && guid_eq(&g_open_protos[i].guid, g) &&
+                (g_open_protos[i].attrs & 0x10U)) {
+                if (g_open_protos[i].agent == agent) return XEFI_ALREADY_STARTED;
+                if (!(attrs & 0x20U /* EXCLUSIVE */)) return XEFI_ACCESS_DENIED;
+            }
+        }
+        for (int i = 0; i < MAX_OPEN_PROTOS; i++) {
+            if (!g_open_protos[i].used) {
+                g_open_protos[i] = (OpenProtoEntry){true, handle, *g, agent, ctrl, attrs};
+                break;
+            }
+        }
+    }
+    *(uint64_t *)(g_ram + iface_out_gpa) = found;
+    return XEFI_SUCCESS;
+}
+
+static uint64_t uefi_close_protocol(uint64_t handle, uint64_t guid_gpa, uint64_t agent, uint64_t ctrl) {
+    const XGuid *g = guid_gpa && bm_span(guid_gpa, 16, g_ram_size) ? (const XGuid *)(g_ram + guid_gpa) : NULL;
+    if (!handle || !g) return XEFI_INVALID_PARAMETER;
+    for (int i = 0; i < MAX_OPEN_PROTOS; i++) {
+        if (!g_open_protos[i].used) continue;
+        if (g_open_protos[i].handle == handle && guid_eq(&g_open_protos[i].guid, g) &&
+            g_open_protos[i].agent == agent &&
+            (!ctrl || g_open_protos[i].controller == ctrl)) {
+            g_open_protos[i].used = false;
+        }
+    }
+    return XEFI_SUCCESS;
+}
+
+static uint64_t uefi_open_protocol_info(uint64_t handle, uint64_t guid_gpa,
+                                        uint64_t buf_out_gpa, uint64_t cnt_out_gpa) {
+    const XGuid *g = guid_gpa && bm_span(guid_gpa, 16, g_ram_size) ? (const XGuid *)(g_ram + guid_gpa) : NULL;
+    uint64_t *bo = buf_out_gpa && bm_span(buf_out_gpa, 8, g_ram_size) ? (uint64_t *)(g_ram + buf_out_gpa) : NULL;
+    uint64_t *co = cnt_out_gpa && bm_span(cnt_out_gpa, 8, g_ram_size) ? (uint64_t *)(g_ram + cnt_out_gpa) : NULL;
+    if (!handle || !g || !bo || !co) return XEFI_INVALID_PARAMETER;
+    int n = 0;
+    for (int i = 0; i < MAX_OPEN_PROTOS; i++) {
+        if (g_open_protos[i].used && g_open_protos[i].handle == handle && guid_eq(&g_open_protos[i].guid, g))
+            n++;
+    }
+    if (!n) { *bo = 0; *co = 0; return XEFI_SUCCESS; }
+    uint64_t mem = uefi_pool_alloc((uint64_t)n * 24ULL);
+    if (!mem) return XEFI_OUT_OF_RESOURCES;
+    int k = 0;
+    for (int i = 0; i < MAX_OPEN_PROTOS && k < n; i++) {
+        if (g_open_protos[i].used && g_open_protos[i].handle == handle && guid_eq(&g_open_protos[i].guid, g)) {
+            uint8_t *p = g_ram + mem + (uint64_t)k * 24ULL;
+            *(uint64_t *)(p + 0)  = g_open_protos[i].agent;
+            *(uint64_t *)(p + 8)  = g_open_protos[i].controller;
+            *(uint32_t *)(p + 16) = g_open_protos[i].attrs;
+            *(uint32_t *)(p + 20) = 1;
+            k++;
+        }
+    }
+    *bo = mem;
+    *co = (uint64_t)k;
+    return XEFI_SUCCESS;
+}
+
+static void ensure_disk_io_for_handle(uint64_t h) {
+    if (!h || h == H_DISK || h == H_FS) return;
+    uint64_t bio = find_proto(h, &G_BLOCK_IO);
+    if (!bio || !bm_span(bio, 48, g_ram_size)) return;
+    uint64_t existing = find_proto(h, &G_DISK_IO);
+    if (existing) {
+        /* Keep dynamic wrapper's BlockIo pointer updated on ReinstallProtocol */
+        for (int i = 0; i < g_dyn_diskio_cnt; i++) {
+            if (g_dyn_diskios[i].disk_io_gpa == existing) {
+                g_dyn_diskios[i].block_io_gpa = bio;
+                *(uint64_t *)(g_ram + existing + 24) = bio;
+                return;
+            }
+        }
+        return;
+    }
+    if (g_dyn_diskio_cnt >= MAX_DYN_DISKIO) return;
+    uint64_t dio = uefi_pool_alloc(32);
+    if (!dio) return;
+    uint64_t *p = (uint64_t *)(g_ram + dio);
+    p[0] = 0x00010000ULL;
+    p[1] = stub_addr(SVC_DISK_READ);
+    p[2] = stub_addr(SVC_DISK_WRITE);
+    p[3] = bio;
+    g_dyn_diskios[g_dyn_diskio_cnt++] = (DynDiskIo){dio, bio};
+    register_proto(h, &G_DISK_IO, dio);
+    fprintf(stderr, "[UEFI-DRV] Auto-attached DiskIo 0x%llx -> BlockIo 0x%llx on handle 0x%llx\n",
+            (unsigned long long)dio, (unsigned long long)bio, (unsigned long long)h);
+}
+
+static UefiCoro *coro_push(EngineCtx *ctx, int kind) {
+    if (g_coro_depth >= MAX_CORO_DEPTH) return NULL;
+    if (!bm_span(ctx->x[4], 8, g_ram_size)) return NULL;
+    int d = g_coro_depth;
+    if (!g_coro_stacks[d]) {
+        uint64_t sb = uefi_pool_alloc(CORO_STACK_SZ);
+        if (!sb) return NULL;
+        g_coro_stacks[d] = sb;
+    }
+    UefiCoro *c = &g_coros[g_coro_depth++];
+    memset(c, 0, sizeof(*c));
+    c->kind = kind;
+    for (int i = 0; i < 16; i++) c->saved_x[i] = ctx->x[i];
+    c->parent_ret_rip = *(const uint64_t *)(g_ram + ctx->x[4]);
+    c->parent_rsp = ctx->x[4] + 8ULL;
+    c->stk_top = g_coro_stacks[d] + CORO_STACK_SZ;
+    return c;
+}
+
+static void coro_invoke(EngineCtx *ctx, UefiCoro *c, uint64_t fn_gpa,
+                        uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3,
+                        uint64_t p4, uint64_t p5) {
+    uint64_t sp = (c->stk_top - 0x60ULL) & ~0xFULL;
+    sp -= 8ULL; /* MS x64 ABI: RSP % 16 == 8 at callee entry */
+    *(uint64_t *)(g_ram + sp + 0x00) = stub_addr(SVC_CORO_RET);
+    *(uint64_t *)(g_ram + sp + 0x28) = p4;
+    *(uint64_t *)(g_ram + sp + 0x30) = p5;
+    *(uint64_t *)(g_ram + sp - 8ULL) = fn_gpa;
+    ctx->x[4] = sp - 8ULL;
+    ctx->x[1] = p0; /* RCX */
+    ctx->x[2] = p1; /* RDX */
+    ctx->x[8] = p2; /* R8  */
+    ctx->x[9] = p3; /* R9  */
+}
+
+static uint64_t coro_finish(EngineCtx *ctx, uint64_t status) {
+    UefiCoro *c = &g_coros[--g_coro_depth];
+    ctx->x[3]  = c->saved_x[3];
+    ctx->x[5]  = c->saved_x[5];
+    ctx->x[6]  = c->saved_x[6];
+    ctx->x[7]  = c->saved_x[7];
+    ctx->x[12] = c->saved_x[12];
+    ctx->x[13] = c->saved_x[13];
+    ctx->x[14] = c->saved_x[14];
+    ctx->x[15] = c->saved_x[15];
+    uint64_t rsp_slot = c->parent_rsp - 8ULL;
+    if (bm_span(rsp_slot, 8, g_ram_size)) {
+        *(uint64_t *)(g_ram + rsp_slot) = c->parent_ret_rip;
+        ctx->x[4] = rsp_slot;
+    }
+    ctx->x[0] = status;
+    return status;
+}
+
+static void connect_collect_drivers(UefiCoro *c, uint64_t drv_list_gpa) {
+    c->drv_cnt = 0;
+    c->drv_idx = 0;
+    if (drv_list_gpa && bm_span(drv_list_gpa, 8, g_ram_size)) {
+        for (int k = 0; k < 32 && bm_span(drv_list_gpa + (uint64_t)k * 8ULL, 8, g_ram_size); k++) {
+            uint64_t dh = *(const uint64_t *)(g_ram + drv_list_gpa + (uint64_t)k * 8ULL);
+            if (!dh) break;
+            uint64_t db = find_proto(dh, &G_DRIVER_BINDING);
+            if (db && bm_span(db, 40, g_ram_size) && c->drv_cnt < 32)
+                c->drvs[c->drv_cnt++] = db;
+        }
+    }
+    /* Append all other registered EFI_DRIVER_BINDING_PROTOCOL instances sorted by Version desc */
+    uint64_t extra[32];
+    uint32_t vers[32];
+    int ne = 0;
+    for (int i = 0; i < g_proto_cnt && ne < 32; i++) {
+        if (!guid_eq(&g_protos[i].guid, &G_DRIVER_BINDING)) continue;
+        uint64_t db = g_protos[i].iface;
+        if (!db || !bm_span(db, 40, g_ram_size)) continue;
+        bool dup = false;
+        for (int j = 0; j < c->drv_cnt; j++) if (c->drvs[j] == db) { dup = true; break; }
+        for (int j = 0; j < ne && !dup; j++) if (extra[j] == db) { dup = true; break; }
+        if (!dup) {
+            extra[ne] = db;
+            vers[ne] = *(const uint32_t *)(g_ram + db + 0x18);
+            ne++;
+        }
+    }
+    for (int i = 0; i < ne; i++) {
+        for (int j = i + 1; j < ne; j++) {
+            if (vers[j] > vers[i]) {
+                uint32_t tv = vers[i]; vers[i] = vers[j]; vers[j] = tv;
+                uint64_t td = extra[i]; extra[i] = extra[j]; extra[j] = td;
+            }
+        }
+    }
+    for (int i = 0; i < ne && c->drv_cnt < 32; i++) c->drvs[c->drv_cnt++] = extra[i];
+}
+
+static bool part_probe_read_chunk(EngineCtx *ctx, UefiCoro *c, uint64_t byte_off, uint64_t want_bytes, int next_stage) {
+    uint64_t bs = c->pp_blk_sz;
+    uint64_t lba = byte_off / bs;
+    uint64_t skip = byte_off % bs;
+    uint64_t max_blk_bytes = (65536ULL / bs) * bs;
+    if (!max_blk_bytes) max_blk_bytes = bs;
+    uint64_t read_bytes = ((skip + want_bytes + bs - 1ULL) / bs) * bs;
+    if (read_bytes > max_blk_bytes) read_bytes = max_blk_bytes;
+    if (lba * bs + read_bytes > c->pp_disk_bytes) {
+        uint64_t avail = (c->pp_disk_bytes > lba * bs) ? ((c->pp_disk_bytes - lba * bs) / bs) * bs : 0;
+        if (!avail) return false;
+        read_bytes = avail;
+    }
+    uint64_t take = (read_bytes > skip) ? (read_bytes - skip) : 0;
+    if (take > want_bytes) take = want_bytes;
+    if (!take) return false;
+    c->pp_chunk_off = skip;
+    c->pp_chunk_take = take;
+    c->stage = next_stage;
+    coro_invoke(ctx, c, c->pp_rd_fn, c->pp_bio, c->pp_media_id, lba, read_bytes, g_coro_bounce_gpa, 0);
+    return true;
+}
+
+static bool part_probe_try_start(EngineCtx *ctx, UefiCoro *c) {
+    if (c->pp_done) return false;
+    c->pp_done = true;
+    uint64_t h = c->cur_ctrl;
+    if (!h || h == H_DISK || h == H_FS || dyn_fs_find_by_handle(h) >= 0) return false;
+    if (find_proto(h, &G_SIMPLE_FS) != 0 || dyn_fs_has_child_for_parent(h)) return false;
+    uint64_t bio = find_proto(h, &G_BLOCK_IO);
+    if (!bio || !bm_span(bio, 48, g_ram_size)) return false;
+    uint64_t media = *(const uint64_t *)(g_ram + bio + 0x08);
+    if (!media || !bm_span(media, 32, g_ram_size)) return false;
+    uint32_t bs = *(const uint32_t *)(g_ram + media + 0x0C);
+    uint64_t last_lba = *(const uint64_t *)(g_ram + media + 0x18);
+    uint64_t rd_fn = *(const uint64_t *)(g_ram + bio + 0x18);
+    if (!bs || bs > 65536U || (bs & (bs - 1U)) != 0 || !rd_fn) return false;
+    if (!g_coro_bounce_gpa) {
+        g_coro_bounce_gpa = uefi_pool_alloc(65536ULL);
+        if (!g_coro_bounce_gpa) return false;
+    }
+    c->pp_bio = bio;
+    c->pp_rd_fn = rd_fn;
+    c->pp_media_id = *(const uint32_t *)(g_ram + media + 0x00);
+    c->pp_blk_sz = bs;
+    c->pp_disk_bytes = (last_lba + 1ULL) * (uint64_t)bs;
+    c->pp_buf = NULL;
+    uint64_t head = (c->pp_disk_bytes < 65536ULL) ? c->pp_disk_bytes : 65536ULL;
+    return part_probe_read_chunk(ctx, c, 0, head, 10);
+}
+
+static bool part_probe_handle_stage(EngineCtx *ctx, UefiCoro *c, uint64_t last_status) {
+    const uint8_t *b = g_ram + g_coro_bounce_gpa + c->pp_chunk_off;
+    uint64_t avail = c->pp_chunk_take;
+
+    if (last_status != XEFI_SUCCESS) {
+        if (c->pp_buf) { free(c->pp_buf); c->pp_buf = NULL; }
+        c->stage = 0;
+        return false;
+    }
+
+    if (c->stage == 10) {
+        /* 1. Whole-disk FAT superfloppy (e.g. raw .img) */
+        if (avail >= 512 && fat_parse_bpb(b, 512, NULL)) {
+            uint64_t fsz = fat_bpb_byte_size(b);
+            if (fsz >= 512 && fsz <= (32ULL << 20)) {
+                c->pp_is_cdrom = false; c->pp_is_gpt = false; c->pp_part_num = 1;
+                memset(c->pp_part_sig, 0, 16);
+                c->pp_part_off = 0; c->pp_part_sz = fsz;
+                c->pp_part_lba = 0; c->pp_part_blks = fsz / 512ULL;
+                c->pp_buf = (uint8_t *)malloc((size_t)fsz);
+                c->pp_read_cur = 0;
+                if (c->pp_buf && part_probe_read_chunk(ctx, c, 0, fsz, 13)) return true;
+                free(c->pp_buf); c->pp_buf = NULL;
+            }
+        }
+        /* 2. El Torito CD-ROM (ISO 9660 sector 16 PVD + sector 17 BRVD) */
+        if (avail >= 0x9000 && b[0x8000] == 0x01 && memcmp(b + 0x8001, "CD001", 5) == 0 &&
+            b[0x8800] == 0x00 && memcmp(b + 0x8801, "CD001", 5) == 0 &&
+            memcmp(b + 0x8807, "EL TORITO SPECIFICATION", 23) == 0) {
+            uint32_t cat_lba = *(const uint32_t *)(b + 0x8847);
+            if (cat_lba > 0 && (uint64_t)cat_lba * 2048ULL + 2048ULL <= c->pp_disk_bytes) {
+                if (part_probe_read_chunk(ctx, c, (uint64_t)cat_lba * 2048ULL, 2048ULL, 11))
+                    return true;
+            }
+        }
+        /* 3. GPT partition table (LBA 1 "EFI PART") */
+        if (avail >= 16896 && memcmp(b + 512, "EFI PART", 8) == 0) {
+            static const uint8_t esp_guid[16] = {
+                0x28,0x73,0x2a,0xc1, 0x1f,0xf8, 0xd2,0x11, 0xba,0x4b, 0x00,0xa0,0xc9,0x3e,0xc9,0x3b
+            };
+            uint32_t nent = *(const uint32_t *)(b + 512 + 80);
+            uint32_t esz  = *(const uint32_t *)(b + 512 + 84);
+            if (esz >= 128 && esz <= 512 && nent > 0) {
+                if (nent > 120) nent = 120;
+                int chosen = -1;
+                for (int pass = 0; pass < 2 && chosen < 0; pass++) {
+                    for (uint32_t i = 0; i < nent; i++) {
+                        uint64_t eo = 1024ULL + (uint64_t)i * esz;
+                        if (eo + 128 > avail) break;
+                        const uint8_t *e = b + eo;
+                        uint64_t flba = *(const uint64_t *)(e + 32);
+                        uint64_t llba = *(const uint64_t *)(e + 40);
+                        if (!flba || llba < flba) continue;
+                        uint64_t bytes = (llba - flba + 1ULL) * 512ULL;
+                        if (bytes > (32ULL << 20)) continue;
+                        if (pass == 0 && memcmp(e, esp_guid, 16) != 0) continue;
+                        chosen = (int)i;
+                        c->pp_is_cdrom = false; c->pp_is_gpt = true;
+                        c->pp_part_num = i + 1U;
+                        memcpy(c->pp_part_sig, e + 16, 16);
+                        c->pp_part_off = flba * 512ULL;
+                        c->pp_part_sz  = bytes;
+                        c->pp_part_lba = flba;
+                        c->pp_part_blks = llba - flba + 1ULL;
+                        break;
+                    }
+                }
+                if (chosen >= 0 && part_probe_read_chunk(ctx, c, c->pp_part_off, 512ULL, 12))
+                    return true;
+            }
+        }
+        /* 4. MBR partition table (type 0xEF EFI first, then FAT types) */
+        if (avail >= 512 && b[510] == 0x55 && b[511] == 0xAA) {
+            int chosen = -1;
+            for (int pass = 0; pass < 2 && chosen < 0; pass++) {
+                for (int i = 0; i < 4; i++) {
+                    const uint8_t *e = b + 446 + i * 16;
+                    uint8_t pt = e[4];
+                    uint32_t slba = *(const uint32_t *)(e + 8);
+                    uint32_t cnt  = *(const uint32_t *)(e + 12);
+                    if (!pt || !slba || !cnt) continue;
+                    bool is_efi = (pt == 0xEF);
+                    bool is_fat = (pt == 0x01 || pt == 0x04 || pt == 0x06 || pt == 0x0B || pt == 0x0C || pt == 0x0E);
+                    if (pass == 0 ? !is_efi : !is_fat) continue;
+                    uint64_t bytes = (uint64_t)cnt * 512ULL;
+                    if (bytes > (32ULL << 20)) continue;
+                    chosen = i;
+                    c->pp_is_cdrom = false; c->pp_is_gpt = false;
+                    c->pp_part_num = (uint32_t)(i + 1);
+                    memset(c->pp_part_sig, 0, 16);
+                    memcpy(c->pp_part_sig, b + 440, 4);
+                    c->pp_part_off = (uint64_t)slba * 512ULL;
+                    c->pp_part_sz  = bytes;
+                    c->pp_part_lba = slba;
+                    c->pp_part_blks = cnt;
+                    break;
+                }
+            }
+            if (chosen >= 0 && part_probe_read_chunk(ctx, c, c->pp_part_off, 512ULL, 12))
+                return true;
+        }
+        c->stage = 0;
+        return false;
+    }
+
+    if (c->stage == 11) {
+        /* Parse El Torito Boot Catalog (2048 B) for Platform ID 0xEF */
+        uint32_t efi_lba = 0;
+        uint32_t efi_512 = 0;
+        uint32_t entry_idx = 0;
+        if (avail >= 64 && b[0] == 0x01 && b[30] == 0x55 && b[31] == 0xAA) {
+            uint8_t cur_plat = b[1];
+            /* Initial/Default entry at offset 32 */
+            if (cur_plat == 0xEF && b[32] == 0x88) {
+                efi_512 = *(const uint16_t *)(b + 32 + 6);
+                efi_lba = *(const uint32_t *)(b + 32 + 8);
+                entry_idx = 0;
+            }
+            /* Scan Section Headers (0x90 / 0x91) & Section Entries */
+            uint32_t sec_idx = 1;
+            for (uint64_t off = 64; !efi_lba && off + 32 <= avail; off += 32) {
+                const uint8_t *e = b + off;
+                if (e[0] == 0x90 || e[0] == 0x91) {
+                    cur_plat = e[1];
+                    uint16_t nent = *(const uint16_t *)(e + 2);
+                    for (uint16_t k = 0; k < nent && off + 32 * (uint64_t)(k + 1) + 32 <= avail; k++) {
+                        const uint8_t *se = b + off + 32 * (uint64_t)(k + 1);
+                        if (cur_plat == 0xEF && se[0] == 0x88) {
+                            efi_512 = *(const uint16_t *)(se + 6);
+                            efi_lba = *(const uint32_t *)(se + 8);
+                            entry_idx = sec_idx;
+                            break;
+                        }
+                        sec_idx++;
+                    }
+                    off += (uint64_t)nent * 32ULL;
+                }
+            }
+        }
+        if (efi_lba > 0 && (uint64_t)efi_lba * 2048ULL + 512ULL <= c->pp_disk_bytes) {
+            c->pp_is_cdrom = true; c->pp_is_gpt = false;
+            c->pp_part_num = entry_idx;
+            c->pp_part_off = (uint64_t)efi_lba * 2048ULL;
+            c->pp_part_sz  = (uint64_t)efi_512 * 512ULL;
+            c->pp_part_lba = efi_lba;
+            if (part_probe_read_chunk(ctx, c, c->pp_part_off, 512ULL, 12))
+                return true;
+        }
+        c->stage = 0;
+        return false;
+    }
+
+    if (c->stage == 12) {
+        /* Verify FAT BPB at candidate partition start and determine exact image byte size */
+        if (avail >= 512 && fat_parse_bpb(b, 512, NULL)) {
+            uint64_t bpb_sz = fat_bpb_byte_size(b);
+            uint64_t fsz = (bpb_sz >= 512) ? bpb_sz : c->pp_part_sz;
+            if (c->pp_part_off + fsz > c->pp_disk_bytes)
+                fsz = c->pp_disk_bytes - c->pp_part_off;
+            if (fsz >= 512 && fsz <= (32ULL << 20)) {
+                c->pp_part_sz = fsz;
+                c->pp_part_blks = c->pp_is_cdrom ? ((fsz + 2047ULL) / 2048ULL) : (fsz / 512ULL);
+                c->pp_buf = (uint8_t *)malloc((size_t)fsz);
+                c->pp_read_cur = 0;
+                if (c->pp_buf && part_probe_read_chunk(ctx, c, c->pp_part_off, fsz, 13))
+                    return true;
+                free(c->pp_buf); c->pp_buf = NULL;
+            }
+        }
+        c->stage = 0;
+        return false;
+    }
+
+    if (c->stage == 13) {
+        if (c->pp_buf && c->pp_read_cur + avail <= c->pp_part_sz) {
+            memcpy(c->pp_buf + c->pp_read_cur, b, (size_t)avail);
+            c->pp_read_cur += avail;
+        }
+        if (c->pp_buf && c->pp_read_cur < c->pp_part_sz) {
+            uint64_t rem = c->pp_part_sz - c->pp_read_cur;
+            if (part_probe_read_chunk(ctx, c, c->pp_part_off + c->pp_read_cur, rem, 13))
+                return true;
+        }
+        if (c->pp_buf && c->pp_read_cur >= 512) {
+            uint64_t ch = dyn_fs_mount_fat_child(c->cur_ctrl, c->pp_buf, c->pp_part_sz,
+                                                 c->pp_is_cdrom, c->pp_part_num,
+                                                 c->pp_part_lba, c->pp_part_blks,
+                                                 c->pp_is_gpt, c->pp_part_sig);
+            if (ch) {
+                c->any_ok = true;
+                c->pp_buf = NULL; /* ownership transferred to g_dyn_fs[] */
+            } else {
+                free(c->pp_buf);
+                c->pp_buf = NULL;
+            }
+        } else if (c->pp_buf) {
+            free(c->pp_buf);
+            c->pp_buf = NULL;
+        }
+        c->stage = 0;
+        return false;
+    }
+    return false;
+}
+
+static bool connect_step(EngineCtx *ctx, UefiCoro *c, uint64_t last_status, bool resuming, uint64_t *ret_out) {
+    if (resuming) {
+        if (c->stage >= 10) {
+            if (part_probe_handle_stage(ctx, c, last_status)) {
+                *ret_out = 0;
+                return true;
+            }
+        } else if (c->stage == 1 /* Supported returned */) {
+            if (last_status == XEFI_SUCCESS) {
+                uint64_t db = c->drvs[c->drv_idx];
+                uint64_t start_fn = *(const uint64_t *)(g_ram + db + 0x08);
+                if (start_fn) {
+                    c->stage = 2;
+                    c->proto_before = g_proto_cnt;
+                    coro_invoke(ctx, c, start_fn, db, c->cur_ctrl, c->rem_dp, 0, 0, 0);
+                    *ret_out = 0;
+                    return true;
+                }
+            }
+            c->drv_idx++;
+            c->stage = 0;
+        } else if (c->stage == 2 /* Start returned */) {
+            if (last_status == XEFI_SUCCESS) {
+                c->any_ok = true;
+                fprintf(stderr, "[UEFI-DRV] Driver 0x%llx Started on handle 0x%llx\n",
+                        (unsigned long long)c->drvs[c->drv_idx], (unsigned long long)c->cur_ctrl);
+                if (c->recursive) {
+                    for (int i = c->proto_before; i < g_proto_cnt && c->ctrl_q_tail < 16; i++) {
+                        uint64_t nh = g_protos[i].handle;
+                        if (!nh || nh == c->cur_ctrl) continue;
+                        bool seen = false;
+                        for (int j = 0; j < c->ctrl_q_tail; j++) {
+                            if (c->ctrl_q[j] == nh) { seen = true; break; }
+                        }
+                        if (!seen) c->ctrl_q[c->ctrl_q_tail++] = nh;
+                    }
+                }
+            }
+            c->drv_idx++;
+            c->stage = 0;
+        }
+    }
+
+    for (;;) {
+        while (c->drv_idx < c->drv_cnt) {
+            uint64_t db = c->drvs[c->drv_idx];
+            uint64_t supp_fn = *(const uint64_t *)(g_ram + db + 0x00);
+            if (!supp_fn) { c->drv_idx++; continue; }
+            c->stage = 1;
+            coro_invoke(ctx, c, supp_fn, db, c->cur_ctrl, c->rem_dp, 0, 0, 0);
+            *ret_out = 0;
+            return true;
+        }
+        /* Run built-in firmware PartitionDxe + FAT12/16/32 probe on virtual BlockIo */
+        if (part_probe_try_start(ctx, c)) {
+            *ret_out = 0;
+            return true;
+        }
+        /* Advance to next queued handle if any */
+        if (c->ctrl_q_head < c->ctrl_q_tail) {
+            uint64_t next_h = c->ctrl_q[c->ctrl_q_head++];
+            if (next_h == H_FS) { c->any_ok = true; continue; }
+            ensure_disk_io_for_handle(next_h);
+            c->cur_ctrl = next_h;
+            c->rem_dp = 0;
+            c->pp_done = false;
+            connect_collect_drivers(c, 0);
+            continue;
+        }
+        break;
+    }
+
+    uint64_t final_st = c->any_ok ? XEFI_SUCCESS : XEFI_NOT_FOUND;
+    *ret_out = coro_finish(ctx, final_st);
+    return true;
+}
+
+static bool uefi_connect_controller(EngineCtx *ctx, uint64_t ctrl_h, uint64_t drv_list_gpa,
+                                    uint64_t rem_dp, bool recursive, uint64_t *ret_out) {
+    if (!ctrl_h) { *ret_out = XEFI_INVALID_PARAMETER; return false; }
+    if (ctrl_h == H_FS) { *ret_out = XEFI_SUCCESS; return false; }
+    ensure_disk_io_for_handle(ctrl_h);
+    UefiCoro *c = coro_push(ctx, CORO_CONNECT);
+    if (!c) { *ret_out = XEFI_OUT_OF_RESOURCES; return false; }
+    c->cur_ctrl = ctrl_h;
+    c->rem_dp = rem_dp;
+    c->recursive = recursive;
+    c->any_ok = (find_proto(ctrl_h, &G_SIMPLE_FS) != 0);
+    c->ctrl_q_head = c->ctrl_q_tail = 0;
+    c->pp_done = false;
+    connect_collect_drivers(c, drv_list_gpa);
+    bool can_probe = (ctrl_h != H_DISK && dyn_fs_find_by_handle(ctrl_h) < 0 &&
+                      find_proto(ctrl_h, &G_BLOCK_IO) != 0 &&
+                      find_proto(ctrl_h, &G_SIMPLE_FS) == 0 &&
+                      !dyn_fs_has_child_for_parent(ctrl_h));
+    if (c->drv_cnt == 0 && !can_probe) {
+        g_coro_depth--;
+        *ret_out = c->any_ok ? XEFI_SUCCESS : XEFI_NOT_FOUND;
+        return false;
+    }
+    connect_step(ctx, c, 0, false, ret_out);
+    return true;
+}
+
+static bool disconnect_step(EngineCtx *ctx, UefiCoro *c, uint64_t last_status, bool resuming, uint64_t *ret_out) {
+    (void)last_status;
+    if (resuming) {
+        /* Clear BY_DRIVER tracking for the driver we just stopped */
+        for (int i = 0; i < MAX_OPEN_PROTOS; i++) {
+            if (g_open_protos[i].used && g_open_protos[i].handle == c->cur_ctrl &&
+                g_open_protos[i].agent == c->cur_drv_h)
+                g_open_protos[i].used = false;
+        }
+        c->drv_idx++;
+    }
+    while (c->drv_idx < c->drv_cnt) {
+        uint64_t db = c->drvs[c->drv_idx];
+        uint64_t stop_fn = *(const uint64_t *)(g_ram + db + 0x10);
+        c->cur_drv_h = *(const uint64_t *)(g_ram + db + 0x20);
+        if (!stop_fn) { c->drv_idx++; continue; }
+        coro_invoke(ctx, c, stop_fn, db, c->cur_ctrl, 0, 0, 0, 0);
+        *ret_out = 0;
+        return true;
+    }
+    *ret_out = coro_finish(ctx, XEFI_SUCCESS);
+    return true;
+}
+
+static bool uefi_disconnect_controller(EngineCtx *ctx, uint64_t ctrl_h, uint64_t drv_img_h,
+                                       uint64_t child_h, uint64_t *ret_out) {
+    (void)child_h;
+    if (!ctrl_h) { *ret_out = XEFI_INVALID_PARAMETER; return false; }
+    uint64_t dbs[16];
+    int nd = 0;
+    for (int i = 0; i < MAX_OPEN_PROTOS && nd < 16; i++) {
+        if (!g_open_protos[i].used || g_open_protos[i].handle != ctrl_h || !(g_open_protos[i].attrs & 0x10U))
+            continue;
+        if (drv_img_h && g_open_protos[i].agent != drv_img_h) continue;
+        uint64_t db = find_proto(g_open_protos[i].agent, &G_DRIVER_BINDING);
+        if (!db || !bm_span(db, 40, g_ram_size)) continue;
+        bool dup = false;
+        for (int j = 0; j < nd; j++) if (dbs[j] == db) { dup = true; break; }
+        if (!dup) dbs[nd++] = db;
+    }
+    if (!nd) { *ret_out = XEFI_SUCCESS; return false; }
+    UefiCoro *c = coro_push(ctx, CORO_DISCONNECT);
+    if (!c) { *ret_out = XEFI_OUT_OF_RESOURCES; return false; }
+    c->cur_ctrl = ctrl_h;
+    c->drv_cnt = nd;
+    for (int i = 0; i < nd; i++) c->drvs[i] = dbs[i];
+    disconnect_step(ctx, c, 0, false, ret_out);
+    return true;
+}
+
+static bool disk_io_step(EngineCtx *ctx, UefiCoro *c, uint64_t last_status, bool resuming, uint64_t *ret_out) {
+    if (resuming) {
+        if (last_status != XEFI_SUCCESS) {
+            *ret_out = coro_finish(ctx, last_status);
+            return true;
+        }
+        if (c->dio_write && c->dio_rmw_read) {
+            /* RMW phase 1 finished: patch bounce block and issue WriteBlocks */
+            c->dio_rmw_read = false;
+            memcpy(g_ram + g_coro_bounce_gpa + c->dio_skip, g_ram + c->dio_dst, (size_t)c->dio_take);
+            coro_invoke(ctx, c, c->dio_wr_fn, c->dio_bio, c->dio_media_id, c->dio_lba,
+                        c->dio_blk_sz, g_coro_bounce_gpa, 0);
+            *ret_out = 0;
+            return true;
+        }
+        if (!c->dio_write && c->dio_in_bounce) {
+            memcpy(g_ram + c->dio_dst, g_ram + g_coro_bounce_gpa + c->dio_skip, (size_t)c->dio_take);
+        }
+        c->dio_off += c->dio_take;
+        c->dio_dst += c->dio_take;
+        c->dio_rem -= c->dio_take;
+    }
+
+    if (c->dio_rem == 0) {
+        *ret_out = coro_finish(ctx, XEFI_SUCCESS);
+        return true;
+    }
+
+    uint64_t bs = c->dio_blk_sz;
+    uint64_t lba = c->dio_off / bs;
+    uint64_t soff = c->dio_off % bs;
+    c->dio_lba = lba;
+    if (soff == 0 && c->dio_rem >= bs) {
+        uint64_t n = (c->dio_rem / bs) * bs;
+        if (n > (512ULL << 10)) n = (512ULL << 10);
+        c->dio_in_bounce = false;
+        c->dio_rmw_read = false;
+        c->dio_skip = 0;
+        c->dio_take = n;
+        coro_invoke(ctx, c, c->dio_write ? c->dio_wr_fn : c->dio_rd_fn,
+                    c->dio_bio, c->dio_media_id, lba, n, c->dio_dst, 0);
+    } else {
+        uint64_t take = bs - soff;
+        if (take > c->dio_rem) take = c->dio_rem;
+        c->dio_in_bounce = true;
+        c->dio_skip = soff;
+        c->dio_take = take;
+        c->dio_rmw_read = c->dio_write;
+        coro_invoke(ctx, c, c->dio_rd_fn, c->dio_bio, c->dio_media_id, lba, bs, g_coro_bounce_gpa, 0);
+    }
+    *ret_out = 0;
+    return true;
+}
+
+static bool uefi_dyn_disk_io(EngineCtx *ctx, bool is_write, uint64_t dio_gpa, uint32_t media_id,
+                             uint64_t offset, uint64_t bsz, uint64_t buf_gpa, uint64_t *ret_out) {
+    uint64_t bio = 0;
+    for (int i = 0; i < g_dyn_diskio_cnt; i++) {
+        if (g_dyn_diskios[i].disk_io_gpa == dio_gpa) { bio = g_dyn_diskios[i].block_io_gpa; break; }
+    }
+    if (!bio || !bm_span(bio, 48, g_ram_size)) { *ret_out = XEFI_INVALID_PARAMETER; return false; }
+    if (bsz == 0) { *ret_out = XEFI_SUCCESS; return false; }
+    if (!buf_gpa || !bm_span(buf_gpa, bsz, g_ram_size)) { *ret_out = XEFI_INVALID_PARAMETER; return false; }
+    uint64_t media = *(const uint64_t *)(g_ram + bio + 0x08);
+    if (!media || !bm_span(media, 32, g_ram_size)) { *ret_out = XEFI_DEVICE_ERROR; return false; }
+    uint32_t blk_sz = *(const uint32_t *)(g_ram + media + 0x0C);
+    if (!blk_sz || blk_sz > 65536U || (blk_sz & (blk_sz - 1U)) != 0) {
+        *ret_out = XEFI_DEVICE_ERROR; return false;
+    }
+    uint64_t rd_fn = *(const uint64_t *)(g_ram + bio + 0x18);
+    uint64_t wr_fn = *(const uint64_t *)(g_ram + bio + 0x20);
+    if (!rd_fn || (is_write && !wr_fn)) { *ret_out = XEFI_UNSUPPORTED; return false; }
+    if (!g_coro_bounce_gpa) {
+        g_coro_bounce_gpa = uefi_pool_alloc(65536ULL);
+        if (!g_coro_bounce_gpa) { *ret_out = XEFI_OUT_OF_RESOURCES; return false; }
+    }
+    UefiCoro *c = coro_push(ctx, CORO_DISK_IO);
+    if (!c) { *ret_out = XEFI_OUT_OF_RESOURCES; return false; }
+    c->dio_write = is_write;
+    c->dio_bio = bio;
+    c->dio_media_id = media_id;
+    c->dio_blk_sz = blk_sz;
+    c->dio_rd_fn = rd_fn;
+    c->dio_wr_fn = wr_fn;
+    c->dio_off = offset;
+    c->dio_dst = buf_gpa;
+    c->dio_rem = bsz;
+    disk_io_step(ctx, c, 0, false, ret_out);
+    return true;
+}
+
+static size_t extract_u16_filepath_from_dp(uint64_t dp_gpa, uint64_t start_off, uint16_t *out, size_t max_chars) {
+    size_t pos = 0;
+    uint64_t off = start_off;
+    while (off < 4096ULL && bm_span(dp_gpa + off, 4, g_ram_size)) {
+        const uint8_t *n = g_ram + dp_gpa + off;
+        uint8_t type = n[0], sub = n[1];
+        uint16_t len = *(const uint16_t *)(n + 2);
+        if (len < 4 || !bm_span(dp_gpa + off, len, g_ram_size)) break;
+        if (type == 0x7F && sub == 0xFF) break;
+        if (type == 0x04 && sub == 0x04 && len > 4) {
+            if (pos > 0 && out[pos - 1] != '\\' && pos + 1 < max_chars) out[pos++] = '\\';
+            for (uint16_t k = 4; k + 1 < len && pos + 1 < max_chars; k += 2) {
+                uint16_t ch = (uint16_t)(n[k] | ((uint16_t)n[k + 1] << 8));
+                if (!ch) break;
+                if (ch == '/') ch = '\\';
+                if (pos > 0 && ch == '\\' && out[pos - 1] == '\\') continue;
+                out[pos++] = ch;
+            }
+        }
+        off += len;
+    }
+    out[pos] = 0;
+    return pos;
+}
+
+static bool load_img_fs_step(EngineCtx *ctx, UefiCoro *c, uint64_t last_status, bool resuming, uint64_t *ret_out) {
+    uint64_t sc = c->ld_scratch;
+    if (!resuming) {
+        /* Stage 0: fs->OpenVolume(fs, &root) */
+        uint64_t open_vol = *(const uint64_t *)(g_ram + c->ld_fs_gpa + 0x08);
+        if (!open_vol) { *ret_out = coro_finish(ctx, XEFI_UNSUPPORTED); return true; }
+        c->stage = 1;
+        coro_invoke(ctx, c, open_vol, c->ld_fs_gpa, sc + 0x000, 0, 0, 0, 0);
+        *ret_out = 0;
+        return true;
+    }
+
+    switch (c->stage) {
+    case 1: { /* OpenVolume done -> root->Open */
+        if (last_status != XEFI_SUCCESS) { *ret_out = coro_finish(ctx, last_status); return true; }
+        c->ld_root = *(const uint64_t *)(g_ram + sc + 0x000);
+        if (!c->ld_root || !bm_span(c->ld_root, 0x50, g_ram_size)) {
+            *ret_out = coro_finish(ctx, XEFI_DEVICE_ERROR); return true;
+        }
+        uint64_t open_fn = *(const uint64_t *)(g_ram + c->ld_root + 0x08);
+        c->stage = 2;
+        coro_invoke(ctx, c, open_fn, c->ld_root, sc + 0x008, sc + 0x040, 1ULL /* READ */, 0, 0);
+        *ret_out = 0;
+        return true;
+    }
+    case 2: { /* root->Open done -> retry without leading '\\' or GetInfo */
+        if (last_status != XEFI_SUCCESS) {
+            uint16_t first_ch = *(const uint16_t *)(g_ram + sc + 0x040);
+            if (!c->ld_retried_rel && first_ch == '\\') {
+                c->ld_retried_rel = true;
+                uint64_t open_fn = *(const uint64_t *)(g_ram + c->ld_root + 0x08);
+                coro_invoke(ctx, c, open_fn, c->ld_root, sc + 0x008, sc + 0x042, 1ULL, 0, 0);
+                *ret_out = 0;
+                return true;
+            }
+            c->ld_err = last_status;
+            c->stage = 6; /* Close root and fail */
+            uint64_t close_fn = *(const uint64_t *)(g_ram + c->ld_root + 0x10);
+            coro_invoke(ctx, c, close_fn, c->ld_root, 0, 0, 0, 0, 0);
+            *ret_out = 0;
+            return true;
+        }
+        c->ld_file = *(const uint64_t *)(g_ram + sc + 0x008);
+        if (!c->ld_file || !bm_span(c->ld_file, 0x50, g_ram_size)) {
+            c->ld_err = XEFI_DEVICE_ERROR;
+            c->stage = 6;
+            uint64_t close_fn = *(const uint64_t *)(g_ram + c->ld_root + 0x10);
+            coro_invoke(ctx, c, close_fn, c->ld_root, 0, 0, 0, 0, 0);
+            *ret_out = 0;
+            return true;
+        }
+        *(uint64_t *)(g_ram + sc + 0x010) = 3008ULL;
+        uint64_t get_info_fn = *(const uint64_t *)(g_ram + c->ld_file + 0x40);
+        c->stage = 3;
+        coro_invoke(ctx, c, get_info_fn, c->ld_file, sc + 0x020, sc + 0x010, sc + 0x440, 0, 0);
+        *ret_out = 0;
+        return true;
+    }
+    case 3: { /* GetInfo done -> alloc buffer & file->Read */
+        uint64_t fsz = (last_status == XEFI_SUCCESS) ? *(const uint64_t *)(g_ram + sc + 0x440 + 8) : 0;
+        if (last_status != XEFI_SUCCESS || fsz < 0x100 || fsz > (64ULL << 20)) {
+            c->ld_err = (last_status != XEFI_SUCCESS) ? last_status : XEFI_LOAD_ERROR;
+            c->stage = 5; /* Close file, then root */
+            uint64_t close_fn = *(const uint64_t *)(g_ram + c->ld_file + 0x10);
+            coro_invoke(ctx, c, close_fn, c->ld_file, 0, 0, 0, 0, 0);
+            *ret_out = 0;
+            return true;
+        }
+        uint64_t pages = (fsz + 4095ULL) >> 12;
+        uint64_t buf = 0;
+        if (alloc_pages_internal(0, 2 /* EfiLoaderData */, pages, &buf) != XEFI_SUCCESS) {
+            c->ld_err = XEFI_OUT_OF_RESOURCES;
+            c->stage = 5;
+            uint64_t close_fn = *(const uint64_t *)(g_ram + c->ld_file + 0x10);
+            coro_invoke(ctx, c, close_fn, c->ld_file, 0, 0, 0, 0, 0);
+            *ret_out = 0;
+            return true;
+        }
+        c->ld_img_buf = buf;
+        c->ld_img_pages = pages;
+        *(uint64_t *)(g_ram + sc + 0x018) = fsz;
+        uint64_t read_fn = *(const uint64_t *)(g_ram + c->ld_file + 0x20);
+        c->stage = 4;
+        coro_invoke(ctx, c, read_fn, c->ld_file, sc + 0x018, buf, 0, 0, 0);
+        *ret_out = 0;
+        return true;
+    }
+    case 4: { /* file->Read done -> file->Close */
+        if (last_status != XEFI_SUCCESS) c->ld_err = last_status;
+        else c->ld_got_sz = *(const uint64_t *)(g_ram + sc + 0x018);
+        c->stage = 5;
+        uint64_t close_fn = *(const uint64_t *)(g_ram + c->ld_file + 0x10);
+        coro_invoke(ctx, c, close_fn, c->ld_file, 0, 0, 0, 0, 0);
+        *ret_out = 0;
+        return true;
+    }
+    case 5: { /* file->Close done -> root->Close */
+        c->stage = 6;
+        uint64_t close_fn = *(const uint64_t *)(g_ram + c->ld_root + 0x10);
+        coro_invoke(ctx, c, close_fn, c->ld_root, 0, 0, 0, 0, 0);
+        *ret_out = 0;
+        return true;
+    }
+    case 6: { /* root->Close done -> parse PE32+ and return! */
+        uint64_t final_st = c->ld_err;
+        if (final_st == XEFI_SUCCESS && c->ld_img_buf && c->ld_got_sz >= 0x100) {
+            uint64_t new_h = 0;
+            final_st = uefi_load_child_image(c->ld_parent_h, c->ld_dp_gpa, c->ld_img_buf, c->ld_got_sz, &new_h);
+            if (final_st == XEFI_SUCCESS && bm_span(c->ld_ih_gpa, 8, g_ram_size))
+                *(uint64_t *)(g_ram + c->ld_ih_gpa) = new_h;
+        }
+        if (c->ld_img_buf && c->ld_img_pages)
+            (void)optical_release(c->ld_img_buf, c->ld_img_pages);
+        *ret_out = coro_finish(ctx, final_st);
+        return true;
+    }
+    default:
+        *ret_out = coro_finish(ctx, XEFI_DEVICE_ERROR);
+        return true;
+    }
+}
+
+static bool uefi_load_image_from_guest_fs(EngineCtx *ctx, uint64_t parent_h, uint64_t dp_gpa,
+                                          uint64_t ih_gpa, uint64_t *ret_out) {
+    if (!dp_gpa || !bm_span(dp_gpa, 4, g_ram_size)) return false;
+    uint64_t req_sz = dp_size_bytes(dp_gpa);
+    uint64_t best_h = 0, best_len = 0, best_fs = 0;
+    for (int i = 0; i < g_proto_cnt; i++) {
+        if (!guid_eq(&g_protos[i].guid, &G_SIMPLE_FS)) continue;
+        uint64_t hdp = find_proto(g_protos[i].handle, &G_DEVICE_PATH);
+        if (!hdp) continue;
+        uint64_t hsz = dp_size_bytes(hdp);
+        if (hsz < 4 || hsz > req_sz) continue;
+        uint64_t pre = hsz - 4ULL;
+        if (pre >= best_len && (!pre || memcmp(g_ram + dp_gpa, g_ram + hdp, (size_t)pre) == 0)) {
+            best_len = pre;
+            best_h = g_protos[i].handle;
+            best_fs = g_protos[i].iface;
+        }
+    }
+    /* Fallback: relative FilePath DP without device prefix -> try parent's DeviceHandle */
+    if (!best_h && parent_h) {
+        uint64_t pli = find_proto(parent_h, &G_LOADED_IMAGE);
+        if (pli && bm_span(pli, 0x60, g_ram_size)) {
+            uint64_t pdev = *(const uint64_t *)(g_ram + pli + 0x18);
+            uint64_t pfs = pdev ? find_proto(pdev, &G_SIMPLE_FS) : 0;
+            if (pfs && pdev != H_FS) {
+                best_h = pdev;
+                best_fs = pfs;
+                best_len = 0;
+            }
+        }
+    }
+    if (!best_h || best_h == H_FS || dyn_fs_find_by_handle(best_h) >= 0 ||
+        !best_fs || best_fs == g_fs_gpa || !bm_span(best_fs, 16, g_ram_size))
+        return false;
+
+    uint16_t path_u16[512];
+    if (extract_u16_filepath_from_dp(dp_gpa, best_len, path_u16, 512) == 0)
+        return false;
+    uint64_t scratch = uefi_pool_alloc(4096);
+    if (!scratch) { *ret_out = XEFI_OUT_OF_RESOURCES; return false; }
+    memcpy(g_ram + scratch + 0x020, &G_FILE_INFO, 16);
+    memcpy(g_ram + scratch + 0x040, path_u16, sizeof(path_u16));
+
+    UefiCoro *c = coro_push(ctx, CORO_LOAD_IMG_FS);
+    if (!c) { *ret_out = XEFI_OUT_OF_RESOURCES; return false; }
+    c->ld_parent_h = parent_h;
+    c->ld_dp_gpa = dp_gpa;
+    c->ld_ih_gpa = ih_gpa;
+    c->ld_fs_gpa = best_fs;
+    c->ld_scratch = scratch;
+    load_img_fs_step(ctx, c, 0, false, ret_out);
+    return true;
+}
+
+static bool dispatch_coro_ret(EngineCtx *ctx, uint64_t status, uint64_t *ret_out) {
+    if (g_coro_depth <= 0) return false;
+    UefiCoro *c = &g_coros[g_coro_depth - 1];
+    switch (c->kind) {
+    case CORO_CONNECT:     return connect_step(ctx, c, status, true, ret_out);
+    case CORO_DISCONNECT:  return disconnect_step(ctx, c, status, true, ret_out);
+    case CORO_DISK_IO:     return disk_io_step(ctx, c, status, true, ret_out);
+    case CORO_LOAD_IMG_FS: return load_img_fs_step(ctx, c, status, true, ret_out);
+    default:               *ret_out = coro_finish(ctx, XEFI_DEVICE_ERROR); return true;
+    }
 }
 
 static bool dispatch_edk2_svc(EngineCtx *ctx, uint32_t id, uint64_t a0, uint64_t a1,
@@ -1616,6 +2678,10 @@ static bool dispatch_edk2_svc(EngineCtx *ctx, uint32_t id, uint64_t a0, uint64_t
         g_image_exited = true;
         *ret_out = a0;
         return true;
+
+    /* ---- Host-to-Guest Coroutine `ret` Trampoline ---- */
+    case SVC_CORO_RET:
+        return dispatch_coro_ret(ctx, a0, ret_out);
 
     default:
         return false;

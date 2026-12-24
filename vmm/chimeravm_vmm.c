@@ -157,6 +157,8 @@ static char g_disk_arg_saved[128];
 static volatile uint32_t g_ap_started[CHIMERA_MAX_VCPUS];
 static volatile uint32_t g_vcpu_th_ready[CHIMERA_MAX_VCPUS];
 static volatile uint32_t g_ap_sipi_pending[CHIMERA_MAX_VCPUS];
+static volatile uint32_t g_ap_reset_req[CHIMERA_MAX_VCPUS];
+static pthread_mutex_t g_ap_ctl_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile uint32_t g_ap_sipi_vec[CHIMERA_MAX_VCPUS];
 static pthread_t g_vcpu_th[CHIMERA_MAX_VCPUS];
 static pthread_rwlock_t g_tr_lock = PTHREAD_RWLOCK_INITIALIZER;
@@ -585,7 +587,7 @@ bool bm_hda_guest_parked(void) {
 static void park_self(int cpu) {
     pthread_mutex_lock(&g_park_lock);
     if (g_park_req && cpu != g_park_owner) {
-        while (g_park_req && !g_done) {
+        while (g_park_req && !g_done && (!cpu || !__atomic_load_n(&g_ap_reset_req[cpu], __ATOMIC_ACQUIRE))) {
             uint64_t ep = __atomic_load_n(&g_park_epoch, __ATOMIC_ACQUIRE);
             if (g_park_ack[cpu] != ep) {
                 g_park_ack[cpu] = ep;
@@ -820,25 +822,70 @@ static int vcpu_pthread_create(pthread_t *th, int cpu) {
     return err;
 }
 
+static void reset_ap(int k) {
+    if (k <= 0 || k >= g_ncpus) return;
+    pthread_mutex_lock(&g_ap_ctl_lock);
+    if (g_done || g_s3_sleeping) {
+        pthread_mutex_unlock(&g_ap_ctl_lock);
+        return;
+    }
+    bool had_th = __atomic_load_n(&g_vcpu_th_ready[k], __ATOMIC_ACQUIRE) != 0;
+    bool had_sipi = __atomic_load_n(&g_ap_sipi_pending[k], __ATOMIC_ACQUIRE) != 0;
+    if (!had_th && !had_sipi) {
+        pthread_mutex_unlock(&g_ap_ctl_lock);
+        return; /* initial cold INIT before first SIPI */
+    }
+    uint32_t bit = 1U << (uint32_t)k;
+    __atomic_store_n(&g_ap_reset_req[k], 1U, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctx_for_cpu(k)->stop_requested, 1U, __ATOMIC_RELEASE);
+    if (hlt)
+        __atomic_fetch_or(&hlt->force_el0_mask, bit, __ATOMIC_RELEASE);
+    kernel_kick(bit);
+    linux_wake_cpu(k);
+    pthread_mutex_lock(&g_park_lock);
+    pthread_cond_broadcast(&g_park_cv);
+    pthread_mutex_unlock(&g_park_lock);
+    if (had_th) {
+        pthread_kill(g_vcpu_th[k], SIGUSR1);
+        pthread_join(g_vcpu_th[k], NULL);
+        __atomic_store_n(&g_vcpu_th_ready[k], 0U, __ATOMIC_RELEASE);
+    }
+    if (hlt)
+        __atomic_fetch_and(&hlt->force_el0_mask, ~bit, __ATOMIC_RELEASE);
+    if (g_irq_fast)
+        __atomic_fetch_and(&g_irq_fast->need_el0_mask, ~bit, __ATOMIC_RELEASE);
+    memset(g_priv + OFF_MON_CPU + (size_t)k * CTX_SLOT, 0, CTX_SLOT);
+    memset(g_priv + OFF_FEX_L1 + (size_t)k * FEX_L1_BYTES, 0, FEX_L1_BYTES);
+    *ctx_for_cpu(k) = initial_cpu[k];
+    uint32_t cid = (uint32_t)k;
+    if (ioctl(g_dev_fd, CHIMERA_IOC_RESET_CPU, &cid) != 0)
+        fprintf(stderr, "[SMP] INIT reset AP%d ioctl failed: %s\n", k, strerror(errno));
+    __atomic_store_n(&g_ap_reset_req[k], 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ap_sipi_pending[k], 0U, __ATOMIC_RELEASE);
+    fprintf(stderr, "[SMP] INIT reset AP%d -> WAIT_FOR_SIPI\n", k);
+    pthread_mutex_unlock(&g_ap_ctl_lock);
+}
+
 static void wake_ap(int k, uint32_t vec) {
     if (k <= 0 || k >= g_ncpus) return;
-    pthread_mutex_lock(&g_park_lock);
-    if (g_s3_sleeping) {
-        pthread_mutex_unlock(&g_park_lock);
+    pthread_mutex_lock(&g_ap_ctl_lock);
+    if (g_done || g_s3_sleeping) {
+        pthread_mutex_unlock(&g_ap_ctl_lock);
         return;
     }
     if (__atomic_load_n(&g_ap_sipi_pending[k], __ATOMIC_ACQUIRE)) {
-        pthread_mutex_unlock(&g_park_lock);
+        pthread_mutex_unlock(&g_ap_ctl_lock);
         linux_wake_cpu(k);
         return; /* ignore duplicate SIPI in INIT-SIPI-SIPI */
     }
-    fprintf(stderr, "[SMP] SIPI k=%d vec=0x%x\n", k, vec);
-    g_ap_sipi_vec[k] = vec;
-    __atomic_store_n(&g_ap_sipi_pending[k], 1U, __ATOMIC_RELEASE);
-    linux_wake_cpu(k);
-    /* Reap a previous failed trampoline before retrying its SIPI. */
+    /* Reap a previous failed trampoline outside g_park_lock before retrying SIPI. */
     if (__atomic_exchange_n(&g_vcpu_th_ready[k], 0U, __ATOMIC_ACQ_REL))
         pthread_join(g_vcpu_th[k], NULL);
+    fprintf(stderr, "[SMP] SIPI k=%d vec=0x%x\n", k, vec);
+    g_ap_sipi_vec[k] = vec;
+    __atomic_store_n(&g_ap_reset_req[k], 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ap_sipi_pending[k], 1U, __ATOMIC_RELEASE);
+    linux_wake_cpu(k);
     int err = vcpu_pthread_create(&g_vcpu_th[k], k);
     if (!err) {
         __atomic_store_n(&g_vcpu_th_ready[k], 1U, __ATOMIC_RELEASE);
@@ -846,13 +893,23 @@ static void wake_ap(int k, uint32_t vec) {
         __atomic_store_n(&g_ap_sipi_pending[k], 0U, __ATOMIC_RELEASE);
         fprintf(stderr, "[SMP] AP%d pthread_create failed: %s\n", k, strerror(err));
     }
-    pthread_mutex_unlock(&g_park_lock);
+    pthread_mutex_unlock(&g_ap_ctl_lock);
 }
 
 static void handle_apic_icr(EngineCtx *c, int self_cpu, uint64_t icr) {
     uint32_t hi = (uint32_t)(icr >> 32), lo = (uint32_t)icr;
     uint32_t dest = hi >> 24, mode = (lo >> 8) & 7U, sh = (lo >> 18) & 3U, vec = lo & 0xFFU;
-    if (mode == 5U) return; /* INIT */
+    if (mode == 5U) {
+        /* INIT IPI: ignore Level De-assert (trigger=1, level=0); assert/edge resets target AP(s) for CPU hotplug re-online */
+        uint32_t level = (lo >> 14) & 1U, trigger = (lo >> 15) & 1U;
+        if (trigger && !level) return;
+        if (sh == 3U) {
+            for (int j = 1; j < g_ncpus; j++) if (j != self_cpu) reset_ap(j);
+        } else if (sh == 0U && dest > 0 && dest < (uint32_t)g_ncpus && (int)dest != self_cpu) {
+            reset_ap((int)dest);
+        }
+        return;
+    }
     if (mode == 6U) {
         if (sh == 3U) { for (int j = 0; j < g_ncpus; j++) if (j != self_cpu) wake_ap(j, vec); }
         else if (sh == 0U && dest < (uint32_t)g_ncpus && (int)dest != self_cpu) wake_ap((int)dest, vec);
@@ -1678,6 +1735,7 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
         uint64_t seq = linux_wake_seq_cpu(cpu);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         if (wait_us && !g_done && !__atomic_load_n(&g_park_req, __ATOMIC_ACQUIRE) &&
+            (!cpu || !__atomic_load_n(&g_ap_reset_req[cpu], __ATOMIC_ACQUIRE)) &&
             !irr_any(c) && !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) &&
             (cpu != 0 || (!__atomic_load_n(&g_input_dirty, __ATOMIC_ACQUIRE) &&
                           !__atomic_load_n(&g_irq_dirty, __ATOMIC_SEQ_CST))))
@@ -1963,7 +2021,7 @@ static bool suspend_bsp(EngineCtx *c0) {
 }
 
 static bool resume_efi32(EngineCtx *ctx) {
-    if (!g_os_handoff || !bm_uefi_optical_boot() || g_bios_boot || !ctx->compat || ctx->cpl ||
+    if (!g_os_handoff || g_bios_boot || !ctx->compat || ctx->cpl ||
         ctx->req_a[0] != STOP_UNSUPPORTED || ctx->req_a[2] != 10 ||
         (ctx->req_a[3] & 0x80000001) != 1 || ctx->req_a[1] > UINT32_MAX ||
         ctx->gdtr_base > UINT32_MAX || ctx->cr3 > UINT32_MAX) return false;
@@ -2031,12 +2089,12 @@ static void *vcpu_thread(void *arg) {
     EngineCtx *c = ctx_for_cpu(cpu);
 
     if (cpu > 0) {
-        while (!g_done && !g_s3_sleeping) {
+        while (!g_done && !g_s3_sleeping && !__atomic_load_n(&g_ap_reset_req[cpu], __ATOMIC_ACQUIRE)) {
             uint64_t seq = linux_wake_seq_cpu(cpu);
             if (__atomic_load_n(&g_ap_sipi_pending[cpu], __ATOMIC_ACQUIRE)) break;
             linux_wait_idle_cpu_us_seq(cpu, 20000, seq);
         }
-        if (g_s3_sleeping) goto exited;
+        if (g_s3_sleeping || __atomic_load_n(&g_ap_reset_req[cpu], __ATOMIC_ACQUIRE)) goto exited;
         if (g_done) goto exited;
         c->xcr0 = 1;
         c->avx_active = 0;
@@ -2054,18 +2112,23 @@ static void *vcpu_thread(void *arg) {
             install_bios_cpu(c, state);
         } else {
             BmSipiState st;
-            if (!bm_sipi_emulate_trampoline(g_ram, g_ram_size, start_gpa, &st)) {
-                fprintf(stderr, "[SMP] AP%d SIPI trampoline failed gpa=0x%llx\n", cpu, (unsigned long long)start_gpa);
-                goto exited;
+            if (bm_sipi_emulate_trampoline(g_ram, g_ram_size, start_gpa, &st)) {
+                c->cr0 = st.cr0; c->cr3 = st.cr3; c->cr4 = st.cr4; c->efer = st.efer;
+                c->gdtr_base = st.gdtr_base; c->gdtr_limit = st.gdtr_limit;
+                c->idtr_base = st.idtr_base; c->idtr_limit = st.idtr_limit;
+                c->seg_sel[1] = st.cs ? st.cs : 0x08;
+                c->seg_sel[0] = c->seg_sel[2] = c->seg_sel[3] = st.ds ? st.ds : 0x10;
+                c->cpl = 0; c->compat = 0;
+                for (int r = 0; r < 16; r++) c->x[r] = st.gpr[r];
+                c->x[4] = st.rsp; c->elr = st.rip; c->req_a[0] = st.rip; c->rflags_sys = 0x2ULL;
+            } else {
+                BmBiosCpu state;
+                if (!bm_csm_sipi(g_ram, g_ram_size, start_gpa, &state)) {
+                    fprintf(stderr, "[SMP] AP%d SIPI trampoline failed gpa=0x%llx\n", cpu, (unsigned long long)start_gpa);
+                    goto exited;
+                }
+                install_bios_cpu(c, state);
             }
-            c->cr0 = st.cr0; c->cr3 = st.cr3; c->cr4 = st.cr4; c->efer = st.efer;
-            c->gdtr_base = st.gdtr_base; c->gdtr_limit = st.gdtr_limit;
-            c->idtr_base = st.idtr_base; c->idtr_limit = st.idtr_limit;
-            c->seg_sel[1] = st.cs ? st.cs : 0x08;
-            c->seg_sel[0] = c->seg_sel[2] = c->seg_sel[3] = st.ds ? st.ds : 0x10;
-            c->cpl = 0; c->compat = 0;
-            for (int r = 0; r < 16; r++) c->x[r] = st.gpr[r];
-            c->x[4] = st.rsp; c->elr = st.rip; c->req_a[0] = st.rip; c->rflags_sys = 0x2ULL;
         }
         fprintf(stderr, "[SMP] AP%d SIPI->LM cr3=0x%llx rip=0x%llx\n",
                 cpu, (unsigned long long)c->cr3, (unsigned long long)c->elr);
@@ -2081,7 +2144,7 @@ static void *vcpu_thread(void *arg) {
     memset(&run, 0, sizeof(run));
     run.cpu_id = (uint32_t)cpu;
     if (!cpu) stats_start();
-    while (!g_done && (!cpu || !g_s3_sleeping)) {
+    while (!g_done && (!cpu || (!g_s3_sleeping && !__atomic_load_n(&g_ap_reset_req[cpu], __ATOMIC_ACQUIRE)))) {
         if (ioctl(g_dev_fd, CHIMERA_IOC_RUN, &run) != 0) {
             if (errno == EINTR) continue;
             char detail[192];
@@ -2092,6 +2155,7 @@ static void *vcpu_thread(void *arg) {
             wake_everyone();
             break;
         }
+        if (cpu && __atomic_load_n(&g_ap_reset_req[cpu], __ATOMIC_ACQUIRE)) break;
         if (!cpu && run.exit_code == HC_STOP && resume_efi32(c)) continue;
         handle_hostcall(cpu, c, run.exit_code);
         if (!cpu && s3_requested) {

@@ -1707,6 +1707,10 @@ static int preload_esp_part(const char *part_path, const char *prefix, size_t ma
     preload_dir_rec_prefixed("/tmp/esp", "EFI", prefix, cur, end, max_bytes, files, max_files, cnt, &bytes);
     if (*cnt == before)
         preload_dir_rec_prefixed("/tmp/esp", "efi", prefix, cur, end, max_bytes, files, max_files, cnt, &bytes);
+    int before_vtoy = *cnt;
+    preload_dir_rec_prefixed("/tmp/esp", "ventoy", prefix, cur, end, max_bytes, files, max_files, cnt, &bytes);
+    if (*cnt == before_vtoy)
+        preload_dir_rec_prefixed("/tmp/esp", "VENTOY", prefix, cur, end, max_bytes, files, max_files, cnt, &bytes);
     umount("/tmp/esp");
     int added = *cnt - before;
     fprintf(stderr, "[ESP] preloaded %d files (%zu KiB) from %s (prefix='%s')\n",
@@ -1734,7 +1738,7 @@ bool linux_disk_preload_esp(uint8_t *stage, uint8_t *stage_end, BmRamFile *files
         if (!g_extra_disks[i].esp_part[0]) continue;
         char prefix[24];
         snprintf(prefix, sizeof(prefix), "disk%d/", i);
-        int added = preload_esp_part(g_extra_disks[i].esp_part, prefix, 16ULL << 20,
+        int added = preload_esp_part(g_extra_disks[i].esp_part, prefix, 24ULL << 20,
                                      &cur, stage_end, files, max_files, &cnt);
         if (added > 0) g_extra_disks[i].has_efi = true;
     }

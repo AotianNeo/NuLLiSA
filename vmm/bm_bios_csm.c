@@ -11,6 +11,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <setjmp.h>
+#include <pthread.h>
 typedef uint32_t U;
 typedef uint64_t Q;
 typedef uint8_t B;
@@ -1932,7 +1933,8 @@ int bm_bios_csm_run(B *r, Q bytes, U *video_fb, U width, U height, int dl, BmBio
 }
 
 // Resume without BIOS POST, IVT installation, media probing or VGA writes.
-static int real_to_long(B *r, Q bytes, U vector, BmBiosCpu *result, bool ap) {
+static pthread_mutex_t csm_real_lock = PTHREAD_MUTEX_INITIALIZER;
+static int real_to_long_locked(B *r, Q bytes, U vector, BmBiosCpu *result, bool ap) {
     if (!r || !result || !vector || vector >= 0x100000 || vector >= bytes) return 0;
     ram = r;
     size = bytes;
@@ -1961,6 +1963,13 @@ static int real_to_long(B *r, Q bytes, U vector, BmBiosCpu *result, bool ap) {
     }
     fprintf(stderr, "[%s] transition fault %04x:%x opcode=%x\n", ap ? "SMP" : "ACPI-S3", c.s[1].sel, start, z.opcode);
     return BIOS_RETURN_TO_PICKER;
+}
+
+static int real_to_long(B *r, Q bytes, U vector, BmBiosCpu *result, bool ap) {
+    pthread_mutex_lock(&csm_real_lock);
+    int rc = real_to_long_locked(r, bytes, vector, result, ap);
+    pthread_mutex_unlock(&csm_real_lock);
+    return rc;
 }
 
 int bm_bios_csm_wake_s3(B *r, Q bytes, U vector, BmBiosCpu *result) {

@@ -167,6 +167,14 @@ static void boot_list(uint32_t part, const uint8_t *guid, bool gpt) {
     for (int i = 0; i < g_file_count; i++) {
         const char *s = g_files[i].path;
         if (!strcmp(s, "cdrom/efi/boot/grubx64.efi")) continue; /* shim companion */
+        {
+            const char *rel = s;
+            if (!strncmp(rel, "disk", 4) && rel[4] >= '0' && rel[4] <= '9' && rel[5] == '/')
+                rel += 6;
+            else if (!strncmp(rel, "cdrom/", 6))
+                rel += 6;
+            if (!strncmp(rel, "ventoy/", 7)) continue; /* Ventoy internal helper/driver EFI */
+        }
         int len = strlen(s);
         if (len < 5 || strcmp(s + len - 4, ".efi"))
             continue;
