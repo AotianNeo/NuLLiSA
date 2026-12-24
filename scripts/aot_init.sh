@@ -19,23 +19,63 @@ esp_find() {
 esp_drop() {
     umount "$esp" || { echo '[AOT] unmount failed, refusing handoff'; reboot -f; exit 1; }
 }
+aot_budget() {
+    mb=${CHIMERA_AOT_MAX_MB:-64}
+    case "$mb" in
+        [1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-6]) ;;
+        *) mb=64 ;;
+    esac
+}
+aot_stamp() {
+    # Fast-path: use build-baked stamp for /bin/chimeravm-vmm without fork+exec.
+    if [ "$1" = "/bin/chimeravm-vmm" ] && [ -r /etc/aot_stamp ]; then
+        IFS= read -r stamp < /etc/aot_stamp || stamp=
+        case "$stamp" in
+            0x????????????????)
+                case "${stamp#0x}" in *[!0-9a-fA-F]*) ;; *) return 0 ;; esac ;;
+        esac
+    fi
+    # Older appliances lack the query. Retain their conservative binary hash.
+    stamp=$("$1" --print-aot-stamp 2>/dev/null) || stamp=
+    case "$stamp" in
+        0x????????????????)
+            case "${stamp#0x}" in *[!0-9a-fA-F]*) ;; *) return 0 ;; esac ;;
+    esac
+    digest=$(sha256sum "$1") || return 1
+    stamp=0x$(printf '%s' "$digest" | cut -c1-16)
+}
 aot_start() {
     [ "$CHIMERA_AOT" != 0 ] || return 0
-    mb=${CHIMERA_AOT_MAX_MB:-32}
-    case "$mb" in [1-9]|[1-3][0-9]|4[0-8]) ;; *) mb=32 ;; esac
+    aot_budget
     mkdir -p "$esp"
     mount -t tmpfs -o size=$((mb*2+16))m tmpfs /tmp || return 0
+    aot_stamp /bin/chimeravm-vmm || return 0
     export LC_HVDBT_AOT_CACHE="$cache" LC_HVDBT_AOT_MAX_MB="$mb"
-    export LC_HVDBT_AOT_BUILD_STAMP=0x$(sha256sum /bin/chimeravm-vmm | cut -c1-16)
-    esp_find || { echo '[AOT] no appliance ESP, volatile only'; return 0; }
-    persist=1
-    df -k "$esp"
-    if [ -s "$dest" ] && [ "$(stat -c%s "$dest")" -le $((mb*1048576)) ]; then
-        cp "$dest" "$cache" && echo "[AOT] staged $(stat -c%s "$cache") bytes from $dev"
-    fi
-    esp_drop
+    export LC_HVDBT_AOT_BUILD_STAMP="$stamp"
+    export CHIMERA_AOT_STAGE_DONE="/tmp/.aot_stage_done"
+    rm -f /tmp/.aot_stage_done /tmp/.aot_persist
+    # Stage AOT cache asynchronously so Boot Picker renders immediately;
+    # VMM waits for /tmp/.aot_stage_done before tr_init() or AHCI passthrough.
+    (
+        if esp_find; then
+            echo 1 > /tmp/.aot_persist
+            if [ -s "$dest" ] && [ "$(stat -c%s "$dest")" -le $((mb*1048576)) ]; then
+                cp "$dest" "$cache" && echo "[AOT] staged $(stat -c%s "$cache") bytes from $dev"
+            fi
+            esp_drop
+        else
+            echo '[AOT] no appliance ESP, volatile only'
+        fi
+        : > /tmp/.aot_stage_done
+    ) &
 }
 aot_save_esp() {
+    local w=0
+    while [ -n "${CHIMERA_AOT_STAGE_DONE:-}" ] && [ ! -e "$CHIMERA_AOT_STAGE_DONE" ] && [ "$w" -lt 100 ]; do
+        usleep 50000
+        w=$((w+1))
+    done
+    [ -f /tmp/.aot_persist ] && persist=1
     [ "$persist" = 1 ] || { echo "[AOT] persist=${persist:-unset}"; return 1; }
     [ -s "$cache" ] || { echo "[AOT] missing or empty $cache"; return 1; }
     n=0

@@ -1,14 +1,21 @@
 #pragma once
 #ifdef __KERNEL__
+#include <linux/atomic.h>
 #include <linux/types.h>
+#define BM_LOAD_ACQ(p)     smp_load_acquire(p)
+#define BM_STORE_REL(p, v) smp_store_release((p), (v))
+#define BM_INC_RELAXED(p)  atomic64_inc((atomic64_t *)(p))
 #else
 #include <stdbool.h>
 #include <stdint.h>
+#define BM_LOAD_ACQ(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define BM_STORE_REL(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define BM_INC_RELAXED(p)  __atomic_fetch_add((p), 1, __ATOMIC_RELAXED)
 #endif
 
-// Shared by the standalone monitor and the userspace device. The whole
-// slot belongs to one vCPU, across the EL1/hostcall boundary. Only the
-// unpaired hardware index and the config enable word are cross-CPU.
+// Shared by the standalone monitor, kernel and userspace. Each slot
+// belongs to one vCPU across the EL1/hostcall boundary. The unpaired
+// index, device state and port snapshots are shared across CPUs.
 #define BM_SELECTOR_OFF 0x83c00ULL
 #define BM_SELECTOR_PORT 0xd000U
 #define BM_SELECTOR_MAGIC 0x53474958U
@@ -21,15 +28,57 @@ typedef struct {
     uint32_t guest_id, caps, caps2, gb_kb, fifo_size, fifo_regs;
     uint64_t active;
     uint32_t cb_mode, fifo_command, sync_pending, writes_in_flight;
-    uint32_t cmd_hi;
+    uint32_t cmd_hi, prepend_hi; // use existing tail padding, preserve slot offsets
 } BmSvgaState;
 
 typedef struct {
     uint32_t enabled, global;
     BmSvgaState state;
     struct { uint32_t index, pending; uint64_t fast_writes, reads, acks, busy, bar_reads; } slot[BM_SELECTOR_CPUS];
+    uint64_t uhci_snapshot, uhci_reads, mask_skips;
 } BmSvgaSelector;
 _Static_assert(BM_SELECTOR_OFF + sizeof(BmSvgaSelector) <= 0x84000ULL, "selector overlaps fast tables");
+
+// Keep the original monitor ABI. A VMM built with an older monitor
+// can still use these helpers in the kernel hostcall fallback.
+_Static_assert(__builtin_offsetof(BmSvgaSelector, slot) == 88, "monitor slot ABI");
+
+// One release store publishes PCI decode, FRNUM and USBSTS together.
+// Decode only the default BAR (below all allowed SVGA relocations).
+#define BM_UHCI_FAST_BASE 0xc040U
+#define BM_UHCI_FAST_TAG 0x5548434900000000ULL
+static inline bool bm_uhci_fast_read(BmSvgaSelector *s, uint32_t port, uint64_t size,
+                                     uint64_t *result) {
+    uint32_t off = port - BM_UHCI_FAST_BASE;
+    if ((off != 2 && off != 6) || (size != 1 && size != 2)) return false;
+    uint64_t snap = BM_LOAD_ACQ(&s->uhci_snapshot);
+    if ((snap & 0xffffffff00000000ULL) != BM_UHCI_FAST_TAG) return false;
+    *result = (snap >> (off == 2 ? 0 : 16)) & (size == 1 ? 255U : 65535U);
+    BM_INC_RELAXED(&s->uhci_reads);
+    return true;
+}
+
+// Called only after validating port, width, cpu and selector enable.
+// A changed mask must reach the VMM for wakeups and physical masking.
+// LOW doorbells always fall through with the pending index intact.
+static inline bool bm_svga_shadow_write(BmSvgaSelector *s, unsigned cpu,
+                                        uint32_t idx, uint32_t value) {
+    BmSvgaState *d = &s->state;
+    switch (idx) {
+    case 33:
+        if (BM_LOAD_ACQ(&d->writes_in_flight) ||
+            BM_LOAD_ACQ(&d->mask) != value) return false;
+        BM_INC_RELAXED(&s->mask_skips);
+        break;
+    case 49: BM_STORE_REL(&d->cmd_hi, value); break;
+    case 54: BM_STORE_REL(&d->prepend_hi, value); break;
+    case 22: case 76: break; // read-only, also ignored by the device
+    default: return false;
+    }
+    s->slot[cpu].pending = 0;
+    BM_INC_RELAXED(&s->slot[cpu].fast_writes);
+    return true;
+}
 
 #ifndef __KERNEL__
 static inline void bm_selector_set(BmSvgaSelector *s, unsigned cpu, uint32_t index) {
@@ -86,11 +135,9 @@ static inline bool bm_selector_io(BmSvgaSelector *s, unsigned cpu, unsigned off,
     if (off != 1 && off != 8) return false;
     BmSvgaState *d = &s->state;
     uint32_t idx = off == 8 ? 82 : bm_selector_get(s, cpu, false);
-    if (idx == 49) {
-        // CMD_HI is a virtual latch. Only CMD_LO submits work and
-        // translates the guest command buffer address for hardware.
-        if (write) __atomic_store_n(&d->cmd_hi, *v, __ATOMIC_RELEASE);
-        else *v = __atomic_load_n(&d->cmd_hi, __ATOMIC_ACQUIRE);
+    if (write && bm_svga_shadow_write(s, cpu, idx, *v)) return true;
+    if (idx == 49 || idx == 54) {
+        *v = __atomic_load_n(idx == 49 ? &d->cmd_hi : &d->prepend_hi, __ATOMIC_ACQUIRE);
     } else if (idx == 82) {
         if (!__atomic_load_n(&d->forwarding, __ATOMIC_ACQUIRE) ||
             !bm_irq_try(d)) return false;

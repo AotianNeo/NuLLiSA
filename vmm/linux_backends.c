@@ -924,7 +924,7 @@ static bool try_open_cdrom_dev(const char *path) {
     }
     int st = ioctl(fd, CDROM_DRIVE_STATUS, CDSL_CURRENT);
     for (int retry = 0; st == CDS_DRIVE_NOT_READY && retry < 3; retry++) {
-        usleep(100000);
+        usleep(20000);
         st = ioctl(fd, CDROM_DRIVE_STATUS, CDSL_CURRENT);
     }
     if (st == CDS_NO_DISC || st == CDS_TRAY_OPEN) {

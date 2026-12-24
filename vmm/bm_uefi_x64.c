@@ -23,6 +23,8 @@
 #ifdef __linux__
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <sys/wait.h>
 #include "bm_svga3_pt.h"
 #include <linux/fb.h>
 #include <linux/fs.h>
@@ -297,25 +299,70 @@ static bool edk2_shell_load_cached(void) {
     const char *path = getenv("NULLISA_SHELL_EFI");
     if (!path || !path[0]) path = NULLISA_EDK2_SHELL_PATH;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < 0x100 || st.st_size > (8L << 20)) {
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) != 0 || st.st_size < 0x100 || st.st_size > (8L << 20)) {
+            close(fd);
+            return false;
+        }
+        uint8_t *buf = (uint8_t *)malloc((size_t)st.st_size);
+        if (!buf) { close(fd); return false; }
+        size_t got = 0;
+        while (got < (size_t)st.st_size) {
+            ssize_t r = read(fd, buf + got, (size_t)st.st_size - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
         close(fd);
-        return false;
+        if (got != (size_t)st.st_size) { free(buf); return false; }
+        g_edk2_shell_buf = buf;
+        g_edk2_shell_sz  = got;
+        fprintf(stderr, "[UEFI-SHELL] loaded full EDK2 shellx64.efi (%zu KiB) from %s\n", got >> 10, path);
+        return true;
     }
-    uint8_t *buf = (uint8_t *)malloc((size_t)st.st_size);
-    if (!buf) { close(fd); return false; }
-    size_t got = 0;
-    while (got < (size_t)st.st_size) {
-        ssize_t r = read(fd, buf + got, (size_t)st.st_size - got);
-        if (r <= 0) break;
+    /* Lazy-decompress gzip-compressed shell image on demand. */
+    char gz[PATH_MAX];
+    int gn = snprintf(gz, sizeof(gz), "%s.gz", path);
+    if (gn <= 0 || (size_t)gn >= sizeof(gz) || access(gz, R_OK) != 0)
+        return false;
+    int pfd[2];
+    if (pipe(pfd) != 0) return false;
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); return false; }
+    if (pid == 0) {
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[0]); close(pfd[1]);
+        execl("/bin/busybox", "busybox", "zcat", gz, (char *)NULL);
+        execlp("gzip", "gzip", "-dc", gz, (char *)NULL);
+        _exit(127);
+    }
+    close(pfd[1]);
+    size_t cap = 2ULL << 20, got = 0;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    bool ok = buf != NULL;
+    while (ok) {
+        if (got == cap) {
+            if (cap >= (8ULL << 20)) { ok = false; break; }
+            cap *= 2;
+            uint8_t *nb = (uint8_t *)realloc(buf, cap);
+            if (!nb) { ok = false; break; }
+            buf = nb;
+        }
+        ssize_t r = read(pfd[0], buf + got, cap - got);
+        if (r < 0) { if (errno == EINTR) continue; ok = false; break; }
+        if (r == 0) break;
         got += (size_t)r;
     }
-    close(fd);
-    if (got != (size_t)st.st_size) { free(buf); return false; }
+    close(pfd[0]);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (!ok || got < 0x100 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        free(buf);
+        return false;
+    }
     g_edk2_shell_buf = buf;
     g_edk2_shell_sz  = got;
-    fprintf(stderr, "[UEFI-SHELL] loaded full EDK2 shellx64.efi (%zu KiB) from %s\n", got >> 10, path);
+    fprintf(stderr, "[UEFI-SHELL] loaded full EDK2 shellx64.efi (%zu KiB) from %s\n", got >> 10, gz);
     return true;
 #else
     return false;
@@ -525,6 +572,8 @@ static bool pop_uefi_key(uint16_t *sc_out, uint16_t *un_out) {
 }
 
 #include "uefi_nvram.inc"
+static FirmwareMode picker_choice;
+FirmwareMode bm_picker_firmware(void) { return picker_choice; }
 #include "uefi_options.inc"
 #include "uefi_input.inc"
 
@@ -597,6 +646,18 @@ static void bmenu_mirror_fb(BootMenuCtx *m, uint32_t y0, uint32_t h) {
 
 static bool g_image_exited, returned;
 static uint64_t g_image_exit_status;
+static void (*g_prep_wait_fn)(void);
+static bool g_fw_tables_emitted;
+static void build_acpi20(void);
+void bm_uefi_x64_set_prep_wait(void (*fn)(void)) { g_prep_wait_fn = fn; }
+static void ensure_fw_tables_ready(void) {
+    if (g_prep_wait_fn) g_prep_wait_fn();
+    if (!g_fw_tables_emitted) {
+        emit_all_stubs();
+        build_acpi20();
+        g_fw_tables_emitted = true;
+    }
+}
 bool bm_uefi_x64_image_exited(uint64_t *status) {
     if (status)
         *status = g_image_exit_status;
@@ -770,7 +831,9 @@ static bool rescan(BootMenuCtx *m, bool force) {
     }
     m->sel=default_card;
     for (int i=0;i<card_count;i++)
-        if (old.drive==cards[i].drive && old.extra_disk==cards[i].extra_disk && !strcmp(old.path,cards[i].path)) m->sel=i;
+        if (old.firmware == cards[i].firmware && old.drive == cards[i].drive &&
+            old.extra_disk == cards[i].extra_disk && !strcmp(old.path, cards[i].path))
+            m->sel = i;
     m->last_card=-1;
     return true;
 }
@@ -870,6 +933,7 @@ static int run_uefi_boot_menu(bool force) {
                 bmenu_close_io(&m);
                 return SELECTION_EDK2_SHELL;
             }
+            ensure_fw_tables_ready();
             int result = run_uefi_shell(&m);
             if (result == SHELL_RET_BOOT)
                 break;
@@ -887,6 +951,8 @@ static int run_uefi_boot_menu(bool force) {
                 continue;
             a = result;
         }
+        if ((a == BOOT_FIRMWARE || a == BOOT) && cards[m.sel].firmware != FW_NATIVE)
+            break;
         if (a == BOOT && (cards[m.sel].drive || cards[m.sel].file>=0))
             break;
         if (a == SET_DEFAULT && cards[m.sel].file>=0) {
@@ -1459,6 +1525,7 @@ bool bm_uefi_x64_init(uint8_t *guest_ram, uint64_t guest_ram_size,
                       const BmRamFile *files, int file_count,
                       uint8_t *raw_disk, uint64_t raw_disk_size,
                       uint64_t *entry_rip_out, uint64_t *img_handle_out, uint64_t *sys_table_out) {
+    picker_choice = FW_NATIVE;
     g_ram = guest_ram;
     g_ram_size = guest_ram_size;
     g_fb_gpa = fb_gpa;
@@ -1556,9 +1623,7 @@ bool bm_uefi_x64_init(uint8_t *guest_ram, uint64_t guest_ram_size,
             put_global(u"OsIndications", &zero, 8, 7);
     }
 
-    emit_all_stubs();
-    build_acpi20();
-
+    g_fw_tables_emitted = false;
     if (returned && !g_raw_disk) {
         linux_picker_poll(true);
         g_file_count = picker_files();
@@ -1571,6 +1636,11 @@ bool bm_uefi_x64_init(uint8_t *guest_ram, uint64_t guest_ram_size,
     if (!edk2_shell_boot && (selection < 0 || selection >= card_count)) return false;
     BootCard shell_card = {.id = -1, .file = -1, .label = "EDK2 UEFI Shell", .path = "\\EFI\\BOOT\\Shell.efi"};
     BootCard *chosen = edk2_shell_boot ? &shell_card : &cards[selection];
+    if (chosen->firmware != FW_NATIVE) {
+        picker_choice = chosen->firmware;
+        return true; /* VMM consumes this before using any EFI output */
+    }
+    if (g_prep_wait_fn) g_prep_wait_fn();
     if (!edk2_shell_boot) last_selection = selection;
     if (chosen->extra_disk > 0) {
         int ed_idx = chosen->extra_disk - 1;
@@ -1600,6 +1670,7 @@ bool bm_uefi_x64_init(uint8_t *guest_ram, uint64_t guest_ram_size,
         g_ebs_done = true;
         return true;
     }
+    ensure_fw_tables_ready();
     const uint8_t *pe_data = NULL;
     uint64_t pe_size = 0;
     const char *boot_win = chosen->path;

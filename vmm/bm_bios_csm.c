@@ -208,6 +208,9 @@ U bm_bios_cd_grub(B *dst, U cap) { return catalog(224, dst, cap, "GRUBX64 EFI");
 static B *ram;
 static U *fb, w, h;
 static Q size;
+static _Thread_local unsigned sipi_id;
+static _Thread_local bool (*sipi_abort)(unsigned);
+static _Thread_local bool sipi_halted;
 static BmBiosCpu c;
 static jmp_buf stop;
 static int drive, key, mods, mode, page, err;
@@ -237,6 +240,7 @@ static U start;
 #define ah(v) (A = (A & ~0xff00u) | (lo((U)(v)) << 8))
 static U mask(int n) { return n >= 4 ? ~0u : (1u << (8 * n)) - 1; }
 static void fail(void) { longjmp(stop, 1); }
+extern const uint8_t *bm_pflash_code_ptr(uint64_t gpa, size_t *len_out) __attribute__((weak));
 static void *phys(Q p, U n) {
     if (!a20)
         p &= ~(1ULL << 20);
@@ -247,9 +251,25 @@ static void *phys(Q p, U n) {
     fail();
     return NULL;
 }
+static const void *phys_r(Q p, U n) {
+    if (!a20)
+        p &= ~(1ULL << 20);
+    if (bm_span(p, n, size))
+        return ram + p;
+    if (p >= 0xfd000000 && p - 0xfd000000 <= 4ULL * w * h && n <= 4ULL * w * h - (p - 0xfd000000))
+        return (B *)fb + (p - 0xfd000000);
+    if (bm_pflash_code_ptr) {
+        size_t span = 0;
+        const uint8_t *rp = bm_pflash_code_ptr(p, &span);
+        if (rp && span >= n)
+            return rp;
+    }
+    fail();
+    return NULL;
+}
 static Q table(Q p, int n) {
     Q x = 0;
-    memcpy(&x, phys(p, n), n);
+    memcpy(&x, phys_r(p, n), n);
     if (!(x & 1))
         fail();
     return x;
@@ -280,7 +300,7 @@ static Q rd(U p, int n) {
         for (int i = 0; i < n; i++)
             v |= rd(p + i, 1) << (8 * i);
     } else
-        memcpy(&v, phys(translate(p), n), n);
+        memcpy(&v, phys_r(translate(p), n), n);
     return v;
 }
 static void wr(U p, Q x, int n) {
@@ -535,6 +555,20 @@ static void planar_frame(void) {
             for (int i = 0; i < 4; i++)
                 index |= ((vga.plane[i][offset] >> (7 - x % 8)) & 1) << i;
             dst[x] = rgb(vga.attr[index] & vga.mask);
+        }
+    }
+}
+
+void bm_text_scanout(const uint8_t *cells, uint32_t *dst, unsigned width, unsigned height) {
+    if (width < 640 || height < 400) return;
+    for (unsigned i = 0; i < 2000; ++i) {
+        unsigned ch = cells[2*i], color = cells[2*i+1];
+        for (unsigned y = 0; y < 16; ++y) {
+            unsigned bits = mono[ch >= 32 && ch <= 126 ? ch-32 : 0][y];
+            uint32_t *row = dst + ((height-400)/2 + i/80*16 + y)*width
+                                + (width-640)/2 + i%80*8;
+            for (unsigned x = 0; x < 8; ++x)
+                row[x] = colour((bits & (128u >> x)) ? color & 15 : color >> 4);
         }
     }
 }
@@ -987,7 +1021,7 @@ static void system_int(void) {
         p = c.s[0].base + word(I);
         {
             U src = rd(p + 18, 3) | (rd(p + 23, 1) << 24), dst = rd(p + 26, 3) | (rd(p + 31, 1) << 24);
-            memmove(phys(dst, 2 * word(C)), phys(src, 2 * word(C)), 2 * word(C));
+            memmove(phys(dst, 2 * word(C)), phys_r(src, 2 * word(C)), 2 * word(C));
             ah(0);
             return;
         }
@@ -1367,7 +1401,7 @@ static void step(void) {
     if (len > 15)
         len = 15;
     decoded = &cache[(pc ^ (pc >> 12) ^ ((U)wide << 11)) & 4095];
-    const B *code = phys(translate(pc), len);
+    const B *code = phys_r(translate(pc), len);
     if (!decoded->length || decoded->wide != wide || decoded->length > len ||
         memcmp(code, decoded->bytes, decoded->length)) {
         decoded->length = 0;
@@ -1375,7 +1409,7 @@ static void step(void) {
             if (len == 15)
                 fail();
             memcpy(buf, code, len);
-            memcpy(buf + len, phys(translate(pc + len), 15 - len), 15 - len);
+            memcpy(buf + len, phys_r(translate(pc + len), 15 - len), 15 - len);
             if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec[wide], buf, 15, &z, o)))
                 fail();
         } else {
@@ -1534,7 +1568,19 @@ static void step(void) {
             SET(v);
         break;
         K(INC) : K(DEC) : x = F & 1;
-        SET(mathop(X, 1, n, m == M(DEC), 0));
+        if (sipi_id && (z.attributes & ZYDIS_ATTRIB_HAS_LOCK)) {
+            if (n != 4 || o[0].type != ZYDIS_OPERAND_TYPE_MEMORY) fail();
+            U addr = ea(o[0], true);
+            if (addr & 3) fail();
+            Q pa = translate(addr);
+            if (!a20) pa &= ~(1ULL << 20);
+            if (!bm_span(pa, 4, size)) fail();
+            U old = __atomic_fetch_add((U *)(ram + pa), m == M(DEC) ? ~0U : 1U,
+                                       __ATOMIC_SEQ_CST);
+            (void)mathop(old, 1, n, m == M(DEC), 0);
+        } else {
+            SET(mathop(X, 1, n, m == M(DEC), 0));
+        }
         flag(1, x);
         break;
         K(NOT) : SET(~X);
@@ -1742,6 +1788,8 @@ static void step(void) {
         K(CPUID) : {
             U r[4];
             bm_pc_cpuid(A, C, r);
+            if (sipi_id && A == 1) r[1] = (r[1] & 0xffffffU) | (sipi_id << 24);
+            if (sipi_id && A == 0xb) r[3] = sipi_id;
             if (A == 1 && (r[2] & (1u << 26)) && (c.cr[4] & (1u << 18))) r[2] |= 1u << 27;
             if (A == 13 && !C && r[0]) xstate_cpuid(0, c.xcr0, r);
             A = r[0];
@@ -1769,7 +1817,9 @@ static void step(void) {
         break;
         K(FNSTSW) : SET(c.fsw);
         break;
-        K(HLT) : poll_io(true);
+        K(HLT) :
+        if (sipi_id && !(F & 512)) { sipi_halted = true; break; }
+        poll_io(true);
         usleep(1000);
         if (!(F & 512))
             c.ip = start;
@@ -1953,7 +2003,9 @@ static int real_to_long_locked(B *r, Q bytes, U vector, BmBiosCpu *result, bool 
     ZydisDecoderInit(dec + 1, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
     if (!setjmp(stop)) {
         for (U i = 0; i < 10000000; ++i) {
+            if (ap && sipi_abort && sipi_abort(sipi_id)) return BIOS_AP_CANCELLED;
             step();
+            if (ap && sipi_halted) { *result = c; return BIOS_AP_PARKED; }
             if ((c.cr[0] & 0x80000001) == 0x80000001 && (c.efer & 0x500) == 0x500 &&
                 (c.s[1].attr & 8192)) {
                 *result = c;
@@ -1961,7 +2013,9 @@ static int real_to_long_locked(B *r, Q bytes, U vector, BmBiosCpu *result, bool 
             }
         }
     }
-    fprintf(stderr, "[%s] transition fault %04x:%x opcode=%x\n", ap ? "SMP" : "ACPI-S3", c.s[1].sel, start, z.opcode);
+    fprintf(stderr, "[%s] transition fault %04x:%x opcode=%x gdt=%llx gl=%x cr0=%x\n",
+            ap ? "SMP" : "ACPI-S3", c.s[1].sel, start, z.opcode,
+            (unsigned long long)c.gdt, c.gl, c.cr[0]);
     return BIOS_RETURN_TO_PICKER;
 }
 
@@ -1975,8 +2029,15 @@ static int real_to_long(B *r, Q bytes, U vector, BmBiosCpu *result, bool ap) {
 int bm_bios_csm_wake_s3(B *r, Q bytes, U vector, BmBiosCpu *result) {
     return real_to_long(r, bytes, vector, result, false);
 }
-int bm_csm_sipi(B *r, Q bytes, U vector, BmBiosCpu *result) {
-    return real_to_long(r, bytes, vector, result, true);
+int bm_csm_sipi(B *r, Q bytes, U vector, BmBiosCpu *result,
+                unsigned id, bool (*cancel)(unsigned)) {
+    sipi_id = id;
+    sipi_abort = cancel;
+    sipi_halted = false;
+    int rc = real_to_long(r, bytes, vector, result, true);
+    sipi_id = 0;
+    sipi_abort = NULL;
+    return rc;
 }
 
 // Continue a flat protected-mode loader across CR0.PG=0 without BIOS POST.

@@ -98,7 +98,7 @@ static uint32_t prdt_read_from_buf(uint64_t ctbl, uint16_t prdtl, const uint8_t 
     return pos;
 }
 
-static uint32_t prdt_write_to_buf(uint64_t ctbl, uint16_t prdtl, uint8_t *dst, uint32_t total) {
+static __attribute__((unused)) uint32_t prdt_write_to_buf(uint64_t ctbl, uint16_t prdtl, uint8_t *dst, uint32_t total) {
     uint32_t pos = 0;
     for (uint16_t i = 0; i < prdtl && pos < total; i++) {
         uint64_t ent = ctbl + 0x80ULL + (uint64_t)i * 16ULL;
@@ -939,8 +939,9 @@ void bm_ahci_pci_write(uint32_t reg, int size, uint32_t val) {
 uint64_t bm_ahci_bar5_addr(void) { return (uint64_t)(__atomic_load_n(&g_bar5, __ATOMIC_ACQUIRE) & ~0x1FFFU); }
 
 bool bm_ahci_mmio_hit(uint64_t gpa) {
+    if (!(__atomic_load_n(&g_pci_cmd, __ATOMIC_ACQUIRE) & 2U)) return false;
     uint64_t base = bm_ahci_bar5_addr();
-    return base != 0 && gpa >= base && gpa < base + BM_AHCI_BAR5_SIZE;
+    return base && base < 0xffc00000ULL && gpa >= base && gpa < base + BM_AHCI_BAR5_SIZE;
 }
 
 uint64_t bm_ahci_mmio_read(uint64_t gpa, int size) {

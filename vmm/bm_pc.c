@@ -17,6 +17,7 @@
 #include "fb_console.h"
 #include "bm_lock.h"
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -35,6 +36,17 @@ static uint64_t g_feature_ctrl = 0x5ULL; /* locked */
 static uint64_t g_debugctl = 0;
 static uint64_t g_mcg_ctl = 0;
 static uint64_t g_spec_ctrl = 0;
+static bool g_arch_caps_enabled = true;
+/* Synthetic guest profile. IBRS_ALL describes enhanced IBRS semantics,
+ * not Spectre-v2 immunity. Leave RSBA and the unsupported TSX_CTRL clear. */
+static const uint64_t arch_caps =
+    (1ULL << 0) | /* RDCL_NO */
+    (1ULL << 1) | /* IBRS_ALL */
+    (1ULL << 3) | /* SKIP_L1DFL_VMENTRY */
+    (1ULL << 4) | /* SSB_NO */
+    (1ULL << 5) | /* MDS_NO */
+    (1ULL << 6) | /* IF_PSCHANGE_MC_NO */
+    (1ULL << 8);  /* TAA_NO */
 static uint64_t g_sysenter_cs = 0, g_sysenter_esp = 0, g_sysenter_eip = 0;
 static uint64_t g_mtrr_var[16];
 static uint64_t g_mtrr_fix[11];
@@ -51,12 +63,13 @@ void bm_pc_set_pci_addr(uint32_t val) {
 }
 
 /* 8259A PIC */
-static uint8_t slave_base = 0x70, slave_init;
+static uint8_t master_base = 8, master_init, slave_base = 0x70, slave_init;
+static bool firmware_pic;
 static uint8_t g_pic_imr[2] = {0xFF, 0xFF};
 static uint8_t g_elcr[2] = {0, 0};
 
 /* 8254 PIT */
-static uint16_t g_pit_reload[3] = {0, 0, 0};
+static uint32_t g_pit_reload[3];
 static uint16_t g_pit_latch[3] = {0, 0, 0};
 static uint8_t  g_pit_latched[3] = {0, 0, 0};
 static uint8_t  g_pit_rw_hi[3] = {0, 0, 0};
@@ -557,9 +570,15 @@ static void rtc_update_regc(void) {
 }
 
 void bm_pc_init(void) {
+    /* Sample once per reset before the CPUID and MSR tables are built. */
+    const char *caps = getenv("CHIMERA_ARCH_CAPS");
+    g_arch_caps_enabled = !caps || strcmp(caps, "0") != 0;
     power = (PowerEvents){.supply.online = 1};
     g_pm1_sts = g_pm1_en = 0;
     g_pm1_cnt = 1;
+    master_base = 8;
+    master_init = 0;
+    firmware_pic = false;
     slave_base = 0x70;
     slave_init = 0;
     g_pic_imr[0] = g_pic_imr[1] = 0xff;
@@ -586,7 +605,37 @@ void bm_pc_init(void) {
     g_rtc_offset_sec = 0;
     rtc_sync_cmos_shadow(g_cmos[0x0B], NULL);
     for (int i = 0; i < 24; i++) g_ioapic_redir[i] = 0x10000ULL; /* masked */
+    g_pat = 0x0007040600070406ULL;
+    memset(g_mtrr_fix, 0, sizeof g_mtrr_fix);
+    memset(g_mtrr_var, 0, sizeof g_mtrr_var);
     g_mtrr_def = 0x00000C06ULL;
+}
+
+void bm_pc_reset_phase(bool enabled) { firmware_pic = enabled; }
+
+static void fw_cmos_byte(unsigned reg, uint8_t value) {
+    g_cmos[reg] = value;
+    if (g_fast_io) g_fast_io->cmos_regs[reg] = value;
+}
+
+static void fw_cmos_word(unsigned reg, uint16_t value) {
+    fw_cmos_byte(reg, (uint8_t)value);
+    fw_cmos_byte(reg + 1, (uint8_t)(value >> 8));
+}
+
+// Match bm_piix4_fill_cmos while keeping the standalone PC model independent.
+void bm_pc_fw_cmos(uint64_t low, uint64_t high, uint32_t ncpu) {
+    uint64_t kb = low >> 10;
+    uint64_t ext_kb = kb > 1024 ? kb - 1024 : 0;
+    uint64_t above_16m = kb > 16384 ? (kb - 16384) >> 6 : 0;
+    uint16_t ext = ext_kb > UINT16_MAX ? UINT16_MAX : (uint16_t)ext_kb;
+    fw_cmos_word(0x15, kb < 640 ? (uint16_t)kb : 640);
+    fw_cmos_word(0x17, ext);
+    fw_cmos_word(0x30, ext);
+    fw_cmos_word(0x34, above_16m > UINT16_MAX ? UINT16_MAX : (uint16_t)above_16m);
+    fw_cmos_word(0x5b, (uint16_t)(high >> 16));
+    fw_cmos_byte(0x5d, (uint8_t)(high >> 32));
+    fw_cmos_byte(0x5f, ncpu > 256 ? 255 : (uint8_t)(ncpu ? ncpu - 1 : 0));
 }
 
 #include "../vendor_hh/CEngine/include/xstate.h"
@@ -646,7 +695,8 @@ void bm_pc_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]) {
             if (isa_extensions) out[1] |= (1u<<3)|(1u<<8); /* BMI1 and BMI2 */
             if (isa_extensions) out[1] |= 1u<<5;
             out[2] = 0;
-            out[3] = 0;
+            /* Do not advertise IBRS/IBPB, STIBP or SSBD control writes. */
+            if (g_arch_caps_enabled) out[3] = 1u << 29; /* ARCH_CAPABILITIES */
         }
         return;
     case 0xA:
@@ -737,7 +787,7 @@ static bool read_msr(uint32_t msr, uint64_t *val, bool probe) {
     case 0x8B:  *val = 0x000000EA00000000ULL; return true; /* ucode rev */
     case 0xCE:  *val = 0x0000080018000000ULL; return true; /* MSR_PLATFORM_INFO */
     case 0xFE:  *val = 0x0000000000000508ULL; return true; /* MTRRCAP: 8 var, fix, wc */
-    case 0x10A: *val = 0; return true; /* ARCH_CAPABILITIES */
+    case 0x10A: *val = g_arch_caps_enabled ? arch_caps : 0; return true;
     case 0x174: *val = g_sysenter_cs; return true;
     case 0x175: *val = g_sysenter_esp; return true;
     case 0x176: *val = g_sysenter_eip; return true;
@@ -797,6 +847,7 @@ static bool write_msr(uint32_t msr, uint64_t val) {
     case 0x48:  g_spec_ctrl = val; return true;
     case 0x49:  return true; /* PRED_CMD */
     case 0x8B:  return true;
+    case 0x10A: return true; /* ARCH_CAPABILITIES is read-only; ignore writes */
     case 0x174: g_sysenter_cs = val; return true;
     case 0x175: g_sysenter_esp = val; return true;
     case 0x176: g_sysenter_eip = val; return true;
@@ -1008,8 +1059,15 @@ void bm_pc_port_write(uint16_t port, int size, uint32_t val) {
     if (size == 1) val &= 0xFFU;
     else if (size == 2) val &= 0xFFFFU;
     if (bm_ide_enabled() && bm_ide_io(port,size,true,&val)) return;
-    if (bm_bios_vga_enabled()) {
-        if (bm_bios_vga_io(port,size,true,&val)) return;
+    if (firmware_pic && port == 0x20 && (val & 16)) { master_init = 3; return; }
+    if (firmware_pic && port == 0x21 && master_init) {
+        if (master_init == 3) master_base = val & 0xf8;
+        --master_init;
+        return;
+    }
+    bool bios_vga = bm_bios_vga_enabled();
+    if (bios_vga && bm_bios_vga_io(port,size,true,&val)) return;
+    if (firmware_pic || bios_vga) {
         if (port == 0xa0 && (val & 16)) slave_init = 3;
         if (port == 0xa1 && slave_init) {
             if (slave_init == 3) slave_base = val & 0xf8;
@@ -1040,8 +1098,9 @@ void bm_pc_port_write(uint16_t port, int size, uint32_t val) {
     }
     if (port >= 0x40 && port <= 0x42) {
         int ch = port - 0x40;
-        if (!g_pit_rw_hi[ch]) g_pit_reload[ch] = (uint16_t)((g_pit_reload[ch] & 0xFF00U) | (val & 0xFFU));
-        else g_pit_reload[ch] = (uint16_t)((g_pit_reload[ch] & 0x00FFU) | ((val & 0xFFU) << 8));
+        if (!g_pit_rw_hi[ch]) g_pit_reload[ch] = (g_pit_reload[ch] & 0xFF00U) | (val & 0xFFU);
+        else g_pit_reload[ch] = (g_pit_reload[ch] & 0x00FFU) | ((val & 0xFFU) << 8);
+        if (g_pit_rw_hi[ch] && !g_pit_reload[ch]) g_pit_reload[ch] = 65536;
         g_pit_rw_hi[ch] ^= 1;
         g_pit_start_tick[ch] = pit_ticks_now();
         return;
@@ -1459,6 +1518,15 @@ uint32_t bm_pc_poll_irq_devs(bool if_open, uint32_t dev_irq_mask, uint64_t *redi
             }
         }
     }
+    if (firmware_pic && (g_ioapic_redir[2] & 0x10000ULL) && !(g_pic_imr[0] & 1)) {
+        uint64_t tick = pit_ticks_now();
+        uint64_t reload = g_pit_reload[0] ? g_pit_reload[0] : 65536ULL;
+        if (tick - g_pit_last_irq_tick >= reload) {
+            g_pit_last_irq_tick = tick;
+            g_irq_inj_cnt++;
+            return master_base;
+        }
+    }
     if (g_pit_reload[0] != 0 && !(g_ioapic_redir[2] & 0x10000ULL)) {
         uint64_t pnow = pit_ticks_now();
         if (pnow - g_pit_last_irq_tick >= g_pit_reload[0]) {
@@ -1608,6 +1676,7 @@ void bm_pc_dump_stats(void) {
     fb_console_puts(" last_p="); fb_console_put_hex(g_last_port);
     fb_console_puts(" mmio="); fb_console_put_dec(g_mmio_reads); fb_console_putc('/'); fb_console_put_dec(g_mmio_writes);
     fb_console_puts(" last_m="); fb_console_put_hex(g_last_mmio);
+    fb_console_puts(" irq="); fb_console_put_dec(g_irq_inj_cnt);
     static const char hx[] = "0123456789abcdef";
     fb_console_puts(" rtc=");
     uint8_t rb[4];

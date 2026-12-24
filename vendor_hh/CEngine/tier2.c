@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "../include/translator.h"
 #include "tr_internal.h"
 
 extern void sse_mmx_cache_reset(void);
@@ -252,7 +253,6 @@ bool t2_kill_hist_cooled(u32 key, u64 head_rip) {
 
 static TrConfig t2_cfg;
 static EngineCtx *t2_ctx;
-static u32 *t2_cc_base;
 static bool t2_is_enabled;
 static bool t2_is_eager;
 static bool t2_log_enabled;
@@ -321,8 +321,8 @@ static inline u64 t2_now_ms(void) {
     return (u64)((__uint128_t)t * t2_tb.numer / ((u64)t2_tb.denom * 1000000ULL));
 }
 
-static inline u8 *t2_ram_at(u64 gpa) {
-    return t2_cfg.ram + (t2_cfg.ram_below_4g && gpa >= (1ULL << 32) ? gpa - (1ULL << 32) + t2_cfg.ram_below_4g : gpa);
+static inline const u8 *t2_ram_at(u64 gpa) {
+    return tr_code_at(gpa);
 }
 
 static inline u32 t2_bucket_of(u32 part, u32 p0_slot) {
@@ -6095,7 +6095,7 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
     pthread_mutex_lock(&t2_meta_lock);
     t2_cfg = *cfg;
     t2_ctx = ctx;
-    t2_cc_base = cc_base_p;
+    (void)cc_base_p;
     if (t2_ctx)
         __atomic_store_n(&t2_ctx->t2_sample_pad, t2_old_promo ? 255U : 0U, __ATOMIC_RELEASE);
     memset(t2_sample_tail, 0, sizeof t2_sample_tail);

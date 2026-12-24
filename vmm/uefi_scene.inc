@@ -178,7 +178,10 @@ static void scene(BootMenuCtx *m, int seconds) {
                                   : 0x37404f);
         box(m, x - 79, 215, 158, 186, 17, m->hover == i ? 0x313b4d : 0x232936);
         volume(m, x, 292, &cards[i]);
-        if (cards[i].drive) {
+        if (cards[i].firmware != FW_NATIVE) {
+            text_at(m, x, 378, cards[i].firmware == FW_OVMF ? "O  /  UEFI" : "B  /  BIOS",
+                    14, 150, 0xf7b955);
+        } else if (cards[i].drive) {
             box(m,x-24,306,48,20,5,0xf7b955);
             text_at(m,x,316,"BIOS",14,46,0x232936);
             text_at(m,x,378,cards[i].path,14,150,0xf7b955);
@@ -197,7 +200,7 @@ static void scene(BootMenuCtx *m, int seconds) {
     line(m, x, 434, x, 453, 0x1a2233);
     line(m, x - 8, 442, x, 434, 0x1a2233);
     line(m, x + 8, 442, x, 434, 0x1a2233);
-    if (m->ctrl) {
+    if (m->ctrl && cards[m->sel].firmware == FW_NATIVE) {
         box(m, x - 9, 454, 18, 2, 1, 0x1a2233);
         text_at(m, x, 470, "Set Default", 14, 160, WHITE);
     }

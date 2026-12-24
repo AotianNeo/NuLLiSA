@@ -133,6 +133,10 @@ static int serial_key(bool shell) {
         return KEY_CNT + c;
     if (c == 's' || c == 'S')
         return KEY_S;
+    if (c == 'o' || c == 'O')
+        return KEY_O;
+    if (c == 'b' || c == 'B')
+        return KEY_B;
     if (c >= '1' && c <= '9')
         return KEY_1 + c - '1';
     if (c == 13 || c == 10)
@@ -167,7 +171,7 @@ static int bmenu_poll_event(BootMenuCtx *m) {
     }
     return 0;
 }
-enum { WAIT, BOOT, SET_DEFAULT, SHELL, OUTER, RESTART, SHUTDOWN };
+enum { WAIT, BOOT, SET_DEFAULT, BOOT_FIRMWARE, SHELL, OUTER, RESTART, SHUTDOWN };
 static void cancel_countdown(BootMenuCtx *m) {
     if (m->countdown)
         fprintf(stderr, "[UEFI-BOOT] auto-boot countdown cancelled\n");
@@ -182,6 +186,16 @@ static int action(BootMenuCtx *m, int k, uint64_t now) {
         bm_uefi_x64_push_key(0x12, 0);
         return WAIT;
     }
+    if (k == KEY_O || k == KEY_B) {
+        FirmwareMode target = k == KEY_O ? FW_OVMF : FW_SEABIOS;
+        for (int i = 0; i < card_count; ++i)
+            if (cards[i].firmware == target) {
+                m->dock = -1;
+                m->sel = i;
+                return BOOT_FIRMWARE;
+            }
+        return WAIT;
+    }
     if (k == KEY_S)
         return SHELL;
     if (k == KEY_ESC) {
@@ -190,6 +204,8 @@ static int action(BootMenuCtx *m, int k, uint64_t now) {
     }
     if (k >= KEY_1 && k <= KEY_9 && k - KEY_1 < card_count) {
         m->sel = k - KEY_1;
+        if (cards[m->sel].firmware != FW_NATIVE)
+            return BOOT_FIRMWARE;
         return BOOT;
     }
     if (k == KEY_UP || k == KEY_DOWN)
@@ -226,5 +242,7 @@ static int action(BootMenuCtx *m, int k, uint64_t now) {
             return SHELL + m->dock;
     } else
         return WAIT;
+    if (cards[m->sel].firmware != FW_NATIVE)
+        return m->ctrl ? WAIT : BOOT_FIRMWARE;
     return m->ctrl ? SET_DEFAULT : BOOT;
 }

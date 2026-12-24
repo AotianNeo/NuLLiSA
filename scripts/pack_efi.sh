@@ -4,20 +4,38 @@ VER=$(cat /ws/kernel/VERSION)
 ROOTFS=$(mktemp -d /tmp/initramfs_root.XXXXXX)
 mkdir -p "$ROOTFS"/{bin,sbin,dev,proc,sys,tmp,mnt,etc,usr/share/nullisa}
 cp /ws/scripts/aot_init.sh "$ROOTFS/aot_init.sh"
+if [ -f /ws/firmware/shellx64.efi ]; then
+  gzip -9 -c /ws/firmware/shellx64.efi > "$ROOTFS/usr/share/nullisa/shellx64.efi.gz"
+  chmod 644 "$ROOTFS/usr/share/nullisa/shellx64.efi.gz"
+fi
+test "$(stat -c%s /ws/firmware/ovmf_code.fd)" = 3653632
+test "$(stat -c%s /ws/firmware/seabios.bin)" = 262144
+for image in ovmf_code.fd seabios.bin vgabios-bochs.bin vgabios-stdvga.bin; do
+  gzip -9 -c "/ws/firmware/$image" > "$ROOTFS/usr/share/nullisa/$image.gz"
+  chmod 644 "$ROOTFS/usr/share/nullisa/$image.gz"
+done
+if [ -f /ws/firmware/ovmf_vars.fd ]; then
+  gzip -9 -c /ws/firmware/ovmf_vars.fd > "$ROOTFS/usr/share/nullisa/ovmf_vars.fd.gz"
+  chmod 644 "$ROOTFS/usr/share/nullisa/ovmf_vars.fd.gz"
+fi
 cp /out/chimeravm-vmm "$ROOTFS/bin/chimeravm-vmm"
 strip --strip-all "$ROOTFS/bin/chimeravm-vmm"
 chmod 755 "$ROOTFS/bin/chimeravm-vmm"
-if [ -f /ws/firmware/shellx64.efi ]; then
-  cp /ws/firmware/shellx64.efi "$ROOTFS/usr/share/nullisa/shellx64.efi"
-  chmod 644 "$ROOTFS/usr/share/nullisa/shellx64.efi"
+if /out/chimeravm-vmm --print-aot-stamp > "$ROOTFS/etc/aot_stamp" 2>/dev/null; then
+  chmod 644 "$ROOTFS/etc/aot_stamp"
+else
+  rm -f "$ROOTFS/etc/aot_stamp"
 fi
 cp /bin/busybox.static "$ROOTFS/bin/busybox"
 chmod 755 "$ROOTFS/bin/busybox"
+for app in $(/bin/busybox.static --list); do
+  [ -e "$ROOTFS/bin/$app" ] || ln -s busybox "$ROOTFS/bin/$app"
+done
 mknod -m 600 "$ROOTFS/dev/console" c 5 1
 mknod -m 666 "$ROOTFS/dev/null" c 1 3
 cat > "$ROOTFS/init" <<'INITSH'
 #!/bin/busybox sh
-/bin/busybox --install -s /bin
+export PATH=/bin:/sbin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
@@ -60,44 +78,34 @@ echo "============================================================"
 echo "  ChimeraVM-Linux Universal x86_64 VM Appliance"
 echo "  $(uname -r) $(uname -m) | cpus=$(nproc 2>/dev/null || echo 1)"
 echo "============================================================"
-echo "[INIT] cmdline: $(cat /proc/cmdline 2>/dev/null)"
-echo "[POWER] supplies=$(ls /sys/class/power_supply 2>/dev/null | tr '\n' ' ')"
-echo "[POWER] ACPI=$(ls /sys/bus/acpi/devices 2>/dev/null | tr '\n' ' ')"
-for pci in /sys/bus/pci/devices/*; do
-  case "$(cat "$pci/class" 2>/dev/null)" in
-    0x0c05*) echo "[POWER] SMBus $pci" ;;
-  esac
-done
-echo "[POWER] SMC=$(ls /sys/bus/platform/devices 2>/dev/null | grep -i smc)"
-EFIV_LIST="$(ls /sys/firmware/efi/efivars/*OsIndications* 2>/dev/null | tr '\n' ' ' || true)"
-echo "[INIT] efivars: ${EFIV_LIST:-(unmounted/empty)}"
 
-# Wait up to 3s for /dev/chimeravm, SATA/NVMe/VirtIO disks, and /dev/sr0 to settle
+# Fast-path device settle: 10ms steps, exit immediately once /dev/chimeravm
+# and a bootable block/optical device exist (Boot Picker polls hotplug every 500ms).
 WAITED=0
-HAS_DEV=0
-HAS_DISK=0
-HAS_CD=0
-while [ "$WAITED" -lt 3 ]; do
-  [ -c /dev/chimeravm ] && HAS_DEV=1
-  for d in /dev/sd[a-z] /dev/nvme[0-9]*n[0-9]* /dev/vd[a-z]; do
-    [ -b "$d" ] && HAS_DISK=1
-  done
-  [ -b /dev/sr0 ] && HAS_CD=1
-  if [ "$WAITED" -ge 1 ] && [ "$HAS_DEV" -eq 1 ] && [ "$HAS_DISK" -eq 1 ] && [ "$HAS_CD" -eq 1 ]; then
-    break
+while [ "$WAITED" -lt 300 ]; do
+  if [ -c /dev/chimeravm ]; then
+    BLK_COUNT=0
+    HAS_GUEST=0
+    for b in /sys/block/sd* /sys/block/nvme* /sys/block/vd* /sys/block/sr*; do
+      [ -d "$b" ] || continue
+      name="${b##*/}"
+      [ -b "/dev/$name" ] || continue
+      BLK_COUNT=$((BLK_COUNT + 1))
+      case "$name" in
+        sr*|vd*|nvme*) HAS_GUEST=1 ;;
+        sd*)
+          sz="$(cat "$b/size" 2>/dev/null || echo 0)"
+          [ "$sz" != "262144" ] && HAS_GUEST=1
+          ;;
+      esac
+    done
+    if [ "$HAS_GUEST" -eq 1 ] || [ "$BLK_COUNT" -ge 2 ] || { [ "$BLK_COUNT" -ge 1 ] && [ "$WAITED" -ge 80 ]; }; then
+      break
+    fi
   fi
-  sleep 1
+  usleep 10000
   WAITED=$((WAITED + 1))
 done
-# Extra short grace for /dev/chimeravm on slow TCG boots (zero delay when present)
-EXTRA=0
-while [ ! -c /dev/chimeravm ] && [ "$EXTRA" -lt 2 ]; do
-  sleep 1
-  EXTRA=$((EXTRA + 1))
-done
-
-ls -la /dev/chimeravm /dev/vda* /dev/sda* /dev/sdb* /dev/nvme* /dev/sr* /dev/dri/* /dev/fb* /dev/snd/* /dev/input/* 2>/dev/null || true
-show_storage
 
 # Translate chimeravm_* kernel cmdline arguments into VMM CLI flags
 set --
@@ -107,6 +115,8 @@ for tok in $(cat /proc/cmdline 2>/dev/null); do
   case "$tok" in
     CHIMERA_AOT=*|CHIMERA_AOT_MAX_MB=*) export "$tok" ;;
     CHIMERA_BATT_MOCK=*) export CHIMERA_BATT_MOCK="${tok#*=}" ;;
+    chimeravm_fw=native|chimeravm_fw=ovmf|chimeravm_fw=seabios) set -- "$@" "--fw=${tok#*=}" ;;
+    chimeravm_fw=*) echo "Invalid firmware selection $tok" >&2; exit 2 ;;
     chimeravm_cpus=*) set -- "$@" --cpus "${tok#chimeravm_cpus=}" ;;
     chimeravm_avx2=0) set -- "$@" --no-avx2 ;;
     chimeravm_avx2=1) set -- "$@" --avx2 ;;
@@ -138,13 +148,20 @@ done
 echo 0 > /proc/sys/kernel/ctrl-alt-del 2>/dev/null || true
 . /aot_init.sh
 aot_start
-echo "[INIT] Launching /bin/chimeravm-vmm $*"
-if [ "$#" -gt 0 ]; then
-  /bin/chimeravm-vmm "$@"
-else
-  /bin/chimeravm-vmm
-fi
-RC=$?
+while :; do
+  echo "[INIT] Launching /bin/chimeravm-vmm $*"
+  if [ "$#" -gt 0 ]; then
+    /bin/chimeravm-vmm "$@"
+  else
+    /bin/chimeravm-vmm
+  fi
+  RC=$?
+  case "$RC" in
+    82) set -- "$@" --fw=ovmf ;;
+    83) set -- "$@" --fw=seabios ;;
+    *) break ;;
+  esac
+done
 if [ "$RC" = 80 ] || [ "$RC" = 81 ]; then
   aot_save_esp || echo "[AOT] persistence skipped"
   sync
@@ -220,8 +237,8 @@ INITSH
 sed -i "s/@SVGA@/${SVGA3:-1}/; s/@XHCI@/${XHCI_PT:-0}/" "$ROOTFS/init"
 chmod 755 "$ROOTFS/init"
 
-(cd "$ROOTFS" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | xz --check=crc32 -9 > /out/initramfs.cpio.xz)
-ls -lh /out/initramfs.cpio.xz
+(cd "$ROOTFS" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null > /out/initramfs.cpio)
+ls -lh /out/initramfs.cpio
 
 cd "/src/linux-${VER}"
 if ! grep -q chimera_private_cma kernel/dma/contiguous.c; then

@@ -32,6 +32,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <ucontext.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "../kmod/chimeravm_el1.h"
@@ -61,6 +62,12 @@
 #include "bm_vmware_bd.h"
 #include "fb_console.h"
 #include "linux_backends.h"
+#include "bm_pflash.h"
+#include "bm_bochs_vga.h"
+#include "bm_piix4.h"
+#include "bm_fwcfg.h"
+#include "bm_acpi_loader.h"
+#include "bm_fw_exec.h"
 
 extern const uint8_t *bm_monitor_elf_ptr(void);
 extern long bm_monitor_elf_size(void);
@@ -114,30 +121,121 @@ static bool kernel_hlt = true;
 static _Atomic bool g_s3_sleeping, s3_requested;
 static int wake_pipe[2], autowake_ms;
 
+static int      g_ncpus;
+static LinuxCpuTopology g_topology;
+static FirmwareMode fw = FW_NATIVE;
+static FirmwareMode parse_firmware(const char *s) {
+    if (s && !strcmp(s, "native")) return FW_NATIVE;
+    if (s && !strcmp(s, "ovmf")) return FW_OVMF;
+    if (s && !strcmp(s, "seabios")) return FW_SEABIOS;
+    fprintf(stderr, "invalid --fw value %s\n", s ? s : "(missing)");
+    exit(2);
+}
 static int      g_dev_fd = -1;
 static struct chimera_info g_info;
 static uint8_t *g_ram = NULL;
+static uint8_t *packed_ram = NULL;
 static uint64_t g_ram_size = 0; /* exclusive GPA top */
-static uint8_t *packed_ram;
 static bool avx2 = true;
 static bool hugepage = true;
 
-static uint8_t *guest_view(int fd, uint64_t top) {
-    if (!bm_high(top)) return packed_ram;
-    uint8_t *base = mmap(NULL, top, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (base == MAP_FAILED) return MAP_FAILED;
-    if (mmap(base, BM_LOW_RAM_LIMIT, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_SHARED,
+static bool map_guest_ram_into(uint8_t *base, int fd, uint64_t top) {
+    uint64_t low = bm_low(top), high = bm_high(top);
+    if (mmap(base, low, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_SHARED,
+             fd, CHIMERA_MMAP_RAM_OFF) == MAP_FAILED)
+        return false;
+    if (high && mmap(base + BM_HIGH_RAM_BASE, high, PROT_READ | PROT_WRITE,
+                     MAP_FIXED | MAP_SHARED, fd, CHIMERA_MMAP_HIGH_OFF) == MAP_FAILED)
+        return false;
+    return true;
+}
+
+static bool map_packed_guest_ram(int fd, uint64_t top) {
+    uint64_t low = bm_low(top), high = bm_high(top);
+    if (!high) { packed_ram = g_ram; return true; }
+    uint8_t *base = mmap(NULL, low + high, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) return false;
+    if (mmap(base, low, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_SHARED,
              fd, CHIMERA_MMAP_RAM_OFF) == MAP_FAILED ||
-        mmap(base + BM_HIGH_RAM_BASE, bm_high(top), PROT_READ | PROT_WRITE,
-             MAP_FIXED | MAP_SHARED, fd, CHIMERA_MMAP_HIGH_OFF) == MAP_FAILED) {
-        munmap(base, top);
-        return MAP_FAILED;
+        mmap(base + low, high, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_SHARED,
+             fd, CHIMERA_MMAP_HIGH_OFF) == MAP_FAILED) {
+        munmap(base, low + high);
+        return false;
     }
-    return base;
+    packed_ram = base;
+    return true;
+}
+
+typedef struct {
+    uint8_t *base;
+    size_t len;
+    int host_cpu;
+    _Atomic bool *abort_flag;
+} ZeroTask;
+
+static void zero_chunked(uint8_t *p, size_t len, _Atomic bool *abort_flag) {
+    const size_t step = 4ULL << 20;
+    size_t off = 0;
+    while (off < len) {
+        if (abort_flag && atomic_load_explicit(abort_flag, memory_order_relaxed))
+            return;
+        size_t n = len - off;
+        if (n > step) n = step;
+        memset(p + off, 0, n);
+        off += n;
+    }
+}
+
+static void *zero_worker_fn(void *arg) {
+    ZeroTask *t = (ZeroTask *)arg;
+    if (t->host_cpu >= 0)
+        (void)linux_pin_host_cpu((unsigned)t->host_cpu);
+    zero_chunked(t->base, t->len, t->abort_flag);
+    return NULL;
+}
+
+static void parallel_zero_range(uint8_t *ptr, size_t len, _Atomic bool *abort_flag) {
+    if (!ptr || !len) return;
+    int nw = g_topology.host_cpus;
+    if (nw < 1) nw = 1;
+    if (nw > 16) nw = 16;
+    if (nw == 1 || len < (16ULL << 20)) {
+        zero_chunked(ptr, len, abort_flag);
+        return;
+    }
+    pthread_t th[16];
+    ZeroTask tasks[16];
+    bool started[16] = {0};
+    size_t chunk = ((len / (size_t)nw) + 4095ULL) & ~4095ULL;
+    size_t pos = 0;
+    int launched = 0;
+    for (int i = 0; i < nw && pos < len; i++) {
+        size_t n = (i == nw - 1 || pos + chunk > len) ? (len - pos) : chunk;
+        tasks[i] = (ZeroTask){ .base = ptr + pos, .len = n, .host_cpu = i, .abort_flag = abort_flag };
+        pos += n;
+        if (i == 0) continue; /* run slice 0 inline */
+        if (pthread_create(&th[i], NULL, zero_worker_fn, &tasks[i]) == 0) {
+            started[i] = true;
+            launched++;
+        } else {
+            zero_chunked(tasks[i].base, tasks[i].len, abort_flag);
+        }
+    }
+    zero_chunked(tasks[0].base, tasks[0].len, abort_flag);
+    if (launched) {
+        for (int i = 1; i < nw; i++)
+            if (started[i]) pthread_join(th[i], NULL);
+    }
+}
+
+static void parallel_zero_guest_ram(_Atomic bool *abort_flag) {
+    if (!g_ram || !g_ram_size) return;
+    parallel_zero_range(g_ram, (size_t)bm_low(g_ram_size), abort_flag);
+    if (bm_high(g_ram_size) && (!abort_flag || !atomic_load_explicit(abort_flag, memory_order_relaxed)))
+        parallel_zero_range(g_ram + BM_HIGH_RAM_BASE, (size_t)bm_high(g_ram_size), abort_flag);
 }
 static uint8_t *g_priv = NULL;
 static uint8_t *g_vfb = NULL;
-static int      g_ncpus = 8;
 static bool     g_enable_t2 = true;
 static bool     g_enable_svga3_pt = true;
 static pthread_t g_svga3_fb_th;
@@ -273,7 +371,37 @@ static inline EngineCtx *ctx_for_cpu(int cpu) {
 extern void tr_aot_report(void);
 extern void tr_aot_flush(void);
 static int power_result;
-static _Atomic uint64_t translations;
+extern uint64_t tr_committed_aot(void);
+// One writer per cache line. Only reporting reads another CPU's counters.
+static struct tr_exits {
+    _Atomic uint64_t requests, single, site, kernel, unprotected, faults;
+} __attribute__((aligned(64))) tr_exits[CHIMERA_MAX_VCPUS];
+
+static void report_translate_exits(void) {
+    static TrStats ts;
+    if (pthread_rwlock_tryrdlock(&g_tr_lock)) return; // skip a busy heartbeat
+    ts = tr_stats();
+    uint64_t rotations = tr_ring_evictions(), aot = tr_committed_aot();
+    uint64_t reads = __atomic_load_n(&tr_reads, __ATOMIC_RELAXED);
+    pthread_rwlock_unlock(&g_tr_lock);
+    uint64_t requests = 0, single = 0, site = 0, kernel = 0, unprotected = 0, faults = 0;
+    for (int i = 0; i < CHIMERA_MAX_VCPUS; i++) {
+        requests += atomic_load_explicit(&tr_exits[i].requests, memory_order_relaxed);
+        single += atomic_load_explicit(&tr_exits[i].single, memory_order_relaxed);
+        site += atomic_load_explicit(&tr_exits[i].site, memory_order_relaxed);
+        kernel += atomic_load_explicit(&tr_exits[i].kernel, memory_order_relaxed);
+        unprotected += atomic_load_explicit(&tr_exits[i].unprotected, memory_order_relaxed);
+        faults += atomic_load_explicit(&tr_exits[i].faults, memory_order_relaxed);
+    }
+    // Completed requests = cached + translated + unprotected + faults.
+    // AOT is a subset of published blocks. Fallback/retry count attempts.
+    fprintf(stderr, "[TR] requests=%lu cached=%lu translated=%lu aot_hit=%lu fallback=%lu cc_rotations=%lu "
+            "read=%lu map=%lu duplicate=%lu reused=%lu unprotected=%lu faults=%lu "
+            "single=%lu site=%lu kernel=%lu retries=%lu\n",
+            requests, reads + ts.par_fast_hits + ts.par_dups + ts.reused, ts.blocks, aot,
+            ts.par_fallbacks, rotations, reads, ts.par_fast_hits, ts.par_dups, ts.reused,
+            unprotected, faults, single, site, kernel, ts.par_retries);
+}
 void bm_finish_power(bool off) {
     power_result = off ? 80 : 81;
     g_done = 1;
@@ -286,7 +414,7 @@ static void cache_stats(void) {
     fprintf(stderr,"[SMC-K] scalar=%lu wide=%lu misaligned=%lu/%lu wb=%lu/%lu/%lu/%lu\n",
             s[3],s[4],s[5],s[6],s[7],s[8],s[9],s[10]);
     fprintf(stderr,"[SMC-exact] disjoint=%lu rejected=%lu remote_clear=%lu\n",s[11],s[12],s[13]);
-    fprintf(stderr,"[TR] requests=%lu\n",atomic_load(&translations));
+    report_translate_exits();
     tr_aot_report();
 }
 
@@ -426,9 +554,52 @@ static void hv_reset(void) {
     hv->fast_stimer_ctl=(hv->fast_stimer_ctl+2)|1;
 }
 
+static BmPiix4State south;
+static bool south_poweroff_req;
+static void pam_changed(void *p, unsigned index, uint8_t old, uint8_t now) {
+    (void)p; (void)old;
+    bm_pflash_pam_write((uint8_t)(0x59U + index), now);
+}
+static void firmware_poweroff(void *p, uint8_t type) {
+    (void)p; (void)type;
+    south_poweroff_req = true;
+}
+static bool publish_firmware_tables(uint8_t *packed) {
+    BmAcpiConfig map = {
+        .low_ram_bytes = bm_low(g_ram_size),
+        .high_ram_bytes = bm_high(g_ram_size),
+        .ncpus = (uint32_t)g_ncpus,
+        .pm_base = 0xb000,
+        .pci_hole32_end = 0xfbffffffU,
+    };
+    BmAcpiBlobs b;
+    if (!bm_fwcfg_init(packed, g_ram_size,
+                       fw == FW_SEABIOS ? 1U : (uint16_t)g_ncpus, (uint16_t)g_ncpus) ||
+        !bm_acpi_blobs_build(&map, &b))
+        return false;
+#define ADD(name, member) (b.member##_len <= UINT32_MAX && \
+    bm_fwcfg_add_file(name, b.member, (uint32_t)b.member##_len) != 0)
+    bool ok = ADD("etc/e820", e820) && ADD("etc/acpi/tables", acpi_tables) &&
+              ADD("etc/acpi/rsdp", acpi_rsdp) && ADD("etc/table-loader", table_loader) &&
+              ADD("etc/smbios/smbios-anchor", smbios_anchor) &&
+              ADD("etc/smbios/smbios-tables", smbios_tables);
+#undef ADD
+    bm_acpi_blobs_free(&b);
+    return ok;
+}
+
 static void reset_platform(void) {
     bm_pc_init();
     bm_pc_set_cpu_count(g_ncpus);
+    if (fw != FW_NATIVE) {
+        bm_pc_wrmsr(0x2FF, 0); /* Cold-reset IA32_MTRR_DEF_TYPE (OVMF asserts FE==0 in PEI) */
+        bm_pc_fw_cmos(bm_low(g_ram_size), bm_high(g_ram_size),
+                      fw == FW_SEABIOS ? 1U : (uint32_t)g_ncpus);
+        bm_piix4_init(&south, 0xb000);
+        south.on_pam_change = pam_changed;
+        south.on_poweroff = firmware_poweroff;
+        south_poweroff_req = false;
+    }
     fast_init();
     hv_reset();
     _Static_assert(CHIMERA_HLT_FAST_OFF + sizeof(struct chimera_hlt_fast) <= BM_SELECTOR_OFF &&
@@ -822,6 +993,10 @@ static int vcpu_pthread_create(pthread_t *th, int cpu) {
     return err;
 }
 
+static bool ap_cancelled(unsigned k) {
+    return g_done || g_s3_sleeping || __atomic_load_n(&g_ap_reset_req[k], __ATOMIC_ACQUIRE);
+}
+
 static void reset_ap(int k) {
     if (k <= 0 || k >= g_ncpus) return;
     pthread_mutex_lock(&g_ap_ctl_lock);
@@ -858,8 +1033,13 @@ static void reset_ap(int k) {
     memset(g_priv + OFF_FEX_L1 + (size_t)k * FEX_L1_BYTES, 0, FEX_L1_BYTES);
     *ctx_for_cpu(k) = initial_cpu[k];
     uint32_t cid = (uint32_t)k;
-    if (ioctl(g_dev_fd, CHIMERA_IOC_RESET_CPU, &cid) != 0)
+    if (ioctl(g_dev_fd, CHIMERA_IOC_RESET_CPU, &cid) != 0) {
         fprintf(stderr, "[SMP] INIT reset AP%d ioctl failed: %s\n", k, strerror(errno));
+        g_fatal_err = g_done = 1;
+        pthread_mutex_unlock(&g_ap_ctl_lock);
+        wake_everyone();
+        return;
+    }
     __atomic_store_n(&g_ap_reset_req[k], 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&g_ap_sipi_pending[k], 0U, __ATOMIC_RELEASE);
     fprintf(stderr, "[SMP] INIT reset AP%d -> WAIT_FOR_SIPI\n", k);
@@ -903,7 +1083,7 @@ static void handle_apic_icr(EngineCtx *c, int self_cpu, uint64_t icr) {
         /* INIT IPI: ignore Level De-assert (trigger=1, level=0); assert/edge resets target AP(s) for CPU hotplug re-online */
         uint32_t level = (lo >> 14) & 1U, trigger = (lo >> 15) & 1U;
         if (trigger && !level) return;
-        if (sh == 3U) {
+        if (sh == 3U || (!sh && !(lo & (1U << 11)) && dest == 0xffU)) {
             for (int j = 1; j < g_ncpus; j++) if (j != self_cpu) reset_ap(j);
         } else if (sh == 0U && dest > 0 && dest < (uint32_t)g_ncpus && (int)dest != self_cpu) {
             reset_ap((int)dest);
@@ -911,8 +1091,9 @@ static void handle_apic_icr(EngineCtx *c, int self_cpu, uint64_t icr) {
         return;
     }
     if (mode == 6U) {
-        if (sh == 3U) { for (int j = 0; j < g_ncpus; j++) if (j != self_cpu) wake_ap(j, vec); }
-        else if (sh == 0U && dest < (uint32_t)g_ncpus && (int)dest != self_cpu) wake_ap((int)dest, vec);
+        if (sh == 3U || (!sh && !(lo & (1U << 11)) && dest == 0xffU)) {
+            for (int j = 1; j < g_ncpus; j++) if (j != self_cpu) wake_ap(j, vec);
+        } else if (sh == 0U && dest < (uint32_t)g_ncpus && (int)dest != self_cpu) wake_ap((int)dest, vec);
         return;
     }
     uint32_t dest_mode = (lo >> 11) & 1U, mask = 0;
@@ -1206,6 +1387,9 @@ static void stats_stop(void) {
     stats_stop_fd = -1;
 }
 
+static uint64_t g_bochs_direct_gpa = 0;
+static void sync_bochs_direct_lfb(void);
+
 static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
     if (g_irq_fast && cpu >= 0 && cpu < CHIMERA_MAX_VCPUS &&
         (__atomic_load_n(&g_irq_fast->need_el0_mask, __ATOMIC_RELAXED) & (1U << (uint32_t)cpu))) {
@@ -1230,7 +1414,11 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
 
     switch (code) {
     case HC_TRANSLATE: {
-        atomic_fetch_add_explicit(&translations,1,memory_order_relaxed);
+        struct tr_exits *counts = &tr_exits[cpu];
+        atomic_fetch_add_explicit(&counts->requests, 1, memory_order_relaxed);
+        if (!c->cpl) atomic_fetch_add_explicit(&counts->kernel, 1, memory_order_relaxed);
+        if (c->req_a[4]) atomic_fetch_add_explicit(&counts->single, 1, memory_order_relaxed);
+        if (c->req_a[2]) atomic_fetch_add_explicit(&counts->site, 1, memory_order_relaxed);
         bool parked = false;
         uint64_t ep0 = __atomic_load_n(&g_park_epoch, __ATOMIC_ACQUIRE);
         uint32_t wm = 0;
@@ -1305,8 +1493,14 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
             break;
         }
         uint64_t ep1 = __atomic_load_n(&g_park_epoch, __ATOMIC_ACQUIRE);
-        if (r.fetch_fault_va != 0) { pthread_rwlock_unlock(&g_tr_lock); c->req_r[1] = r.fetch_fault_va + 1ULL; return; }
+        if (r.fetch_fault_va != 0) {
+            atomic_fetch_add_explicit(&counts->faults, 1, memory_order_relaxed);
+            pthread_rwlock_unlock(&g_tr_lock);
+            c->req_r[1] = r.fetch_fault_va + 1ULL;
+            return;
+        }
         if (r.unprotected != 0) {
+            atomic_fetch_add_explicit(&counts->unprotected, 1, memory_order_relaxed);
             pthread_rwlock_unlock(&g_tr_lock);
             c->req_r[0] = 0; c->req_r[1] = 0; c->req_r[2] = (r.unprotected - 1ULL) | 1ULL; c->req_r[3] = 0; return;
         }
@@ -1314,11 +1508,12 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
         c->req_r[2] = (r.frames[0] == ~0ULL) ? 0ULL : (r.frames[0] | 1ULL);
         c->req_r[3] = (r.frames[1] == ~0ULL) ? 0ULL : (r.frames[1] | 1ULL);
         if (!cached && !c->req_a[4]) {
-            if ((int32_t)c->req_a[3] == SVC_LOOKUP_MISS) tr_hash_insert((int32_t)c->req_a[0], c->req_a[1], r.arm);
-            else if (!parked && ep0 == ep1 && !r.flushed && c->req_a[2] != 0) {
+            // A park can invalidate the source site. The target was resolved
+            // under this lock and still needs a view entry after a retry.
+            if (!parked && ep0 == ep1 && !r.flushed && c->req_a[2] &&
+                (int32_t)c->req_a[3] != SVC_LOOKUP_MISS)
                 tr_link(c->req_a[2], (int32_t)c->req_a[3], r.arm, r.key);
-                tr_hash_insert((int32_t)c->req_a[0], c->req_a[1], r.arm);
-            }
+            tr_hash_insert(view, rip, r.arm);
         }
         pthread_rwlock_unlock(&g_tr_lock);
         if (post) tr_translate_post();
@@ -1428,6 +1623,32 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
         int sz = (int)c->req_a[1];
         bool is_write = c->req_a[2] != 0;
         uint64_t val = c->req_a[3];
+        if (c->req_a[2] == 3 || c->req_a[2] == 4) {
+            bool wr = c->req_a[2] == 4;
+            c->req_a[5] = 0;
+            if (sz <= 0 || sz > 32) return;
+            uint64_t usz = (uint64_t)sz;
+            if (!wr && gpa >= BM_PFLASH_BASE && gpa <= (1ULL << 32) - usz &&
+                bm_pflash_mmio_hit(gpa))
+                c->req_a[5] = bm_pflash_array_read(gpa, c->req_r, (size_t)sz);
+            else if (gpa < BM_PFLASH_BASE && (sz <= 8 || sz == 16 || sz == 32))
+                c->req_a[5] = bm_bochs_vga_transfer(gpa, c->req_r, (unsigned)sz, wr);
+            return;
+        }
+        if (c->req_a[2] <= 1 && sz > 0 && sz <= 8) {
+            uint64_t usz = (uint64_t)sz;
+            if (gpa >= BM_PFLASH_BASE && gpa <= (1ULL << 32) - usz &&
+                bm_pflash_mmio_hit(gpa)) {
+                if (is_write) bm_pflash_write(gpa, sz, val);
+                else c->req_r[0] = bm_pflash_read(gpa, sz);
+                return;
+            }
+            if (bm_bochs_vga_mmio_hit(gpa)) {
+                if (is_write) bm_bochs_vga_mmio_write(gpa, sz, val);
+                else c->req_r[0] = bm_bochs_vga_mmio_read(gpa, sz);
+                return;
+            }
+        }
         if (c->req_a[2] == 2) {
             static unsigned seen;
             c->req_r[0] = bm_svga3_pt_store(gpa, &c->req_a[3], sz);
@@ -1523,12 +1744,43 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
         int sz = (int)c->req_a[1];
         bool is_write = c->req_a[2] != 0;
         uint32_t val = (uint32_t)c->req_a[3];
+        if (fw != FW_NATIVE && bm_fwcfg_io_hit(port)) {
+            if (is_write) bm_fwcfg_io_write(port, sz, val);
+            else c->req_r[0] = bm_fwcfg_io_read(port, sz);
+            return;
+        }
+        if (fw != FW_NATIVE && bm_bochs_vga_io_hit(port)) {
+            if (is_write) bm_bochs_vga_io_write(port, sz, val);
+            else c->req_r[0] = bm_bochs_vga_io_read(port, sz);
+            return;
+        }
+        if (fw != FW_NATIVE) {
+            pthread_mutex_lock(&g_dev_lock);
+            bool handled = is_write ? bm_piix4_io_write(&south, port, sz, val)
+                                    : bm_piix4_io_read(&south, port, sz, &val);
+            bool do_poff = south_poweroff_req;
+            south_poweroff_req = false;
+            pthread_mutex_unlock(&g_dev_lock);
+            if (do_poff) {
+                bm_host_ahci_flush(1);
+                bm_host_system_reset(true);
+            }
+            if (handled) {
+                if (!is_write) c->req_r[0] = val;
+                return;
+            }
+        }
         if (is_write && storage_ide_port(port) && !bm_ide_enabled())
             storage_ide_probe(port);
         if (port == VMW_PORT_CMD || port == VMW_PORT_HB) {
             /* Do NOT hold g_dev_lock across bm_vmware_bd_handle(): blocking host
              * Fusion RPCI/TCLO/HB ioctls must not stall AHCI/E1000/UHCI/HDA on other vCPUs. */
             if (bm_vmware_bd_handle(c, port, sz, is_write)) return;
+        }
+        if (fw != FW_NATIVE && (port == 0x402 || port == 0xe9 || port == 0xf4)) {
+            if (is_write && port != 0xf4) fputc((int)(val & 255U), stderr);
+            if (!is_write) c->req_r[0] = port == 0x402 ? 0xe9 : 0xff;
+            return;
         }
         if (is_write) {
             if (port == 0xF4) {
@@ -1574,6 +1826,20 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
                 uint8_t dev  = (uint8_t)((cf8 >> 11) & 0x1FU);
                 uint8_t func = (uint8_t)((cf8 >> 8) & 0x07U);
                 uint32_t reg = (cf8 & 0xFCU) + (uint32_t)(port - 0xCFCU);
+                if (fw != FW_NATIVE && bm_piix4_pci_hit(bus, dev, func)) {
+                    pthread_mutex_lock(&g_dev_lock);
+                    if (is_write) bm_piix4_pci_write(&south, bus, dev, func, reg, sz, val);
+                    else c->req_r[0] = bm_piix4_pci_read(&south, bus, dev, func, reg, sz);
+                    pthread_mutex_unlock(&g_dev_lock);
+                    return;
+                }
+                if (bm_bochs_vga_pci_hit(bus, dev, func)) {
+                    if (is_write) {
+                        bm_bochs_vga_pci_write(reg, sz, val);
+                        if (reg >= 0x10 && reg < 0x14) sync_bochs_direct_lfb();
+                    } else c->req_r[0] = bm_bochs_vga_pci_read(reg, sz);
+                    return;
+                }
                 if(!bus&&!func&&((dev==3&&bm_vmxnet3.active)||(dev==6&&bm_nvme.active)||(dev==7&&bm_xhci.active))){
                     Shadow *sh=dev==3?&bm_vmxnet3:dev==6?&bm_nvme:&bm_xhci;
                     unsigned data=shadow_cfg(sh,reg,sz,is_write,val);
@@ -1869,6 +2135,16 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
     }
 }
 
+static bool bind_reset_rom(void) {
+    const uint64_t lo = bm_pflash_is_ovmf() ? 0xffc84000ULL : 0xfffc0000ULL;
+    size_t len = 0;
+    const uint8_t *p = bm_pflash_code_ptr(lo, &len);
+    if (!p || len != (1ULL << 32) - lo) return false;
+    memset(g_priv + OFF_PAGEINFO + (lo >> 12), PI_CODE, len >> 12);
+    tr_bind_xip(p, lo);
+    return true;
+}
+
 static void install_bios_cpu(EngineCtx *c0, BmBiosCpu state) {
     for (int i = 0; i < 8; i++)
         c0->x[i] = state.r[i];
@@ -1957,13 +2233,21 @@ static bool reset_monitor_views(bool bios) {
     if (bm_high(g_ram_size))
         memset(g_priv + OFF_PAGEINFO + (BM_HIGH_RAM_BASE >> 12), PI_RAM, bm_high(g_ram_size) >> 12);
     if (bios) memset(g_priv + OFF_PAGEINFO + 0xa0, 0, 16);
+    memset(g_priv + OFF_PAGEINFO + (FB_GPA >> 12), fw == FW_NATIVE ? PI_DIRECT : 0,
+           (g_info.fb_size + 4095ULL) >> 12);
+    if (fw != FW_NATIVE) (void)bind_reset_rom();
     memcpy(g_priv + OFF_MON_DATA, monitor_initial, sizeof monitor_initial);
     memset(g_priv + OFF_HASH, 0, OFF_STUBS2 - OFF_HASH);
     memset(g_priv + OFF_MON_CPU, 0, CTX_SLOT * g_ncpus);
     memset(g_priv + OFF_FEX_L1, 0, FEX_L1_BYTES * g_ncpus);
     for (int i = 0; i < g_ncpus; i++)
         *ctx_for_cpu(i) = initial_cpu[i];
-    return ioctl(g_dev_fd, CHIMERA_IOC_SETUP_MON, &setup) == 0;
+    if (ioctl(g_dev_fd, CHIMERA_IOC_SETUP_MON, &setup) != 0) return false;
+    if (fw != FW_NATIVE) {
+        g_bochs_direct_gpa = 0;
+        sync_bochs_direct_lfb();
+    }
+    return true;
 }
 
 static bool suspend_bsp(EngineCtx *c0) {
@@ -2051,7 +2335,6 @@ static bool resume_efi32(EngineCtx *ctx) {
     return true;
 }
 
-static long n_host;
 // Linux sched_attr v0. linux/sched/types.h redeclares libc's sched_param.
 // A short EEVDF request gives a waking runner an earlier deadline when
 // it shares a CPU with a compiler or device thread. Retain CFS weights.
@@ -2074,18 +2357,19 @@ static int runner_priority(int *slice_rc) {
 static void *vcpu_thread(void *arg) {
     int cpu = (int)(uintptr_t)arg;
     bm_svga3_selector_cpu((unsigned)cpu);
-    if (n_host>=g_ncpus) {
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        CPU_SET(cpu,&set);
-        int rc=pthread_setaffinity_np(pthread_self(),sizeof set,&set);
-        // Linux applies nice per thread. Keep the pinned runners on the
-        // fair scheduler, with extra weight against background compiler
-        // work during guest IPIs. Leave the IRQ/audio RT classes alone.
-        int slice_rc=-1;
-        int prio=rc ? -1 : runner_priority(&slice_rc);
-        fprintf(stderr,"[AFFINITY] vCPU %d host %d rc=%d priority_rc=%d slice_rc=%d\n",cpu,cpu,rc,prio,slice_rc);
-    } else if (!cpu) fprintf(stderr,"[AFFINITY] skipped (host_cpus < vcpus)\n");
+    int host_cpu = linux_vcpu_host_cpu(g_topology, cpu);
+    int rc = linux_pin_host_cpu(host_cpu);
+    // Linux applies nice per thread. Leave the IRQ/audio RT classes alone.
+    int slice_rc = -1;
+    int prio = rc ? -1 : runner_priority(&slice_rc);
+    fprintf(stderr, "[AFFINITY] vCPU %d host %d rc=%d priority_rc=%d slice_rc=%d\n",
+            cpu, host_cpu, rc, prio, slice_rc);
+    if (rc && g_topology.first_guest_host_cpu) {
+        /* Never run guest code on the inherited housekeeping mask. */
+        g_fatal_err = g_done = 1;
+        wake_everyone();
+        goto exited;
+    }
     EngineCtx *c = ctx_for_cpu(cpu);
 
     if (cpu > 0) {
@@ -2100,36 +2384,26 @@ static void *vcpu_thread(void *arg) {
         c->avx_active = 0;
         memset(c->ymm_hi, 0, sizeof(c->ymm_hi));
         uint64_t start_gpa = (uint64_t)g_ap_sipi_vec[cpu] << 12;
-        if (bm_uefi_optical_boot()) {
-            /* Optical loaders may use full real-mode subroutines and CPUID.
-             * Serialize access to the shared CSM interpreter during SIPIs. */
-            static pthread_mutex_t sipi_lock = PTHREAD_MUTEX_INITIALIZER;
-            BmBiosCpu state;
-            pthread_mutex_lock(&sipi_lock);
-            int ok = bm_csm_sipi(g_ram, g_ram_size, start_gpa, &state);
-            pthread_mutex_unlock(&sipi_lock);
-            if (!ok) goto exited;
-            install_bios_cpu(c, state);
-        } else {
-            BmSipiState st;
-            if (bm_sipi_emulate_trampoline(g_ram, g_ram_size, start_gpa, &st)) {
-                c->cr0 = st.cr0; c->cr3 = st.cr3; c->cr4 = st.cr4; c->efer = st.efer;
-                c->gdtr_base = st.gdtr_base; c->gdtr_limit = st.gdtr_limit;
-                c->idtr_base = st.idtr_base; c->idtr_limit = st.idtr_limit;
-                c->seg_sel[1] = st.cs ? st.cs : 0x08;
-                c->seg_sel[0] = c->seg_sel[2] = c->seg_sel[3] = st.ds ? st.ds : 0x10;
-                c->cpl = 0; c->compat = 0;
-                for (int r = 0; r < 16; r++) c->x[r] = st.gpr[r];
-                c->x[4] = st.rsp; c->elr = st.rip; c->req_a[0] = st.rip; c->rflags_sys = 0x2ULL;
-            } else {
-                BmBiosCpu state;
-                if (!bm_csm_sipi(g_ram, g_ram_size, start_gpa, &state)) {
-                    fprintf(stderr, "[SMP] AP%d SIPI trampoline failed gpa=0x%llx\n", cpu, (unsigned long long)start_gpa);
-                    goto exited;
-                }
-                install_bios_cpu(c, state);
+        BmBiosCpu state;
+        int transition = bm_csm_sipi(g_ram, g_ram_size, start_gpa, &state, (unsigned)cpu, ap_cancelled);
+        if (transition == BIOS_AP_CANCELLED || ap_cancelled((unsigned)cpu)) goto exited;
+        if (transition == BIOS_AP_PARKED) {
+            fprintf(stderr, "[SMP] AP%d parked before LM %04x:%x\n",
+                    cpu, state.s[1].sel, state.ip);
+            while (!ap_cancelled((unsigned)cpu)) {
+                uint64_t seq = linux_wake_seq_cpu(cpu);
+                if (!ap_cancelled((unsigned)cpu)) linux_wait_idle_cpu_us_seq(cpu, 20000, seq);
             }
+            goto exited;
         }
+        if (transition != BIOS_HANDOFF_LONG64) {
+            fprintf(stderr, "[SMP] AP%d SIPI trampoline failed gpa=0x%llx\n",
+                    cpu, (unsigned long long)start_gpa);
+            g_fatal_err = g_done = 1;
+            wake_everyone();
+            goto exited;
+        }
+        install_bios_cpu(c, state);
         fprintf(stderr, "[SMP] AP%d SIPI->LM cr3=0x%llx rip=0x%llx\n",
                 cpu, (unsigned long long)c->cr3, (unsigned long long)c->elr);
         /* Publish only after successful startup. A concurrent epoch may already
@@ -2156,7 +2430,7 @@ static void *vcpu_thread(void *arg) {
             break;
         }
         if (cpu && __atomic_load_n(&g_ap_reset_req[cpu], __ATOMIC_ACQUIRE)) break;
-        if (!cpu && run.exit_code == HC_STOP && resume_efi32(c)) continue;
+        if (!cpu && fw == FW_NATIVE && run.exit_code == HC_STOP && resume_efi32(c)) continue;
         handle_hostcall(cpu, c, run.exit_code);
         if (!cpu && s3_requested) {
             s3_requested = false;
@@ -2195,9 +2469,12 @@ exited:
 
 
 static void parse_cmdline_flags(int argc, char **argv, const char **disk_out, const char **net_out) {
+    long requested = 0;
     *disk_out = NULL; *net_out = NULL;
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--cpus") && i + 1 < argc) g_ncpus = atoi(argv[++i]);
+        if (!strncmp(argv[i], "--fw=", 5)) fw = parse_firmware(argv[i] + 5);
+        else if (!strcmp(argv[i], "--fw")) fw = parse_firmware(++i < argc ? argv[i] : NULL);
+        else if (!strcmp(argv[i], "--cpus") && i + 1 < argc) requested = strtol(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--t2")) g_enable_t2 = true;
         else if (!strcmp(argv[i], "--no-avx2")) avx2 = false;
         else if (!strcmp(argv[i], "--avx2")) avx2 = true;
@@ -2232,7 +2509,16 @@ static void parse_cmdline_flags(int argc, char **argv, const char **disk_out, co
             if ((p = strstr(buf, "chimeravm_s3_autowake_ms=")))
                 autowake_ms = atoi(p + strlen("chimeravm_s3_autowake_ms="));
             if ((p = strstr(buf, "chimeravm_storage="))) storage_option(p + strlen("chimeravm_storage="));
-            if ((p = strstr(buf, "chimeravm_cpus=")) != NULL) g_ncpus = atoi(p + 15);
+            if (fw == FW_NATIVE && (p = strstr(buf, "chimeravm_fw="))) {
+                char fwbuf[32];
+                size_t fk = strcspn(p + 13, " \t\n\r");
+                if (fk >= sizeof(fwbuf)) fk = sizeof(fwbuf) - 1;
+                memcpy(fwbuf, p + 13, fk);
+                fwbuf[fk] = '\0';
+                fw = parse_firmware(fwbuf);
+            }
+            if (!requested && (p = strstr(buf, "chimeravm_cpus=")) != NULL)
+                requested = strtol(p + strlen("chimeravm_cpus="), NULL, 10);
             if (strstr(buf, "chimeravm_hda_pt=0")) g_enable_hda_pt = false;
             if (strstr(buf, "chimeravm_hda_pt=1")) g_enable_hda_pt = true;
             if (strstr(buf, "chimeravm_nvme_pt=0")) g_enable_nvme_pt = false;
@@ -2265,17 +2551,24 @@ static void parse_cmdline_flags(int argc, char **argv, const char **disk_out, co
         }
         fclose(f);
     }
-    int online = (int)sysconf(_SC_NPROCESSORS_ONLN);
-    if (g_ncpus <= 0) g_ncpus = online;
-    if (g_ncpus > online) g_ncpus = online;
-    if (g_ncpus < 1) g_ncpus = 1;
-    if (g_ncpus > CHIMERA_MAX_VCPUS) g_ncpus = CHIMERA_MAX_VCPUS;
+    /* Snapshot the full Linux topology before narrowing main's inherited mask. */
+    g_topology = linux_cpu_plan((int)sysconf(_SC_NPROCESSORS_ONLN), requested);
+    g_ncpus = g_topology.guest_vcpus;
+    int available = g_topology.host_cpus - g_topology.first_guest_host_cpu;
+    fprintf(stderr, "[AFFINITY] host_cpus=%d reserve_cpu0=%d requested=%ld guest_vcpus=%d%s\n",
+            g_topology.host_cpus, g_topology.first_guest_host_cpu, requested, g_ncpus,
+            g_ncpus > available ? " oversubscribed (wrapping guest bindings)" : "");
 }
 
 static void *svga3_fb_thread(void *arg) {
     (void)arg;
     while (__atomic_load_n(&g_svga3_fb_run, __ATOMIC_ACQUIRE) && !g_done) {
-        if (bm_bios_vga_enabled() && !bm_svga3_guest_display()) {
+        if (fw != FW_NATIVE) {
+            uint32_t *dst = (uint32_t *)g_vfb;
+            if (!bm_bochs_vga_blit_fb(dst, FB_W, FB_H, FB_W) &&
+                !bm_fwcfg_blit_ramfb(dst, FB_W, FB_H, FB_W) && fw == FW_SEABIOS)
+                bm_text_scanout(g_ram + 0xb8000, dst, FB_W, FB_H);
+        } else if (bm_bios_vga_enabled() && !bm_svga3_guest_display()) {
             pthread_mutex_lock(&g_dev_lock);
             bm_bios_render();
             pthread_mutex_unlock(&g_dev_lock);
@@ -2284,6 +2577,289 @@ static void *svga3_fb_thread(void *arg) {
         usleep(bm_svga3_guest_display() ? 250000 : 33000);
     }
     return NULL;
+}
+
+static const uint8_t *reset_code;
+static uint64_t reset_base;
+static uint8_t *read_fd_gz_exact(const char *gz_path, size_t len) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return NULL;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]); close(pfd[1]);
+        return NULL;
+    }
+    if (pid == 0) {
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[0]); close(pfd[1]);
+        execl("/bin/busybox", "busybox", "zcat", gz_path, (char *)NULL);
+        execlp("gzip", "gzip", "-dc", gz_path, (char *)NULL);
+        _exit(127);
+    }
+    close(pfd[1]);
+    uint8_t *buf = malloc(len);
+    size_t got = 0;
+    bool extra = false;
+    if (buf) {
+        while (got < len) {
+            ssize_t r = read(pfd[0], buf + got, len - got);
+            if (r < 0) { if (errno == EINTR) continue; break; }
+            if (r == 0) break;
+            got += (size_t)r;
+        }
+        uint8_t tail;
+        if (got == len && read(pfd[0], &tail, 1) > 0) extra = true;
+    }
+    close(pfd[0]);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (!buf || got != len || extra || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        free(buf);
+        fprintf(stderr, "[FW] bad gzip image %s (got=%zu expect=%zu)\n", gz_path, got, len);
+        return NULL;
+    }
+    return buf;
+}
+static uint8_t *read_fd_image(const char *name, size_t len) {
+    const char *dir = getenv("CHIMERA_FW_DIR");
+    if (!dir || !dir[0]) dir = "/usr/share/nullisa";
+    char path[256];
+    int pn = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    if (pn <= 0 || (size_t)pn >= sizeof(path)) return NULL;
+    FILE *in = fopen(path, "rb");
+    if (!in) {
+        char gz[260];
+        int gn = snprintf(gz, sizeof(gz), "%s/%s.gz", dir, name);
+        if (gn > 0 && (size_t)gn < sizeof(gz) && access(gz, R_OK) == 0)
+            return read_fd_gz_exact(gz, len);
+        perror(path);
+        return NULL;
+    }
+    uint8_t *buf = malloc(len);
+    bool ok = buf && fread(buf, 1, len, in) == len && fgetc(in) == EOF && !ferror(in);
+    fclose(in);
+    if (!ok) { free(buf); fprintf(stderr, "[FW] bad length %s\n", path); return NULL; }
+    return buf;
+}
+static uint8_t *build_ovmf_vars_template(size_t vars_len) {
+    /* Standard EDK2 OVMF 4M blank NVRAM layout (528 KiB = 0x84000):
+     *   0x00000..0x3ffff: NV_VARIABLE_STORE (FV header 0x48 + VariableStoreHeader 0x1c)
+     *   0x40000..0x41fff: NV_FTW_WORKING (32B working block header, WriteQueueSize=0x1fe0)
+     *   0x42000..0x83fff: NV_FTW_SPARE (all 0xff) */
+    uint8_t *nv = malloc(vars_len);
+    if (!nv) return NULL;
+    memset(nv, 0xff, vars_len);
+    if (vars_len == 0x84000U) {
+        static const uint8_t fv_and_var_hdr[0x64] = {
+            /* ZeroVector (0x00..0x0f) */
+            0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+            /* FileSystemGuid = gEfiSystemNvDataFvGuid (0x10..0x1f) */
+            0x8d,0x2b,0xf1,0xff,0x96,0x76,0x8b,0x4c,0xa9,0x85,0x27,0x47,0x07,0x5b,0x4f,0x50,
+            /* FvLength=0x84000, Signature="_FVH", Attributes=0x00040c36 (0x20..0x2f) */
+            0x00,0x40,0x08,0x00,0x00,0x00,0x00,0x00,0x5f,0x46,0x56,0x48,0x36,0x0c,0x04,0x00,
+            /* HeaderLength=0x48, Checksum=0xab78, Ext=0, Rev=2, BlockMap={0x84, 0x1000} (0x30..0x3f) */
+            0x48,0x00,0x78,0xab,0x00,0x00,0x00,0x02,0x84,0x00,0x00,0x00,0x00,0x10,0x00,0x00,
+            /* BlockMap terminator {0, 0} (0x40..0x47) */
+            0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+            /* VARIABLE_STORE_HEADER: Signature = gEfiAuthenticatedVariableGuid (0x48..0x57) */
+            0x78,0x2c,0xf3,0xaa,0x7b,0x94,0x9a,0x43,0xa1,0x80,0x2e,0x14,0x4e,0xc3,0x77,0x92,
+            /* Size = 0x40000 - 0x48 = 0x3ffb8, Format=0x5A, State=0xFE, Reserved=0 (0x58..0x63) */
+            0xb8,0xff,0x03,0x00,0x5a,0xfe,0x00,0x00,0x00,0x00,0x00,0x00,
+        };
+        static const uint8_t ftw_hdr[0x20] = {
+            /* Signature = gEdkiiWorkingBlockSignatureGuid */
+            0x2b,0x29,0x58,0x9e,0x68,0x7c,0x7d,0x49,0xa0,0xce,0x65,0x00,0xfd,0x9f,0x1b,0x95,
+            /* Crc=0x03f233e2, State=0xfe (Valid), Reserved=0xffffff, WriteQueueSize=0x1fe0 */
+            0xe2,0x33,0xf2,0x03,0xfe,0xff,0xff,0xff,0xe0,0x1f,0x00,0x00,0x00,0x00,0x00,0x00,
+        };
+        memcpy(nv, fv_and_var_hdr, sizeof(fv_and_var_hdr));
+        memcpy(nv + 0x40000U, ftw_hdr, sizeof(ftw_hdr));
+    }
+    return nv;
+}
+static void sync_bochs_direct_lfb(void) {
+    if (fw == FW_NATIVE || !bm_bochs_vga_active() || !g_priv || !g_vfb) return;
+    if (g_info.fb_size < (8ULL << 20)) return;
+    const size_t direct_sz = 4ULL << 20;
+    uint64_t base = bm_bochs_vga_lfb_gpa();
+    bool valid = (base >= 0x40000000ULL && base < 0xFF000000ULL &&
+                  (base & 0xFFFFFU) == 0 && base >= bm_low(g_ram_size));
+    uint64_t target = valid ? base : 0ULL;
+    if (target == g_bochs_direct_gpa) return;
+    if (g_bochs_direct_gpa) {
+        memset(g_priv + OFF_PAGEINFO + (g_bochs_direct_gpa >> 12), 0, direct_sz >> 12);
+    }
+    volatile uint64_t *bm_env = (volatile uint64_t *)(g_priv + OFF_MON_DATA + 0x82000ULL);
+    if (target) {
+        uint8_t *direct_va = g_vfb + (4ULL << 20);
+        bm_bochs_vga_set_direct_vram(direct_va, direct_sz);
+        bm_env[3] = target;                       /* fb_gpa */
+        bm_env[4] = g_info.fb_pa + (4ULL << 20);  /* fb_pa */
+        bm_env[5] = direct_sz;                    /* fb_size */
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        memset(g_priv + OFF_PAGEINFO + (target >> 12), PI_DIRECT, direct_sz >> 12);
+    } else {
+        bm_env[5] = 0;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        bm_bochs_vga_set_direct_vram(NULL, 0);
+    }
+    g_bochs_direct_gpa = target;
+}
+
+static bool load_firmware(void) {
+    bool ovmf = fw == FW_OVMF;
+    size_t n = ovmf ? 3653632U : 262144U;
+    uint8_t *code = read_fd_image(ovmf ? "ovmf_code.fd" : "seabios.bin", n);
+    if (!code) return false;
+    uint8_t *vars = NULL;
+    size_t vars_len = ovmf ? (BM_PFLASH_SIZE - n) : 0U;
+    if (ovmf) vars = build_ovmf_vars_template(vars_len);
+    bool ok = ovmf ? (vars && bm_pflash_init_ovmf(code, n, vars, vars_len))
+                   : bm_pflash_init_seabios(code, n);
+    free(vars);
+    free(code);
+    if (!ok || !bind_reset_rom()) return false;
+    reset_base = (1ULL << 32) - n;
+    size_t span = 0;
+    reset_code = bm_pflash_code_ptr(reset_base, &span);
+    if (!reset_code || span != n) return false;
+    uint8_t *vga = ovmf ? NULL : read_fd_image("vgabios-stdvga.bin", 39424U);
+    if (!ovmf && !vga) return false;
+    ok = bm_bochs_vga_init(BM_BOCHS_VGA_DEFAULT_DEV, vga, vga ? 39424U : 0U);
+    free(vga);
+    if (ok) {
+        g_bochs_direct_gpa = 0;
+        sync_bochs_direct_lfb();
+    }
+    return ok && publish_firmware_tables(packed_ram);
+}
+static const uint8_t *reset_fetch(void *ctx, uint64_t g, size_t n) {
+    (void)ctx;
+    if (g >= reset_base && g < (1ULL << 32) && n <= (1ULL << 32) - g)
+        return reset_code + (g - reset_base);
+    if (g >= 0x100000ULL) return NULL;
+    size_t span = 0;
+    const uint8_t *p = bm_pflash_code_ptr(g, &span);
+    return p && span >= n ? p : NULL;
+}
+static bool pam_r(void *ctx, uint64_t g) {
+    (void)ctx;
+    return bm_pflash_low_is_ram_read(g);
+}
+static bool pam_w(void *ctx, uint64_t g) {
+    (void)ctx;
+    return bm_pflash_low_is_ram_write(g);
+}
+/* BSP only, before RUN. Use the production HC_PORT and HC_MMIO switch. */
+static uint64_t bus_cycle(void *ctx, unsigned hc, uint64_t addr, int n,
+                          bool wr, uint64_t val) {
+    EngineCtx *bsp = ctx;
+    bsp->req_a[0] = addr;
+    bsp->req_a[1] = (uint64_t)n;
+    bsp->req_a[2] = wr ? 1ULL : 0ULL;
+    bsp->req_a[3] = val;
+    bsp->req_a[4] = 0;
+    bsp->req_r[0] = UINT64_MAX;
+    handle_hostcall(0, bsp, hc);
+    return bsp->req_r[0];
+}
+static uint64_t reset_read(void *ctx, uint64_t g, int n) {
+    if (g >= 0xa0000ULL && g < 0xc0000ULL && n > 0 && (uint64_t)n <= 0xc0000ULL - g) {
+        uint64_t v = 0;
+        memcpy(&v, g_ram + g, (size_t)n);
+        return v;
+    }
+    if (g >= 0xc0000ULL && g < 0x100000ULL) return bm_pflash_low_rom_read(g, n);
+    return bus_cycle(ctx, HC_MMIO, g, n, false, 0);
+}
+static void reset_write(void *ctx, uint64_t g, int n, uint64_t val) {
+    if (g >= 0xa0000ULL && g < 0xc0000ULL && n > 0 && (uint64_t)n <= 0xc0000ULL - g) {
+        memcpy(g_ram + g, &val, (size_t)n);
+        return;
+    }
+    if (g >= 0xc0000ULL && g < 0x100000ULL) return; /* PAM-disabled RAM writes */
+    (void)bus_cycle(ctx, HC_MMIO, g, n, true, val);
+}
+static uint32_t reset_in(void *ctx, uint16_t p, int n) {
+    return (uint32_t)bus_cycle(ctx, HC_PORT, p, n, false, 0);
+}
+static void reset_out(void *ctx, uint16_t p, int n, uint32_t v) {
+    (void)bus_cycle(ctx, HC_PORT, p, n, true, v);
+}
+static uint64_t reset_msr_read(void *ctx, uint32_t m) {
+    (void)ctx;
+    uint64_t value = 0;
+    if (m != 0xc0000080U && !bm_pc_rdmsr(m, &value))
+        fprintf(stderr, "[FW] unknown RDMSR %x\n", m);
+    return value;
+}
+static void reset_msr_write(void *ctx, uint32_t m, uint64_t value) {
+    (void)ctx;
+    if (m != 0xc0000080U && !bm_pc_wrmsr(m, value))
+        fprintf(stderr, "[FW] unknown WRMSR %x\n", m);
+}
+static void reset_cpuid(void *ctx, uint32_t leaf, uint32_t sub, uint32_t out[4]) {
+    (void)ctx;
+    bm_pc_cpuid(leaf, sub, out);
+}
+static int reset_irq(void *ctx, bool halted) {
+    (void)ctx;
+    (void)halted;
+    pthread_mutex_lock(&g_dev_lock);
+    uint32_t vec = bm_pc_poll_irq(true);
+    pthread_mutex_unlock(&g_dev_lock);
+    return vec ? (int)vec : -1;
+}
+static bool reset_stop(void *ctx) {
+    (void)ctx;
+    return g_done != 0;
+}
+static bool start_firmware(EngineCtx *bsp) {
+    const BmFwExecOps ops = {
+        .mem_read = reset_read, .mem_write = reset_write, .fetch_rom = reset_fetch,
+        .is_low_ram_read = pam_r, .is_low_ram_write = pam_w, .io_read = reset_in,
+        .io_write = reset_out, .rdmsr = reset_msr_read, .wrmsr = reset_msr_write,
+        .cpuid = reset_cpuid, .poll_irq = reset_irq, .should_stop = reset_stop,
+    };
+    linux_display_start(g_vfb, FB_W, FB_H, FB_W);
+    linux_set_input_hooks(dev_lock_cb, dev_unlock_cb, input_notify_cb);
+    linux_input_start(FB_W, FB_H);
+    __atomic_store_n(&g_svga3_fb_run, true, __ATOMIC_RELEASE);
+    if (pthread_create(&g_svga3_fb_th, NULL, svga3_fb_thread, NULL)) {
+        __atomic_store_n(&g_svga3_fb_run, false, __ATOMIC_RELEASE);
+        return false;
+    }
+    const char *name = fw == FW_OVMF ? "OVMF" : "SeaBIOS";
+    fprintf(stderr, "[%s] reset FFFFFFF0\n", name);
+    BmBiosCpu state;
+    BmFwExecStats st;
+    bm_pc_reset_phase(true);
+    int rc = bm_fw_exec_run_stats(packed_ram, g_ram_size, &ops, bsp, &state,
+                                  5000000000ULL, &st);
+    bm_pc_reset_phase(false);
+    if (rc != BM_FW_HANDOFF_LONG64 || g_done) {
+        fprintf(stderr, "[%s] stop rc=%d steps=%llu ip=%x cr0=%x pc=%llx op=%x %s\n", name, rc,
+                (unsigned long long)st.steps, state.ip, state.cr[0],
+                (unsigned long long)st.fault_pc, st.fault_opcode, st.fault_reason);
+        if (__atomic_exchange_n(&g_svga3_fb_run, false, __ATOMIC_ACQ_REL))
+            pthread_join(g_svga3_fb_th, NULL);
+        if (rc == BM_FW_RESET) power_result = 81;
+        return false;
+    }
+    /* Materialize any low ROM-readable PAM slices into RAM before entering EL1 monitor. */
+    for (uint64_t a = 0xc0000ULL; a < 0x100000ULL; a += 4096ULL) {
+        if (!bm_pflash_low_is_ram_read(a)) {
+            size_t span = 0;
+            const uint8_t *rp = bm_pflash_code_ptr(a, &span);
+            if (rp && span >= 4096U) memcpy(g_ram + a, rp, 4096U);
+        }
+    }
+    install_bios_cpu(bsp, state);
+    bsp->apic_enabled = (state.apic >> 11) & 1U;
+    g_os_handoff = true;
+    fprintf(stderr, "[%s] LM rip=%x cr3=%x steps=%llu\n", name, state.ip, state.cr[3],
+            (unsigned long long)st.steps);
+    return true;
 }
 
 static BmRamFile files[BM_MAX_RAM_FILES];
@@ -2310,7 +2886,228 @@ int picker_files(void) {
     return nfiles;
 }
 
+static uint64_t g_boot_t0_ns;
+static pthread_t g_bg_prep_th;
+static pthread_mutex_t g_bg_prep_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool g_bg_prep_started, g_bg_prep_joined, g_bg_prep_ok;
+static bool g_priv_hi_mapped, g_svga3_dma_prezeroed, g_nvme_pt_inited;
+static _Atomic bool g_bg_prep_abort;
+static const char *g_bg_net_arg;
+static char g_bg_prep_err[192];
+
+static void wait_aot_stage_file(void) {
+    const char *done_path = getenv("CHIMERA_AOT_STAGE_DONE");
+    if (!done_path || !done_path[0]) return;
+    for (int i = 0; i < 500; i++) {
+        if (access(done_path, F_OK) == 0) return;
+        if (atomic_load_explicit(&g_bg_prep_abort, memory_order_relaxed)) return;
+        usleep(10000);
+    }
+}
+
+static void *bg_prep_thread(void *arg) {
+    (void)arg;
+    uint64_t t0 = storage_ns();
+    const size_t half = 1ULL << 30;
+    const int mflags = MAP_FIXED | MAP_SHARED;
+    if (mmap(g_priv, half, PROT_READ | PROT_WRITE, mflags, g_dev_fd, CHIMERA_MMAP_PRIV_OFF) == MAP_FAILED ||
+        (!g_priv_hi_mapped &&
+         mmap(g_priv + half, half, PROT_READ | PROT_WRITE, mflags, g_dev_fd, CHIMERA_MMAP_PRIV_HI) == MAP_FAILED) ||
+        !map_guest_ram_into(g_ram, g_dev_fd, g_ram_size) ||
+        (fw != FW_NATIVE && !map_packed_guest_ram(g_dev_fd, g_ram_size))) {
+        snprintf(g_bg_prep_err, sizeof(g_bg_prep_err), "mmap /dev/chimeravm failed: %s", strerror(errno));
+        return NULL;
+    }
+    uint64_t t_mmap = storage_ns();
+
+    if (g_svga3_dma_prezeroed && g_info.priv_size >= (1984ULL << 20)) {
+        parallel_zero_range(g_priv, 1920ULL << 20, &g_bg_prep_abort);
+        /* First 1 MiB of SVGA3 DMA (1920..1921 MiB) was pre-zeroed synchronously for Boot Picker;
+         * zero the remaining 63 MiB (1921..1984 MiB) + tail in background while Picker is live. */
+        parallel_zero_range(g_priv + (1921ULL << 20), 63ULL << 20, &g_bg_prep_abort);
+        if (g_info.priv_size > (1984ULL << 20))
+            parallel_zero_range(g_priv + (1984ULL << 20), g_info.priv_size - (1984ULL << 20), &g_bg_prep_abort);
+    } else {
+        parallel_zero_range(g_priv, g_info.priv_size, &g_bg_prep_abort);
+    }
+    parallel_zero_guest_ram(&g_bg_prep_abort);
+    if (atomic_load_explicit(&g_bg_prep_abort, memory_order_relaxed))
+        return NULL;
+    uint64_t t_zero = storage_ns();
+
+    if (!load_monitor_elf()) {
+        snprintf(g_bg_prep_err, sizeof(g_bg_prep_err), "load_monitor_elf() failed");
+        return NULL;
+    }
+
+    /* Mark RAM + FB (PI_DIRECT) in PageInfo */
+    memset(g_priv + OFF_PAGEINFO, PI_RAM, bm_low(g_ram_size) >> 12);
+    if (bm_high(g_ram_size))
+        memset(g_priv + OFF_PAGEINFO + (BM_HIGH_RAM_BASE >> 12), PI_RAM, bm_high(g_ram_size) >> 12);
+    uint64_t fb_start = FB_GPA >> 12, fb_cnt = (g_info.fb_size + 4095ULL) >> 12;
+    if (g_info.fb_gpa != FB_GPA || g_info.fb_size < 4ULL * FB_W * FB_H) {
+        snprintf(g_bg_prep_err, sizeof(g_bg_prep_err), "unexpected kernel FB geometry");
+        return NULL;
+    }
+    memset(g_priv + OFF_PAGEINFO + fb_start, fw == FW_NATIVE ? PI_DIRECT : 0, fb_cnt);
+
+    setup = (struct chimera_setup){
+        .mon_vectors_va = engine_sym_mon_vectors,
+        .mon_init_va    = engine_sym_mon_init,
+        .fb_pa          = g_info.fb_pa,
+        .fb_size        = g_info.fb_size,
+        .num_vcpus      = (uint32_t)g_ncpus,
+    };
+    if (ioctl(g_dev_fd, CHIMERA_IOC_SETUP_MON, &setup) != 0) {
+        snprintf(g_bg_prep_err, sizeof(g_bg_prep_err), "CHIMERA_IOC_SETUP_MON failed: %s", strerror(errno));
+        return NULL;
+    }
+
+    *hv_shared() = (HvSharedBlock){.magic = 0x4856454E4C494748ULL, .version = 1, .enabled = 1};
+
+    TrConfig tc;
+    memset(&tc, 0, sizeof(tc));
+    tc.priv = g_priv;
+    tc.ram = g_ram;
+    tc.ram_size = g_ram_size;
+    tc.precise_flags = !g_enable_t2;
+    tc.stub_lookup = engine_sym_stub_base;
+    tc.stub_ret_miss = engine_sym_stub_base + 0x80;
+    tc.stub_pushf = engine_sym_stub_base + 0x100;
+    tc.stub_sahf = engine_sym_stub_base + 0x180;
+    bm_pc_set_avx2(avx2);
+    uint32_t features[4];
+    bm_pc_cpuid(7, 0, features);
+    tc.has_tzcnt_lzcnt = !!(features[1] & 8);
+    fprintf(stderr, "[ISA] avx2 requested=%d advertised=%d\n", avx2, !!(features[1] & 32));
+    tc.hybrid = false;
+
+    for (int i = 0; i < g_ncpus; i++) {
+        EngineCtx *ci = ctx_for_cpu(i);
+        ci->apic_id = (uint32_t)i << 24;
+        ci->apic_enabled = 1;
+        ci->apic_svr = 0x1FF;
+        ci->apic_base = 0xFEE00000ULL;
+        ci->apic_lvt_timer = 0x10000;
+        for (int j = 0; j < 5; j++) ci->apic_lvt[j] = 0x10000;
+        ci->ram_size = g_ram_size;
+        ci->hybrid = 0;
+        ci->model_kernel = 1;
+        ci->hugepages_disabled = hugepage ? 14 : 15;
+        ci->tsc_den = 1;
+        ci->resume_mxcsr = 0x1F80;
+        ci->fcw = 0x37F;
+        ci->df = 1;
+        ci->rflags_sys = 0x202;
+        ci->spsr = 1ULL << 29;
+        ci->cr0 = 0x80010033ULL;
+        ci->cr4 = 0x620ULL;
+        ci->efer = 0xD01ULL;
+        ci->avx_disabled = !avx2;
+        ci->xcr0 = 1ULL;
+        ci->dr[6] = 0xFFFF0FF0ULL;
+        ci->dr[7] = 0x400ULL;
+        ci->vcpu_count = (uint32_t)g_ncpus;
+    }
+
+    reset_platform();
+    shadow_args = (ShadowArgs){g_dev_fd, g_ram, g_priv, g_ram_size, g_info.ram_pa,
+                               g_info.priv_upper_pa, g_info.priv_size, post_message, irq_fast_notify};
+    if (g_enable_vmxnet3_pt) bm_vmxnet3_pt_init(shadow_args);
+    for (unsigned i = 2; i <= 5; i++)
+        if (i != 3 || !bm_vmxnet3.active)
+            bm_msi_init(i, i == 3 ? 0xc8 : i == 4 ? 0x50 : 0, -1, post_message);
+    bm_e1000_pt_set_irq_notify(net_irq);
+    if (!bm_vmxnet3.active && (!g_enable_e1000_pt || g_info.priv_size < (1988ULL << 20) ||
+        !bm_e1000_pt_init(g_dev_fd, g_ram, g_ram_size, g_info.ram_pa,
+                          g_priv + (1986ULL << 20), g_info.priv_upper_pa - (1ULL << 30) + (1986ULL << 20), 2ULL << 20))) {
+        fprintf(stderr, "[E1000-PT] disabled/unavailable -> software E1000\n");
+        linux_net_open(g_bg_net_arg);
+        uint8_t mac[6] = {0x02, 0xCA, 0xFE, 0xBA, 0xBE, 0x01};
+        bm_host_net_get_mac(mac);
+        bm_e1000_set_irq_notify(irq_fast_notify);
+        bm_e1000_init(g_ram, g_ram_size, mac);
+    }
+    if (bm_e1000_pt_active()) g_irq_fast->poll_interval_ticks = bm_pc_cntfrq() / 10ULL;
+    storage_reset();
+    bm_uhci_init(g_ram, bm_low(g_ram_size));
+    bm_hda_set_irq_notify(irq_fast_notify);
+
+    if (bm_svga3_pt_active()) {
+        uint32_t sdom = 0;
+        uint8_t sbus = 0, sdev = 0, sfn = 0;
+        if (bm_svga3_pt_host_bdf(&sdom, &sbus, &sdev, &sfn))
+            bm_pci_pt_exclude_bdf(sdom, sbus, sdev, sfn);
+        bm_pci_pt_reserve_gpa(BM_SVGA3_BAR0_GPA, BM_SVGA3_BAR0_GPA + BM_SVGA3_BAR0_MAX);
+        bm_pci_pt_reserve_gpa(BM_SVGA3_BAR2_GPA, BM_SVGA3_BAR2_GPA + BM_SVGA3_BAR2_MAX);
+    }
+
+    wait_aot_stage_file();
+    if (atomic_load_explicit(&g_bg_prep_abort, memory_order_relaxed))
+        return NULL;
+
+    tc.enable_vm3dmp_hw_vsync = bm_svga3_pt_active();
+    tc.invalidation_membership = sysconf(_SC_PHYS_PAGES) * (long long)sysconf(_SC_PAGESIZE) >= (2LL << 30);
+    if (fw != FW_NATIVE && !load_firmware()) {
+        snprintf(g_bg_prep_err, sizeof(g_bg_prep_err), "load_firmware() failed");
+        return NULL;
+    }
+    tr_init(&tc);
+
+    const uint64_t hda_off = 1984ULL << 20;
+    if (g_enable_hda_pt && g_info.priv_size >= hda_off + (128U << 10))
+        bm_hda_pt_init(g_dev_fd, g_ram, g_ram_size, g_info.ram_pa,
+                       g_priv + hda_off, g_info.priv_upper_pa - (1ULL << 30) + hda_off, 128U << 10, audio_irq);
+    bm_hda_init(g_ram, g_ram_size, g_info.ram_pa);
+    if (bm_ahci_pt_probe_host(g_dev_fd))
+        bm_pci_pt_exclude_bdf(0, 0, 0x11, 0);
+    if (fw == FW_NATIVE) bm_pci_pt_init(g_dev_fd, g_ram, g_ram_size, g_info.ram_pa);
+    bm_vmware_bd_init(g_info.ram_size, FB_W, FB_H);
+    bm_vmware_bd_set_ram(g_ram, g_ram_size);
+    bm_vmware_bd_set_host_fd(g_dev_fd);
+
+    memcpy(monitor_initial, g_priv + OFF_MON_DATA, sizeof monitor_initial);
+    for (int i = 0; i < g_ncpus; i++)
+        initial_cpu[i] = *ctx_for_cpu(i);
+
+    g_bg_prep_ok = true;
+    uint64_t t_end = storage_ns();
+    fprintf(stderr, "[BOOT-TIME] bg_prep done=%llu ms (mmap=%llu zero=%llu dev+tr=%llu)\n",
+            (unsigned long long)((t_end - t0) / 1000000ULL),
+            (unsigned long long)((t_mmap - t0) / 1000000ULL),
+            (unsigned long long)((t_zero - t_mmap) / 1000000ULL),
+            (unsigned long long)((t_end - t_zero) / 1000000ULL));
+    return NULL;
+}
+
+static void bg_prep_wait(void) {
+    pthread_mutex_lock(&g_bg_prep_lock);
+    if (g_bg_prep_started && !g_bg_prep_joined) {
+        uint64_t w0 = storage_ns();
+        pthread_join(g_bg_prep_th, NULL);
+        g_bg_prep_joined = true;
+        uint64_t wms = (storage_ns() - w0) / 1000000ULL;
+        if (wms > 0)
+            fprintf(stderr, "[BOOT-TIME] picker waited %llu ms for bg_prep\n", (unsigned long long)wms);
+    }
+    pthread_mutex_unlock(&g_bg_prep_lock);
+}
+
+static void bg_prep_abort_and_join(void) {
+    atomic_store_explicit(&g_bg_prep_abort, true, memory_order_release);
+    bg_prep_wait();
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--print-aot-stamp")) {
+#ifdef CHIMERA_AOT_ABI_STAMP
+        printf("0x%016llx\n", (unsigned long long)CHIMERA_AOT_ABI_STAMP);
+        return 0;
+#else
+        return 1;
+#endif
+    }
+    g_boot_t0_ns = storage_ns();
     const char *disk_arg = NULL, *net_arg = NULL;
     signal(SIGUSR1, sigusr1_noop);
     {
@@ -2328,6 +3125,15 @@ int main(int argc, char **argv) {
         sigaction(SIGABRT, &sa, NULL);
     }
     parse_cmdline_flags(argc, argv, &disk_arg, &net_arg);
+    if (fw != FW_NATIVE) {
+        g_enable_svga3_pt = g_enable_ahci_pt = g_enable_hda_pt = false;
+        g_enable_nvme_pt = g_enable_xhci_pt = g_enable_vmxnet3_pt = g_enable_e1000_pt = false;
+        if (g_forced_mode == STORAGE_PROBE)
+            g_forced_mode = fw == FW_SEABIOS ? STORAGE_IDE : STORAGE_AHCI;
+    }
+    g_bg_net_arg = net_arg;
+    /* Event, display, input and power threads inherit main's service mask. */
+    if (linux_background_affinity() && g_topology.first_guest_host_cpu) return 1;
     linux_idle_init(g_ncpus);
     if (pipe2(wake_pipe, O_NONBLOCK | O_CLOEXEC)) { perror("S3 pipe"); return 1; }
 
@@ -2351,19 +3157,16 @@ int main(int argc, char **argv) {
     }
 
     g_ram_size = bm_top(g_info.ram_size);
-    fprintf(stderr,"[RAM] guest=%llu MiB low=%llu high=%llu top=%llx hugepage=%d\n", (bm_addr)g_info.ram_size>>20,bm_low(g_ram_size)>>20,bm_high(g_ram_size)>>20,(bm_addr)g_ram_size,hugepage);
-    packed_ram = mmap(NULL, g_info.ram_size,  PROT_READ | PROT_WRITE, MAP_SHARED, g_dev_fd, CHIMERA_MMAP_RAM_OFF);
-    g_ram = packed_ram == MAP_FAILED ? MAP_FAILED : guest_view(g_dev_fd, g_ram_size);
+    fprintf(stderr, "[RAM] guest=%llu MiB low=%llu high=%llu top=%llx hugepage=%d\n",
+            (bm_addr)g_info.ram_size >> 20, bm_low(g_ram_size) >> 20, bm_high(g_ram_size) >> 20,
+            (bm_addr)g_ram_size, hugepage);
+
+    /* Instant Boot Picker fast-path: reserve fixed VA ranges for RAM/PRIV (0 ms),
+     * map only 8 MiB VFB (+ upper PRIV if SVGA3-PT needs its 64 MiB DMA arena),
+     * and offload the 10 GiB mmap + parallel multi-core zero + monitor/device/AOT
+     * init to bg_prep_thread while the Boot Picker is already live on screen. */
+    g_ram  = mmap(NULL, g_ram_size,       PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     g_priv = mmap(NULL, g_info.priv_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (g_priv != MAP_FAILED) {
-        const size_t half = 1ULL << 30;
-        const int flags = MAP_FIXED | MAP_SHARED;
-        if (mmap(g_priv, half, PROT_READ | PROT_WRITE, flags, g_dev_fd, CHIMERA_MMAP_PRIV_OFF) == MAP_FAILED ||
-            mmap(g_priv + half, half, PROT_READ | PROT_WRITE, flags, g_dev_fd, CHIMERA_MMAP_PRIV_HI) == MAP_FAILED) {
-            munmap(g_priv, g_info.priv_size);
-            g_priv = MAP_FAILED;
-        }
-    }
     g_vfb  = mmap(NULL, g_info.fb_size,   PROT_READ | PROT_WRITE, MAP_SHARED, g_dev_fd, CHIMERA_MMAP_FB_OFF);
     if (g_ram == MAP_FAILED || g_priv == MAP_FAILED || g_vfb == MAP_FAILED) {
         char detail[192];
@@ -2372,195 +3175,97 @@ int main(int argc, char **argv) {
         sleep(3);
         return 1;
     }
-    g_bm_fb_pa = (uint64_t)(uintptr_t)g_vfb; /* userspace pointer for bm_uefi_x64 splash */
-    memset(g_priv, 0, g_info.priv_size);
-    memset(packed_ram, 0, g_info.ram_size);
+    g_bm_fb_pa = (uint64_t)(uintptr_t)g_vfb;
     memset(g_vfb, 0, g_info.fb_size);
     fb_console_init((uint32_t *)g_vfb, FB_W, FB_H, FB_W, 0);
 
-    if (!load_monitor_elf()) {
-        fb_console_show_error_screen("MONITOR LOAD FAILED", "load_monitor_elf() failed");
-        sleep(3);
-        return 1;
-    }
-
-    /* Mark RAM + FB (PI_DIRECT) in PageInfo */
-    memset(g_priv + OFF_PAGEINFO, PI_RAM, bm_low(g_ram_size) >> 12);
-    if (bm_high(g_ram_size))
-        memset(g_priv + OFF_PAGEINFO + (BM_HIGH_RAM_BASE >> 12), PI_RAM, bm_high(g_ram_size) >> 12);
-    uint64_t fb_start = FB_GPA >> 12, fb_cnt = (g_info.fb_size + 4095ULL) >> 12;
-    for (uint64_t i = 0; i < fb_cnt; i++) g_priv[OFF_PAGEINFO + fb_start + i] = PI_DIRECT;
-
-    /* Ask kernel EL1 driver to install host_ttbr0 & trampoline */
-    setup = (struct chimera_setup){
-        .mon_vectors_va = engine_sym_mon_vectors,
-        .mon_init_va    = engine_sym_mon_init,
-        .fb_pa          = g_info.fb_pa,
-        .fb_size        = g_info.fb_size,
-        .num_vcpus      = (uint32_t)g_ncpus,
-    };
-    if (ioctl(g_dev_fd, CHIMERA_IOC_SETUP_MON, &setup) != 0) {
-        char detail[192];
-        snprintf(detail, sizeof(detail), "CHIMERA_IOC_SETUP_MON failed: %s", strerror(errno));
-        fb_console_show_error_screen("MONITOR SETUP FAILED", detail);
-        sleep(3);
-        return 1;
-    }
-
-    *hv_shared()=(HvSharedBlock){.magic=0x4856454E4C494748ULL,.version=1,.enabled=1};
-
-    /* Initialize CEngine translator WITH REAL pthreads + optional Tier-2 */
-    TrConfig tc;
-    memset(&tc, 0, sizeof(tc));
-    tc.priv = g_priv;
-    tc.ram = g_ram;
-    tc.ram_size = g_ram_size;
-    tc.precise_flags = !g_enable_t2;
-    tc.stub_lookup = engine_sym_stub_base;
-    tc.stub_ret_miss = engine_sym_stub_base + 0x80;
-    tc.stub_pushf = engine_sym_stub_base + 0x100;
-    tc.stub_sahf = engine_sym_stub_base + 0x180;
-    bm_pc_set_avx2(avx2);
-    uint32_t features[4];
-    bm_pc_cpuid(7, 0, features);
-    tc.has_tzcnt_lzcnt = !!(features[1] & 8);
-    fprintf(stderr, "[ISA] avx2 requested=%d advertised=%d\n", avx2, !!(features[1] & 32));
-    tc.hybrid = false; /* BareMetal standalone device model (no QEMU TCG); mon_irq() exits via HC_IRQ directly */
-
-
-    for (int i = 0; i < g_ncpus; i++) {
-        EngineCtx *ci = ctx_for_cpu(i);
-        ci->apic_id = (uint32_t)i << 24;
-        ci->apic_enabled = 1;
-        ci->apic_svr = 0x1FF;
-        ci->apic_base = 0xFEE00000ULL;
-        ci->apic_lvt_timer = 0x10000;
-        for (int j = 0; j < 5; j++) ci->apic_lvt[j] = 0x10000;
-        ci->ram_size = g_ram_size;
-        ci->hybrid = 0; /* standalone mode: MSR/HLT/FX/CR8 handled by bm_pc.c, mon_irq() always exits to Linux via HC_IRQ */
-        ci->model_kernel = 1;
-        ci->hugepages_disabled = hugepage ? 14 : 15;
-        ci->tsc_den = 1;
-        ci->resume_mxcsr = 0x1F80;
-        ci->fcw = 0x37F;
-        ci->df = 1;
-        ci->rflags_sys = 0x202;
-        ci->spsr = 1ULL << 29;
-        ci->cr0 = 0x80010033ULL;
-        ci->cr4 = 0x620ULL;
-        ci->efer = 0xD01ULL;
-        ci->avx_disabled = !avx2;
-        ci->xcr0 = 1ULL;
-        ci->dr[6] = 0xFFFF0FF0ULL;
-        ci->dr[7] = 0x400ULL;
-        ci->vcpu_count = (uint32_t)g_ncpus;
-    }
-
+    uint64_t t_disk0 = storage_ns();
     if (!linux_disk_open(disk_arg)) {
         fb_console_show_error_screen("NO BOOT MEDIA FOUND",
                                      "ERROR: no guest disk or optical media found");
         sleep(3);
         return 1;
     }
+    uint64_t t_disk1 = storage_ns();
     snprintf(g_disk_arg_saved, sizeof(g_disk_arg_saved), "%s", linux_disk_path());
-    linux_hw_inventory_dump();
-    reset_platform();
     bm_uefi_x64_set_cpu_count(g_ncpus);
-    /* musl sysconf counts allowed CPUs. APs inherit BSP affinity. */
-    n_host=sysconf(_SC_NPROCESSORS_ONLN);
-    // Service threads inherit this mask. vcpu_thread explicitly binds each AP/BSP.
-    if (n_host > 1) {
-        cpu_set_t workers;
-        CPU_ZERO(&workers);
-        /* IRQ workers already use 1..4. Exclude the remaining APs
-         * from the inherited service mask as well. */
-        for (int i = 1; i < n_host && i < 5; ++i) CPU_SET(i, &workers);
-        pthread_setaffinity_np(pthread_self(), sizeof workers, &workers);
-    }
-    shadow_args=(ShadowArgs){g_dev_fd,g_ram,g_priv,g_ram_size,g_info.ram_pa,g_info.priv_upper_pa,g_info.priv_size,post_message,irq_fast_notify};
-    nvme_boot=g_enable_nvme_pt && strstr(g_disk_arg_saved,"nvme");
-    if(g_enable_nvme_pt && !nvme_boot)bm_nvme_pt_init(shadow_args);
-    if(g_enable_vmxnet3_pt)bm_vmxnet3_pt_init(shadow_args);
-    for(unsigned i=2;i<=5;i++) if(i!=3 || !bm_vmxnet3.active)
-        bm_msi_init(i,i==3?0xc8:i==4?0x50:0,-1,post_message);
-    bm_e1000_pt_set_irq_notify(net_irq);
-    if (!bm_vmxnet3.active && (!g_enable_e1000_pt || g_info.priv_size < (1988ULL << 20) ||
-        !bm_e1000_pt_init(g_dev_fd, g_ram, g_ram_size, g_info.ram_pa,
-                          g_priv + (1986ULL << 20), g_info.priv_upper_pa - (1ULL << 30) + (1986ULL << 20), 2ULL << 20))) {
-        fprintf(stderr, "[E1000-PT] disabled/unavailable -> software E1000\n");
-        linux_net_open(net_arg);
-        uint8_t mac[6] = {0x02, 0xCA, 0xFE, 0xBA, 0xBE, 0x01};
-        bm_host_net_get_mac(mac);
-        bm_e1000_set_irq_notify(irq_fast_notify);
-        bm_e1000_init(g_ram, g_ram_size, mac);
-    }
-    if (bm_e1000_pt_active()) g_irq_fast->poll_interval_ticks = bm_pc_cntfrq() / 10ULL;
-    storage_reset();
-    bm_uhci_init(g_ram, bm_low(g_ram_size));
-    bm_hda_set_irq_notify(irq_fast_notify);
-
-    bm_svga3_pt_set_irq_notify(display_irq);
-    if (g_enable_svga3_pt) {
-        /* 64 MiB contiguous CMA DMA arena at g_priv + 1920 MiB (above OFF_PCMAP2 end @ 1820 MiB, < 2048 MiB PRIV_SIZE). */
-        if (bm_svga3_pt_init(g_dev_fd, g_ram, g_ram_size, g_info.ram_pa,
-                             g_priv + (1920ULL << 20), g_info.priv_upper_pa - (1ULL << 30) + (1920ULL << 20),
-                             64ULL << 20, FB_W, FB_H)) {
-            uint32_t sdom = 0;
-            uint8_t sbus = 0, sdev = 0, sfn = 0;
-            if (bm_svga3_pt_host_bdf(&sdom, &sbus, &sdev, &sfn))
-                bm_pci_pt_exclude_bdf(sdom, sbus, sdev, sfn);
-            bm_pci_pt_reserve_gpa(BM_SVGA3_BAR0_GPA, BM_SVGA3_BAR0_GPA + BM_SVGA3_BAR0_MAX);
-            bm_pci_pt_reserve_gpa(BM_SVGA3_BAR2_GPA, BM_SVGA3_BAR2_GPA + BM_SVGA3_BAR2_MAX);
-        } else {
-            fprintf(stderr, "[SVGA3-PT] init failed/unavailable -> falling back to DRM display\n");
-        }
-    }
-    tc.enable_vm3dmp_hw_vsync = bm_svga3_pt_active();
-    tc.invalidation_membership = sysconf(_SC_PHYS_PAGES) * (long long)sysconf(_SC_PAGESIZE) >= (2LL << 30);
-    tr_init(&tc);
-    const uint64_t hda_off = 1984ULL << 20;
-    if (g_enable_hda_pt && g_info.priv_size >= hda_off + (128U << 10))
-        bm_hda_pt_init(g_dev_fd, g_ram, g_ram_size, g_info.ram_pa,
-                       g_priv + hda_off, g_info.priv_upper_pa - (1ULL << 30) + hda_off, 128U << 10, audio_irq);
-    bm_hda_init(g_ram, g_ram_size, g_info.ram_pa);
-    if (bm_ahci_pt_probe_host(g_dev_fd))
-        bm_pci_pt_exclude_bdf(0, 0, 0x11, 0);
-    bm_pci_pt_init(g_dev_fd, g_ram, g_ram_size, g_info.ram_pa);
-    bm_vmware_bd_init(g_info.ram_size, FB_W, FB_H);
-    bm_vmware_bd_set_ram(g_ram, g_ram_size);
-    bm_vmware_bd_set_host_fd(g_dev_fd);
     bm_uefi_x64_set_ahci_disk(1);
 
-    stage = malloc(64ULL << 20);
-    if (!stage) return 1;
-    int nfiles = picker_files();
-    if (!nfiles && !bm_bios_probe(128) && !bm_bios_probe(224) && !linux_extra_disk_count()) {
-        fb_console_show_error_screen("NO BOOTABLE MEDIA", "No EFI loader or BIOS boot record found");
-        sleep(3);
-        return 1;
+    bm_svga3_pt_set_irq_notify(display_irq);
+    if (g_enable_svga3_pt && g_info.priv_size >= (1984ULL << 20)) {
+        const size_t half = 1ULL << 30;
+        if (mmap(g_priv + half, half, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_SHARED,
+                 g_dev_fd, CHIMERA_MMAP_PRIV_HI) != MAP_FAILED) {
+            g_priv_hi_mapped = true;
+            memset(g_priv + (1920ULL << 20), 0, 1ULL << 20);
+            g_svga3_dma_prezeroed = true;
+            if (!bm_svga3_pt_init(g_dev_fd, g_ram, g_ram_size, g_info.ram_pa,
+                                  g_priv + (1920ULL << 20),
+                                  g_info.priv_upper_pa - (1ULL << 30) + (1920ULL << 20),
+                                  64ULL << 20, FB_W, FB_H)) {
+                fprintf(stderr, "[SVGA3-PT] init failed/unavailable -> falling back to DRM display\n");
+            }
+        }
+    }
+    uint64_t t_svga1 = storage_ns();
+
+    if (pthread_create(&g_bg_prep_th, NULL, bg_prep_thread, NULL) == 0) {
+        g_bg_prep_started = true;
+    } else {
+        bg_prep_thread(NULL);
+        g_bg_prep_joined = true;
     }
 
-    // Keep the monitor's initialized globals (including view and shadow
-    // allocator state) separate from the live fast I/O and IRQ mailboxes.
+    int nfiles = 0;
+    if (fw == FW_NATIVE) {
+        stage = malloc(64ULL << 20);
+        if (!stage) { bg_prep_abort_and_join(); return 1; }
+        uint64_t t_pf0 = storage_ns();
+        nfiles = picker_files();
+        uint64_t t_pf1 = storage_ns();
+        fprintf(stderr, "[BOOT-TIME] entering Boot Picker at +%llu ms from VMM start (disk=%llu svga=%llu esp=%llu)\n",
+                (unsigned long long)((t_pf1 - g_boot_t0_ns) / 1000000ULL),
+                (unsigned long long)((t_disk1 - t_disk0) / 1000000ULL),
+                (unsigned long long)((t_svga1 - t_disk1) / 1000000ULL),
+                (unsigned long long)((t_pf1 - t_pf0) / 1000000ULL));
+        bm_uefi_x64_set_prep_wait(bg_prep_wait);
+    }
 
-    memcpy(monitor_initial, g_priv + OFF_MON_DATA, sizeof monitor_initial);
-
-    for (int i = 0; i < g_ncpus; i++)
-        initial_cpu[i] = *ctx_for_cpu(i);
     for (;;) {
         uint64_t entry_rip = 0, img_h = 0, sys_t = 0;
-        if (!bm_uefi_x64_init(g_ram, g_ram_size, FB_GPA, FB_W, FB_H, FB_W, 1, files, nfiles, NULL, 0,
+        if (fw == FW_NATIVE &&
+            !bm_uefi_x64_init(g_ram, g_ram_size, FB_GPA, FB_W, FB_H, FB_W, 1, files, nfiles, NULL, 0,
                               &entry_rip, &img_h, &sys_t)) {
+            bg_prep_abort_and_join();
             if (power_result) return power_result;
-            fb_console_show_error_screen("UEFI X64 INIT FAILED", "ERROR: bm_uefi_x64_init failed");
+            fb_console_show_error_screen("UEFI X64 INIT FAILED",
+                                         g_bg_prep_err[0] ? g_bg_prep_err : "ERROR: bm_uefi_x64_init failed");
+            sleep(3);
+            return 1;
+        }
+        if (fw == FW_NATIVE && bm_picker_firmware() != FW_NATIVE) {
+            int rc = bm_picker_firmware() == FW_OVMF ? 82 : 83;
+            bg_prep_abort_and_join();
+            linux_backends_stop();
+            bm_svga3_pt_shutdown();
+            return rc;
+        }
+        bg_prep_wait();
+        if (!g_bg_prep_ok) {
+            fb_console_show_error_screen("VMM INIT FAILED",
+                                         g_bg_prep_err[0] ? g_bg_prep_err : "background prep failed");
             sleep(3);
             return 1;
         }
         snprintf(g_disk_arg_saved, sizeof(g_disk_arg_saved), "%s", linux_disk_path());
         nvme_boot = g_enable_nvme_pt && strstr(g_disk_arg_saved, "nvme");
+        if (!g_nvme_pt_inited && g_enable_nvme_pt && !nvme_boot) {
+            bm_nvme_pt_init(shadow_args);
+            g_nvme_pt_inited = true;
+        }
         bm_ahci_init(g_ram, g_ram_size);
         EngineCtx *c0 = ctx_for_cpu(0);
-        int drive = bm_uefi_bios_drive();
+        int drive = fw == FW_NATIVE ? bm_uefi_bios_drive() : 0;
         g_bios_boot = drive != 0;
         if (g_storage_mode == STORAGE_PROBE &&
             (g_auto_retry_mode == STORAGE_IDE || bm_storage_cached_ide()))
@@ -2570,7 +3275,12 @@ int main(int argc, char **argv) {
             bm_ide_init(g_ram, bm_low(g_ram_size));
         }
         g_auto_retry_mode = STORAGE_PROBE;
-        if (drive) {
+        if (fw != FW_NATIVE) {
+            if (!start_firmware(c0)) {
+                if (!power_result) g_fatal_err = 1;
+                break;
+            }
+        } else if (drive) {
             BmBiosCpu state;
             bm_uefi_x64_build_acpi_for_bios(g_ram, g_ram_size);
             if (!bm_bios_csm_run(g_ram, g_ram_size, (uint32_t *)g_vfb, FB_W, FB_H, drive, &state)) {
@@ -2620,28 +3330,33 @@ int main(int argc, char **argv) {
             c0->cr3 = 0x10000ULL;
         }
 
-        if (bm_svga3_pt_active()) {
+        if (fw != FW_NATIVE) {
+            /* The reset interpreter already has a running display and input loop. */
+        } else if (bm_svga3_pt_active()) {
             fprintf(stderr, "[SVGA3-PT] skipping linux_display_start() (/dev/dri/card0 unbound); mirroring "
                             "g_vfb -> BAR2\n");
             bm_svga3_pt_blit_fb((const uint32_t *)g_vfb, FB_W, FB_H, FB_W);
         } else {
             linux_display_start(g_vfb, FB_W, FB_H, FB_W);
         }
-        if (bm_svga3_pt_active() || drive) {
+        if (fw == FW_NATIVE && (bm_svga3_pt_active() || drive)) {
             __atomic_store_n(&g_svga3_fb_run, true, __ATOMIC_RELEASE);
             if (pthread_create(&g_svga3_fb_th, NULL, svga3_fb_thread, NULL) != 0)
                 __atomic_store_n(&g_svga3_fb_run, false, __ATOMIC_RELEASE);
         }
-        linux_set_input_hooks(dev_lock_cb, dev_unlock_cb, input_notify_cb);
-        linux_input_start(FB_W, FB_H);
+        if (fw == FW_NATIVE) {
+            linux_set_input_hooks(dev_lock_cb, dev_unlock_cb, input_notify_cb);
+            linux_input_start(FB_W, FB_H);
+        }
         if (power_event < 0) power_event = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         if (power_event < 0) return 1;
         signal(SIGTERM, request_shutdown);
         pthread_t power_thread;
         if (pthread_create(&power_thread, NULL, power_worker, NULL)) return 1;
 
-        fprintf(stderr, "[BOOT] Launching x64 %s @ 0x%llx (entso=%u t2=%d cpus=%d)\n",
-                drive ? "BIOS" : "EFI", (unsigned long long)c0->elr, g_info.has_entso, g_enable_t2 ? 1 : 0, g_ncpus);
+    fprintf(stderr, "[BOOT] Launching x64 %s @ 0x%llx (entso=%u t2=%d cpus=%d)\n",
+            fw == FW_OVMF ? "OVMF" : fw == FW_SEABIOS ? "SeaBIOS" : drive ? "BIOS" : "EFI",
+            (unsigned long long)c0->elr, g_info.has_entso, g_enable_t2 ? 1 : 0, g_ncpus);
         __atomic_store_n(&g_ap_started[0], 1U, __ATOMIC_RELEASE);
         g_last_hb = bm_pc_cntvct();
         pthread_mutex_lock(&bsp_signal_lock);
@@ -2696,7 +3411,7 @@ int main(int argc, char **argv) {
             g_fatal_err = 1;
             break;
         }
-        memset(packed_ram, 0, g_info.ram_size);
+        parallel_zero_guest_ram(NULL);
         memset(g_vfb, 0, g_info.fb_size);
         fb_console_init((uint32_t *)g_vfb, FB_W, FB_H, FB_W, 0);
         g_return_to_picker = false;
@@ -2730,5 +3445,11 @@ int main(int argc, char **argv) {
     bm_vmware_bd_shutdown();
     bm_hda_shutdown();
     bm_svga3_pt_shutdown();
+    if (fw != FW_NATIVE) {
+        tr_bind_xip(NULL, 0);
+        bm_fwcfg_shutdown();
+        bm_bochs_vga_shutdown();
+        bm_pflash_shutdown();
+    }
     return g_fatal_err ? 1 : power_result;
 }

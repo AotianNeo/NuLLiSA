@@ -72,11 +72,11 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 }
 #define MAX_VIEWS 256 // two or three per x86 address space, and one that goes takes its blocks with it: a desktop has a hundred processes
 #define OFF_RSTACKS (OFF_HASH + MAX_VIEWS * HASH_BYTES) // EL0 rw, per vCPU and view: 16 KB guard (unmapped), then a 16 KB shadow return stack (1280..1408 MB)
-#define OFF_BLOCKS (792ULL << 20) // EL1 ro: block table (32 MB for shared part 0), then pc maps at 824 MB
-#define BLOCKS_MAX (1ULL << 20) // 1,048,576 shared blocks = 32 MB (matches 248 MB p0)
+#define OFF_BLOCKS (792ULL << 20) // EL1 ro: block table (40 MiB for shared part 0), then pc maps at 832 MiB
+#define BLOCKS_MAX (1280ULL << 10) // 40 MiB, 24 PcMap entries per shared block on average
 #define BLOCKS_MAX_PRIV (1ULL << 20) // 1,048,576 private blocks = 32 MB
-#define OFF_PCMAP (824ULL << 20)
-#define PCMAP_BYTES (128ULL << 20) // 33,554,432 PcMap entries per partition
+#define OFF_PCMAP (832ULL << 20)
+#define PCMAP_BYTES (120ULL << 20) // 31,457,280 shared PcMap entries
 #define OFF_PT (256ULL << 20) // EL1 rw: static hole tables, then the shadow pool
 #define PT_STATIC_BYTES (1ULL << 20)
 #define SHADOW_POOL_BYTES (255ULL << 20) // after the static tables, up to OFF_SHADOW_META
@@ -87,7 +87,8 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define OFF_CC2 (1410ULL << 20)
 #define OFF_STUBS2_HI (OFF_CC2 + CC_SIZE) // 1658 MB: stub copy for upper half of OFF_CC2
 #define OFF_BLOCKS2 (1660ULL << 20) // 32 MB (1660..1692 MB)
-#define OFF_PCMAP2 (1692ULL << 20) // 128 MB (1692..1820 MB < 2048 MB PRIV_SIZE)
+#define OFF_PCMAP2 (1692ULL << 20) // 128 MiB (1692..1820 MiB)
+#define PCMAP_BYTES_PRIV (128ULL << 20)
 #define CC_PART2_WORD ((OFF_CC2 - OFF_CC) / 4)
 
 // Kernel code occupies the low half up to the T2 island. Three
@@ -95,7 +96,7 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 // branch reach of the existing T2 island and their nearest stub bank.
 #define P0_SLOTS 4U
 #define P0_USER_WORDS (40U << 18)
-#define P0_USER_BLOCKS (192U << 10)
+#define P0_USER_BLOCKS (240U << 10)
 #define P0_KERNEL_BLOCKS ((uint32_t)BLOCKS_MAX - 3U * P0_USER_BLOCKS)
 #define CC_T2_OFF (122ULL << 20)
 #define CC_T2_SIZE (4ULL << 20)
@@ -230,6 +231,15 @@ static inline uint32_t engine_p0_block_slot(uint32_t idx) {
 static inline uint32_t engine_p0_map_base(uint32_t slot) {
     return engine_p0_first(slot) * (PCMAP_BYTES / sizeof(uint32_t) / BLOCKS_MAX);
 }
+// Every T1 word can branch to either end of T2. The stub selector switches
+// at 124 MiB, with a 2 MiB bank immediately outside each end of the CC.
+_Static_assert(CC_T2_OFF + CC_T2_SIZE <= (128ULL << 20) &&
+               CC_SIZE - CC_T2_OFF <= (128ULL << 20), "T1 to T2 branch reach");
+_Static_assert(CC_SIZE == (248ULL << 20) && OFF_CC - OFF_STUBS == (2ULL << 20) &&
+               OFF_CC2 - OFF_STUBS2 == (2ULL << 20), "124 MiB stub bank split");
+_Static_assert(OFF_FEX_L1_END <= OFF_BLOCKS && OFF_BLOCKS + BLOCKS_MAX * 32ULL <= OFF_PCMAP,
+               "part 0 block table overlaps L1 or PcMap");
+_Static_assert(OFF_PCMAP + PCMAP_BYTES <= OFF_BLOCKS_T2, "part 0 PcMap overlaps T2");
 _Static_assert(CC_T2_OFF + CC_T2_SIZE + 3ULL * P0_USER_WORDS * 4 <= CC_SIZE, "P0 slots exceed CC_SIZE");
 _Static_assert((PCMAP_BYTES / sizeof(uint32_t)) % BLOCKS_MAX == 0, "P0 map partition");
 _Static_assert(OFF_BLOCKS_T2 + 2ULL * T2_BLOCKS_MAX * 32ULL <= OFF_META_T2, "OFF_BLOCKS_T2 runs past OFF_META_T2");
@@ -247,7 +257,7 @@ _Static_assert(OFF_PCMAP + PCMAP_BYTES <= OFF_HASH, "part 0 pcmap runs past OFF_
 _Static_assert(OFF_RSTACKS + MAX_VCPUS * MAX_VIEWS * (32ULL << 10) <= OFF_STUBS2, "return stacks run past OFF_STUBS2");
 _Static_assert(OFF_STUBS2_HI + (2ULL << 20) <= OFF_BLOCKS2, "part 1 code cache + high stubs run past OFF_BLOCKS2");
 _Static_assert(OFF_BLOCKS2 + BLOCKS_MAX_PRIV * 32ULL <= OFF_PCMAP2, "part 1 blocks run past OFF_PCMAP2");
-_Static_assert(OFF_PCMAP2 + PCMAP_BYTES <= OFF_SMC_LINES, "part 1 pcmap runs past PRIV_SIZE");
+_Static_assert(OFF_PCMAP2 + PCMAP_BYTES_PRIV <= OFF_SMC_LINES, "part 1 pcmap runs past PRIV_SIZE");
 
 // RAM alias, EL1 only: x86 GPA + RAM_ALIAS_VA reaches guest RAM for the monitor's walker.
 #define RAM_ALIAS_VA 0xF10000000000ULL
@@ -720,6 +730,7 @@ typedef struct {
     uint32_t map_count;
     uint32_t key, pad; // a view, or a shared domain: links stay within one
 } BlockEntry;
+_Static_assert(sizeof(BlockEntry) == 32, "block table stride");
 
 // One x86 instruction boundary inside a block.
 typedef struct {

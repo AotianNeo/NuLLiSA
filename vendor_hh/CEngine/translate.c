@@ -140,6 +140,7 @@ static T2TrapMeta *t2_trap_meta;
 // process needs and which live long. Blocks of one view go in the second, and most die with their process, unusable until a reset. Links join blocks of one key, so
 // none crosses between the parts, and the second can reset alone without taking the first with it.
 #define PCMAP_ENTRIES (PCMAP_BYTES / sizeof(PcMap))
+#define PART_MAP_ENTRIES(part) ((part) ? PCMAP_BYTES_PRIV / sizeof(PcMap) : PCMAP_ENTRIES)
 static u32 pc_map_used[2] = {0, (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap)};
 static u32 *cc_cursor[2];
 _Thread_local int cur_part;
@@ -172,6 +173,11 @@ static u64 p0_slot_gen[P0_SLOTS];
 static u64 p0_gen_seq;
 static u32 p0_cur_slot; // rotating user slot only
 static u64 kernel_resets, drain_tails, fallback_max_ns;
+static u32 preclean_cursor[P0_SLOTS];
+static u64 kernel_limit[4], user_limit[4], preclean_drops;
+static u64 fallback_hot, fallback_vm3d, fallback_rekey, fallback_overflow, private_retries;
+static u64 committed_aot;
+uint64_t tr_committed_aot(void) { return committed_aot; } // caller holds translator lock
 static inline u32 p0_alloc_slot(void) {
     return tr_cpl == 0 ? 0 : __atomic_load_n(&p0_cur_slot, __ATOMIC_RELAXED);
 }
@@ -652,7 +658,7 @@ static u32 t2_pcmap_used[2];
 static u64 t2_epoch[2];
 static T2BlockMeta *t2_meta[2];
 
-#define HB_MAX_FRAMES T2_MAX_PAGES
+enum { HB_MAX_FRAMES = T2_MAX_PAGES };
 typedef struct {
     u64 rip;
     u32 view;
@@ -955,7 +961,7 @@ static void t2_extra_watch_clear_locked(bool clear_p0, int victim_p0_slot, bool 
 }
 static HostBlock *hblocks;
 static u32 hblock_count[2];
-// Only domain blocks (part 0) need this sidecar: 32 bytes * BLOCKS_MAX = 16 MiB, allocated only for the prototype.
+// Only domain blocks (part 0) need this optional sidecar: 32 bytes per shared block.
 // Bits are a superset: replacement, forgetting and view reuse may leave stale bits, never omit a published target.
 static u64 (*shared_hash_views)[MAX_VIEWS / 64];
 #define BLOCK_BASE(part) ((part) ? BLOCKS_MAX : 0)
@@ -1096,7 +1102,21 @@ static void map_remove_exact(int view, u64 rip, u32 block) {
     }
 }
 
-static u8 *ram_at(u64 gpa) { return cfg.ram + (cfg.ram_below_4g && gpa >= 1ULL << 32 ? gpa - (1ULL << 32) + cfg.ram_below_4g : gpa); }
+static const u8 *rom_bytes;
+static u64 rom_first;
+void tr_bind_xip(const u8 *p, u64 first) {
+    rom_bytes = p;
+    rom_first = first;
+}
+static bool xip(u64 g) {
+    return rom_bytes && g >= rom_first && g < (1ULL << 32);
+}
+static u8 *ram_at(u64 gpa) {
+    if (xip(gpa)) return (u8 *)(uintptr_t)(rom_bytes + (gpa - rom_first));
+    return cfg.ram + (cfg.ram_below_4g && gpa >= (1ULL << 32)
+        ? gpa - (1ULL << 32) + cfg.ram_below_4g : gpa);
+}
+const u8 *tr_code_at(u64 gpa) { return ram_at(gpa); }
 static bool is_ram(u64 gpa) { return gpa < cfg.ram_size && (cfg.priv[OFF_PAGEINFO + (gpa >> 12)] & PI_RAM); }
 
 // Ring-0 code in the high half is shared by every address space that reaches it through the same PML4 entry target: an x86 kernel keeps
@@ -1387,7 +1407,7 @@ static bool fetch_walk(u64 va, u64 *gpa) {
             if (!(e & X_P))
                 return false;
             user = user && (e & X_US);
-            nx = nx || (e & X_NX);
+            nx = nx || ((walk_paging_flags & TR_WALK_NXE) && (e & X_NX));
             if (level && level < 3 && (e & X_PS)) {
                 u64 size = 1ULL << (12 + 9 * level);
                 u64 base = e & X_ADDR & ~(size - 1);
@@ -1404,7 +1424,7 @@ static bool fetch_walk(u64 va, u64 *gpa) {
     ok:
         if (nx || (walk_cpl == 3 && !user))
             return false;
-        return is_ram(*gpa);
+        return is_ram(*gpa) || (walk_cpl == 0 && xip(*gpa));
     }
 
     // 32-bit Legacy Protected Mode (EFER.LMA == 0).
@@ -1445,7 +1465,7 @@ static bool fetch_walk(u64 va, u64 *gpa) {
     ok_pae:
         if (nx || (walk_cpl == 3 && !user))
             return false;
-        return is_ram(*gpa);
+        return is_ram(*gpa) || (walk_cpl == 0 && xip(*gpa));
     }
 
     // 2-level Non-PAE paging: 1024 x 4B PDE at (CR3 & 0xfffff000), optional 4 MiB PSE/PSE-36, 1024 x 4B PTE; no NX.
@@ -1461,7 +1481,7 @@ static bool fetch_walk(u64 va, u64 *gpa) {
         *gpa = base | (va & 0x3fffffULL);
         if (walk_cpl == 3 && !user)
             return false;
-        return is_ram(*gpa);
+        return is_ram(*gpa) || (walk_cpl == 0 && xip(*gpa));
     }
     u64 pt_gpa = (u64)(pde & 0xfffff000u);
     if (!is_ram(pt_gpa))
@@ -1473,7 +1493,7 @@ static bool fetch_walk(u64 va, u64 *gpa) {
     *gpa = (u64)(pte & 0xfffff000u) | (va & 0xfffULL);
     if (walk_cpl == 3 && !user)
         return false;
-    return is_ram(*gpa);
+    return is_ram(*gpa) || (walk_cpl == 0 && xip(*gpa));
 }
 
 static _Thread_local u64 fetch_lo, fetch_hi; // all a translation has read
@@ -1818,7 +1838,7 @@ static bool extra_frame_unprotected(u64 va, u64 *frame) {
     return !(__atomic_load_n(&cfg.priv[OFF_PAGEINFO + (gpa >> 12)], __ATOMIC_ACQUIRE) & mask);
 }
 
-static inline bool cal_frame_unprotected(u64 cal_va, u64 *frame) {
+static inline __attribute__((unused)) bool cal_frame_unprotected(u64 cal_va, u64 *frame) {
     return extra_frame_unprotected(cal_va, frame);
 }
 
@@ -2434,12 +2454,18 @@ static u32 p0_claim_id(u32 slot) {
     return idx;
 }
 
-static bool p0_slot_full(u32 s) {
+// Use the same predicates for allocation and the pre-reset diagnostics.
+static unsigned p0_limit(u32 s) {
     u32 *base = cc_base + engine_p0_slot_word_base(s);
     // Reserve 2 MiB (~43k lookup tails) per slot so cross-slot tr_lookup_tail never starves.
-    return (u8 *)p0_cc_cursor[s] - (u8 *)base > (long)(4ULL * engine_p0_words(s) - (2ULL << 20)) ||
-           p0_block_count[s] >= engine_p0_capacity(s) - 32 ||
-           p0_pcmap_used[s] + MAX_INSNS + 1024 >= engine_p0_map_base(s+1);
+    if (p0_cc_cursor[s] - base > engine_p0_words(s) - (2U << 18)) return 1;
+    if (p0_block_count[s] >= engine_p0_capacity(s) - 32) return 2;
+    if (p0_pcmap_used[s] + MAX_INSNS + 1024 >= engine_p0_map_base(s+1)) return 3;
+    return 0;
+}
+
+static bool p0_slot_full(u32 s) {
+    return p0_limit(s) != 0;
 }
 
 // Kernel code and its lookup tails have an independent lifetime.
@@ -2478,7 +2504,7 @@ static bool part_full(int part) {
     u64 lim = part == 1 && cc_limit >= CC_SIZE ? CC_SIZE - (4ULL << 20) : cc_limit;
     return (u8 *)cc_cursor[part] - (u8 *)start > (long)(lim - 0x80000) ||
            hblock_count[part] >= PART_BLOCKS_MAX(part) - 32 ||
-           pc_map_used[part] + MAX_INSNS + 1024 >= first_map + PCMAP_ENTRIES;
+           pc_map_used[part] + MAX_INSNS + 1024 >= first_map + PART_MAP_ENTRIES(part);
 }
 
 bool tr_needs_flush(void) {
@@ -2579,11 +2605,12 @@ static inline bool reuse_rejected(u32 reason) {
 // The T1 read copy remains valid for T1 reuse, but cannot bound a callee
 // selected later by Tier-2 from a monomorphic indirect call.
 static inline bool smc_has_exact_range(const HostBlock *hb) {
-    return !hb->t2_dynamic_ic && hb->frame[1] == ~0ULL && hb->frame[2] == ~0ULL && hb->read_bytes > 0;
+    return !hb->t2_dynamic_ic && hb->frame[1] == ~0ULL && hb->frame[2] == ~0ULL &&
+           hb->read_bytes > 0 && (u32)hb->read_off + hb->read_bytes <= 4096U;
 }
 
-// Partial kills leave an overestimate. Only full invalidation can
-// discard these bits, and every reuse goes through smc_max_note_block.
+// Every reuse goes through smc_max_note_block. Range invalidation
+// rebuilds both halves from the surviving frame chain.
 static inline void smc_fine_note(u32 fr, u32 off, u32 len) {
     if (fr >= SMC_FINE_FRAMES) return;
     u64 *p = (u64 *)(cfg.priv + OFF_SMC_FINE) + 2U * fr;
@@ -4329,7 +4356,10 @@ typedef enum {
     PAR_RES_COLD,
     PAR_RES_FETCH_FAULT,
     PAR_RES_UNPROTECTED,
-    PAR_RES_FALLBACK_LOCKED,
+    PAR_RES_FALLBACK_HOT,
+    PAR_RES_FALLBACK_VM3D,
+    PAR_RES_FALLBACK_REKEY,
+    PAR_RES_FALLBACK_OVERFLOW,
 } ParResKind;
 
 typedef struct {
@@ -6640,17 +6670,18 @@ void tr_translate_prepare(void) {
 
     // Hot-SMC anonymous JIT pages emit inline entry verification in do_translate and never touch AOT cache.
     if (ps->have_gpa0 && frame_allows_hot_smc(ps->frame0, ps->cpl, ps->compat)) {
-        ps->res_kind = PAR_RES_FALLBACK_LOCKED;
+        ps->res_kind = PAR_RES_FALLBACK_HOT;
         ps->prep_ticks = mach_absolute_time() - prep_t0;
         return;
     }
 
     // ---- Lock-Free Persistent AOT Fast Path (mmap disk + lock-free stage table + seqlock frame hash) ----
+    AotKey akey = {0};
     u64 split = split_after_store(ps->cpl,ps->rip);
     if (!split && tr_aot_active && aot_cache && ps->have_gpa0 && ps->frame0 < cfg.ram_size) {
         ps->aot_page_hash = aot_hash_page(ram_at(ps->frame0));
         ps->aot_have_page_hash = true;
-        AotKey akey = {
+        akey = (AotKey){
             .page_hash = ps->aot_page_hash,
             .abi_hash = aot_abi_hash,
             .mode_bits = aot_build_mode_bits(ps->cpl, ps->compat, false),
@@ -6757,7 +6788,7 @@ void tr_translate_prepare(void) {
         if (vm3d_site(pc, ps->cpl, ps->compat)) {
             if (count) break;
             /* Use the serial emitter for these four tiny non-persistent blocks. */
-            ps->res_kind = PAR_RES_FALLBACK_LOCKED;
+            ps->res_kind = PAR_RES_FALLBACK_VM3D;
             ps->prep_ticks = mach_absolute_time() - prep_t0;
             return;
         }
@@ -6872,7 +6903,7 @@ void tr_translate_prepare(void) {
             }
             if ((ps->key & KEY_USER_FRAME) == KEY_USER_FRAME && ps->frame0 < cfg.ram_size) {
                 uframe_priv_mark(ps->frame0 >> 12, ps->rip);
-                ps->res_kind = PAR_RES_FALLBACK_LOCKED;
+                ps->res_kind = PAR_RES_FALLBACK_REKEY;
                 ps->prep_ticks = mach_absolute_time() - prep_t0;
                 return;
             }
@@ -6894,7 +6925,7 @@ void tr_translate_prepare(void) {
     }
 
     if (ps->frame1 != ~0ULL && frame_allows_hot_smc(ps->frame1, ps->cpl, ps->compat)) {
-        ps->res_kind = PAR_RES_FALLBACK_LOCKED;
+        ps->res_kind = PAR_RES_FALLBACK_HOT;
         ps->prep_ticks = mach_absolute_time() - prep_t0;
         return;
     }
@@ -6909,21 +6940,21 @@ void tr_translate_prepare(void) {
     bool aot_ok = tr_aot_active && tr_aot_cap.active && !tr_aot_cap.ineligible && !ceo.t2_no_aot &&
                   ps->frame1 == ~0ULL && ps->frame0 < cfg.ram_size &&
                   ps->aot_have_page_hash && fetch_lo >= page && fetch_hi <= page + 4096 &&
-                  aot_t1_room(aot_cache, emitted_words, (u16)ceo.pcm_written, (u16)tr_aot_cap.count);
+                  aot_t1_candidate(aot_cache, &akey, emitted_words, (u16)ceo.pcm_written, (u16)tr_aot_cap.count);
     if (aot_ok)
         ps->aot_cap = tr_aot_cap;
     tr_aot_cap.active = false;
     tr_par_active = false;
 
     if (ceo.overflow || ps->par_overflow || emitted_words == 0 || emitted_words > PAR_CODE_CAP) {
-        ps->res_kind = PAR_RES_FALLBACK_LOCKED;
+        ps->res_kind = PAR_RES_FALLBACK_OVERFLOW;
         ps->prep_ticks = mach_absolute_time() - prep_t0;
         return;
     }
     if (ceo.t2_rp_ok && (ceo.t2_rp.n_pages > 1 || ceo.t2_rp.ic_cnt > 0)) {
         if ((ps->key & KEY_USER_FRAME) == KEY_USER_FRAME && ps->frame0 < cfg.ram_size) {
             uframe_priv_mark(ps->frame0 >> 12, ps->rip);
-            ps->res_kind = PAR_RES_FALLBACK_LOCKED;
+            ps->res_kind = PAR_RES_FALLBACK_REKEY;
             ps->prep_ticks = mach_absolute_time() - prep_t0;
             return;
         }
@@ -6989,19 +7020,6 @@ int tr_translate_commit(TrResult *out) {
     out->key = ps->key;
     ps->need_post = false;
 
-    if (ps->res_kind == PAR_RES_FALLBACK_LOCKED) {
-        stats.par_fallbacks++;
-        u64 began = mach_absolute_time();
-        *out = do_translate(ps->key, ps->view, ps->cr3, ps->cpl, ps->rip, false);
-        u64 ns = invalidation_ns(mach_absolute_time()-began);
-        if (ns > fallback_max_ns) fallback_max_ns = ns;
-        if (key_counts_shared(out->key, ps->cpl) && !out->unprotected && !out->needs_flush)
-            stats.shared_blocks++;
-        if (!out->key)
-            out->key = ps->key;
-        return out->needs_flush ? -1 : 1;
-    }
-
     if (tr_needs_flush()) {
         if (ctx_ptr->vcpu_count > 1) {
             out->needs_flush = true;
@@ -7015,6 +7033,10 @@ int tr_translate_commit(TrResult *out) {
     int key_now = block_key(ps->view, ps->cr3, ps->cpl, ps->rip);
     out->key = key_now;
     if (key_now != ps->key) {
+        // A multi-page or IC loop can mark a shared frame private during
+        // prepare. Retry with that view outside the lock, never publish the
+        // stale shared key or run a second decode under the writer lock.
+        if (ps->res_kind == PAR_RES_FALLBACK_REKEY) private_retries++;
         stats.par_retries++;
         return 0;
     }
@@ -7028,6 +7050,27 @@ int tr_translate_commit(TrResult *out) {
         out->frames[1] = hb_next_page_frame(&hblocks[dup - 1]);
         stats.translate_ns += ps->prep_ticks + (mach_absolute_time() - com_t0);
         return 1;
+    }
+
+    // Even serial work must honor the current key and a racing publication.
+    // A full private-hint table can still require the serial rekey path.
+    if (ps->res_kind >= PAR_RES_FALLBACK_HOT) {
+        switch (ps->res_kind) {
+        case PAR_RES_FALLBACK_HOT: fallback_hot++; break;
+        case PAR_RES_FALLBACK_VM3D: fallback_vm3d++; break;
+        case PAR_RES_FALLBACK_REKEY: fallback_rekey++; break;
+        default: fallback_overflow++; break;
+        }
+        stats.par_fallbacks++;
+        u64 began = mach_absolute_time();
+        *out = do_translate(ps->key, ps->view, ps->cr3, ps->cpl, ps->rip, false);
+        u64 ns = invalidation_ns(mach_absolute_time()-began);
+        if (ns > fallback_max_ns) fallback_max_ns = ns;
+        if (key_counts_shared(out->key, ps->cpl) && !out->unprotected && !out->needs_flush)
+            stats.shared_blocks++;
+        if (!out->key)
+            out->key = ps->key;
+        return out->needs_flush ? -1 : 1;
     }
 
     // 2. Verify flush / page-table / SMC generations unchanged since before decode!
@@ -7113,6 +7156,9 @@ int tr_translate_commit(TrResult *out) {
         return 0;
     }
 
+    // Keep cache-line alignment for large loop blocks. Ordinary T1 entries need
+    // only 16-byte alignment, even when a block exceeds 64 instructions.
+    const u32 align_m = ps->t2_has_loop && ps->code_words >= 64U ? 15U : 3U;
     // 3. Allocate slot in code cache (p0 4-slot ring or linear part 0/1) & PcMap.
     cur_part = KEY_PART(key_now);
     u32 alloc_slot = 0;
@@ -7129,9 +7175,7 @@ int tr_translate_commit(TrResult *out) {
         }
         alloc_slot = p0_alloc_slot();
         start = p0_cc_cursor[alloc_slot];
-        u32 align_m = ps->code_words >= 64U ? 15U : 3U;
         start = cc_base + (((u32)(start - cc_base) + align_m) & ~align_m);
-        // p0_try_advance_empty_slot() already ensured start <= 59 MiB (2 MiB headroom before true slot end at 61 MiB).
         u32 *slot_end = cc_base + engine_p0_slot_word_base(alloc_slot) + engine_p0_words(alloc_slot);
         if (start + ps->code_words > slot_end || p0_block_count[alloc_slot] >= engine_p0_capacity(alloc_slot) ||
             p0_pcmap_used[alloc_slot] + ps->pcm_count > engine_p0_map_base(alloc_slot+1)) {
@@ -7156,13 +7200,12 @@ int tr_translate_commit(TrResult *out) {
             }
         }
         start = cc_cursor[cur_part];
-        u32 align_m = ps->code_words >= 64U ? 15U : 3U;
         start = cc_base + (((u32)(start - cc_base) + align_m) & ~align_m);
         u64 lim = cur_part == 1 && cc_limit >= CC_SIZE ? CC_SIZE - (4ULL << 20) : cc_limit;
         u32 *part_end = cc_base + cur_part * CC_PART2_WORD + (u32)(lim / 4ULL);
         u32 first_map = cur_part ? (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap) : 0;
         if (start + ps->code_words > part_end || hblock_count[cur_part] >= PART_BLOCKS_MAX(cur_part) ||
-            pc_map_used[cur_part] + ps->pcm_count > first_map + PCMAP_ENTRIES) {
+            pc_map_used[cur_part] + ps->pcm_count > first_map + PART_MAP_ENTRIES(cur_part)) {
             out->needs_flush = true;
             return -1;
         }
@@ -7355,6 +7398,7 @@ int tr_translate_commit(TrResult *out) {
     stats.blocks++;
     stats.words += ps->code_words;
     stats.par_translates++;
+    if (ps->res_kind == PAR_RES_AOT_HIT) committed_aot++;
     if (key_counts_shared(key_now, ps->cpl))
         stats.shared_blocks++;
     stats.translate_ns += ps->prep_ticks + (mach_absolute_time() - com_t0);
@@ -7687,6 +7731,7 @@ retry_rekey:
 
                 stats.blocks++;
                 stats.words += aview.code_words;
+                committed_aot++;
                 res.arm = tr_cc_va(start);
                 stats.translate_ns += mach_absolute_time() - t0;
                 return res;
@@ -8094,7 +8139,7 @@ retry_rekey:
     bool peel_self_loop = false;
     u32 pcm_limit = (cur_part == 0 && p0_ring_enabled)
                         ? (engine_p0_map_base(alloc_slot+1))
-                        : ((cur_part ? (u32)((OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap)) : 0U) + (u32)PCMAP_ENTRIES);
+                        : ((cur_part ? (u32)((OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap)) : 0U) + (u32)PART_MAP_ENTRIES(cur_part));
     if (tr_opt_ymm_cache && !single && !any_hot_smc && !tr_compat && tr_avx_cap && tr_avx_active && !tr_is_fp_trap() &&
         find_unique_ymm_loop(list, count, tgt_idx, fall_idx, &loop_L, &loop_R) &&
         (*pcm_cursor_p + (u32)(count + (loop_R - loop_L + 1) + 8) <= pcm_limit)) {
@@ -8981,7 +9026,7 @@ retry_rekey:
             rec.t2_min_off = aot_t2_min_off;
             rec.t2_span_bytes = aot_t2_span_bytes;
             rec.priority = AOT_PRIO_TIER1;
-            if (aot_t1_room(aot_cache, rec.code_words, rec.pcm_count, rec.reloc_count) &&
+            if (aot_t1_candidate(aot_cache, &rec.key, rec.code_words, rec.pcm_count, rec.reloc_count) &&
                 aot_record(aot_cache, &rec))
                 aot_maybe_save_async(aot_cache, 65536U);
             AotLinkCtx lc = { .key = key, .entry_rip = rip, .page = page };
@@ -9575,7 +9620,10 @@ size_t tr_profile_read_block_x86(uint32_t tbl_idx, bool priv_part, bool is_t2,
         if (chunk0 > max_len) chunk0 = max_len;
         u64 gpa0 = hb->frame[0] + off0;
         bool in_hole0 = cfg.ram_below_4g && gpa0 >= cfg.ram_below_4g && gpa0 < (1ULL << 32);
-        if (!in_hole0 && gpa0 + chunk0 <= cfg.ram_size) {
+        if (xip(gpa0)) {
+            memcpy(dst, ram_at(gpa0), chunk0);
+            done = chunk0;
+        } else if (!in_hole0 && gpa0 + chunk0 <= cfg.ram_size) {
             u64 h0 = (cfg.ram_below_4g && gpa0 >= (1ULL << 32)) ? (gpa0 - (1ULL << 32) + cfg.ram_below_4g) : gpa0;
             if (h0 + chunk0 <= host_ram_bytes) {
                 memcpy(dst, cfg.ram + h0, chunk0);
@@ -9588,7 +9636,10 @@ size_t tr_profile_read_block_x86(uint32_t tbl_idx, bool priv_part, bool is_t2,
             if (chunk1 > 4096U) chunk1 = 4096U;
             u64 gpa1 = next_fr;
             bool in_hole1 = cfg.ram_below_4g && gpa1 >= cfg.ram_below_4g && gpa1 < (1ULL << 32);
-            if (!in_hole1 && gpa1 + chunk1 <= cfg.ram_size) {
+            if (xip(gpa1)) {
+                memcpy(dst + done, ram_at(gpa1), chunk1);
+                done += chunk1;
+            } else if (!in_hole1 && gpa1 + chunk1 <= cfg.ram_size) {
                 u64 h1 = (cfg.ram_below_4g && gpa1 >= (1ULL << 32)) ? (gpa1 - (1ULL << 32) + cfg.ram_below_4g) : gpa1;
                 if (h1 + chunk1 <= host_ram_bytes) {
                     memcpy(dst + done, cfg.ram + h1, chunk1);
@@ -9714,7 +9765,12 @@ void tr_init(const TrConfig *config) {
     retired_done = retired_count = 0;
     p0_ring_need_evict = false;
     p0_exhausted_slots = 0;
-    p0_ring_evictions = 0;
+    p0_ring_evictions = kernel_resets = drain_tails = fallback_max_ns = 0;
+    fallback_hot = fallback_vm3d = fallback_rekey = fallback_overflow = private_retries = 0;
+    committed_aot = preclean_drops = 0;
+    memset(kernel_limit, 0, sizeof kernel_limit);
+    memset(user_limit, 0, sizeof user_limit);
+    memset(preclean_cursor, 0, sizeof preclean_cursor);
     for (u32 s = 0; s < P0_SLOTS; s++) {
         u32 *s_base = cc_base + engine_p0_slot_word_base(s);
         u32 *s_end = s_base + engine_p0_words(s);
@@ -10818,7 +10874,48 @@ static inline bool t2_watches_after_invalidation(void) {
     return __atomic_load_n(&t2_extra_watch_cnt, __ATOMIC_ACQUIRE) != 0;
 }
 
+// T1 chains are stable under the translator writer lock. T2 extra watches
+// are published independently. Never replace their conservative mask with
+// a smaller one, even if a publisher raced the initial watch-count check.
+static void smc_publish_survivors(KillBatch *batch, u32 fr, u16 lines, u32 end,
+                                  u64 low, u64 high) {
+    if (!cfg.priv) return;
+    if (!batch->publishing) pthread_mutex_lock(&t2_pub_lock);
+    u32 count = __atomic_load_n(&t2_extra_watch_cnt, __ATOMIC_RELAXED);
+    for (u32 i = 0; i < count; ++i) {
+        if (t2_extra_watch[i].frame_gpa == ((u64)fr << 12)) {
+            lines = 0xffff;
+            end = 4096;
+            low = high = ~0ULL;
+            break;
+        }
+    }
+    if (fr < SMC_FINE_FRAMES) {
+        u64 *fine = (u64 *)(cfg.priv + OFF_SMC_FINE) + 2U * fr;
+        __atomic_store_n(fine, low, __ATOMIC_RELEASE);
+        __atomic_store_n(fine + 1, high, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n((u16 *)(cfg.priv + OFF_SMC_LINES) + fr, lines, __ATOMIC_RELEASE);
+    u8 chunk = end >= 4080U ? 255U : (u8)((end + 15U) >> 4);
+    __atomic_store_n(&cfg.priv[OFF_SMC_MAX + fr], chunk, __ATOMIC_RELEASE);
+    if (!batch->publishing) pthread_mutex_unlock(&t2_pub_lock);
+}
+
+// HC_SMC discards the integer return value. Expose a monotonic kill count
+// in the next unused stats slot so EL1 can skip stack resets on false hits.
+static void smc_count_kills(u32 why, int n) {
+    if (cfg.priv && why == KILL_STORE && n)
+        __atomic_fetch_add((u64 *)(cfg.priv + OFF_SMC_STATS) + 14, (u64)n, __ATOMIC_RELEASE);
+}
+
 int tr_invalidate_frame_ex(uint64_t arg0, uint32_t why, uint32_t len, uint32_t arm_word) {
+    // Direct callers may supply a contiguous physical range. EL1 splits
+    // virtual stores itself because the two GPAs need not be adjacent.
+    u32 first = 4096U - (u32)(arg0 & 4095U);
+    if (len < 4096U && len > first && arg0 < cfg.ram_size) {
+        int left = tr_invalidate_frame_ex(arg0, why, first, arm_word);
+        return left + tr_invalidate_frame_ex(arg0 + first, why, len - first, arm_word);
+    }
     KillBatch batch __attribute__((cleanup(finish_kills))) = {0};
     if (len == 0xFFFFFFFFU) {
         // Single-block invalidation for SVC_SMC_STALE (arg0 = entry_rip, why = block key, arm_word = stale block's entry_word).
@@ -10883,10 +10980,9 @@ int tr_invalidate_frame_ex(uint64_t arg0, uint32_t why, uint32_t len, uint32_t a
         // Exact byte-range SMC [off, off + len): kill ONLY overlapping blocks, keep untouched blocks on frame alive!
         u32 s_lo = (u32)(gpa & 0xfffULL);
         u32 s_hi = s_lo + len;
-        if (s_hi > 4096U)
-            s_hi = 4096U;
         u32 max_end = 0;
         u16 survivors = 0;
+        u64 fine[2] = {0, 0};
         u32 *pp = &frame_head[fr];
         while (*pp) {
             u32 idx = *pp - 1U;
@@ -10912,15 +11008,14 @@ int tr_invalidate_frame_ex(uint64_t arg0, uint32_t why, uint32_t len, uint32_t a
                 continue;
             }
             survivors |= smc_line_mask(b_lo,b_hi-b_lo);
+            fine[0] |= smc_half_mask(0, b_lo, b_hi - b_lo);
+            fine[1] |= smc_half_mask(1, b_lo, b_hi - b_lo);
             if (b_hi > max_end)
                 max_end = b_hi;
             pp = next_p;
         }
-        if (cfg.priv) {
-            __atomic_store_n((u16 *)(cfg.priv + OFF_SMC_LINES) + fr,survivors,__ATOMIC_RELEASE);
-            u8 chunk = max_end >= 4080U ? 255U : (u8)((max_end + 15U) >> 4);
-            __atomic_store_n(&cfg.priv[OFF_SMC_MAX + fr], chunk, __ATOMIC_RELEASE);
-        }
+        smc_publish_survivors(&batch, fr, survivors, max_end, fine[0], fine[1]);
+        smc_count_kills(why, n);
         stats.killed[why] += (u64)n;
         return n;
     }
@@ -10940,15 +11035,8 @@ int tr_invalidate_frame_ex(uint64_t arg0, uint32_t why, uint32_t len, uint32_t a
         }
         it = next;
     }
-    if (cfg.priv) {
-        if (fr < SMC_FINE_FRAMES) {
-            u64 *fine = (u64 *)(cfg.priv + OFF_SMC_FINE) + 2U * fr;
-            __atomic_store_n(fine, 0, __ATOMIC_RELEASE);
-            __atomic_store_n(fine+1, 0, __ATOMIC_RELEASE);
-        }
-        __atomic_store_n((u16 *)(cfg.priv + OFF_SMC_LINES) + fr,0,__ATOMIC_RELEASE);
-        __atomic_store_n(&cfg.priv[OFF_SMC_MAX + fr], 0U, __ATOMIC_RELEASE);
-    }
+    smc_publish_survivors(&batch, fr, 0, 0, 0, 0);
+    smc_count_kills(why, n);
     stats.killed[why] += (u64)n;
     return n;
 }
@@ -11273,8 +11361,9 @@ static void evict_scan_block_slice(u32 blk_base, u32 blk_cnt, u32 v_blk_base, u3
 // Drop cold indirect entries before parking. The code is still valid so a
 // racing reader may execute it. Every reinsert marks the reverse index again.
 // The parked pass remains authoritative, including on early rotations.
-static void sweep_hash_words(u32 slot, u32 v, u32 first, u32 end) {
+static u32 sweep_hash_words(u32 slot, u32 v, u32 first, u32 end) {
     u64 *t = hash_table(v);
+    u32 dropped = 0;
     u64 lo = PRIV_VA + (slot == P0_SLOTS ? OFF_CC2 :
              OFF_CC + 4ULL * engine_p0_slot_word_base(slot));
     u64 size = slot == P0_SLOTS ? CC_SIZE : 4ULL * engine_p0_words(slot);
@@ -11290,11 +11379,14 @@ static void sweep_hash_words(u32 slot, u32 v, u32 first, u32 end) {
             hash_buckets[slot][v][j] = 0;
             for (; bits; bits &= bits - 1) {
                 u32 h = 64*j + __builtin_ctzll(bits);
-                if (t[2*h] > 1 && (t[2*h+1] & ~1ULL) - lo < size)
+                if (t[2*h] > 1 && (t[2*h+1] & ~1ULL) - lo < size) {
                     __atomic_store_n(&t[2*h], 1ULL, __ATOMIC_RELEASE);
+                    dropped++;
+                }
             }
         }
     }
+    return dropped;
 }
 
 static bool t2_reset_due(void) {
@@ -11333,7 +11425,6 @@ static void preclean_t2(u64 start) {
 }
 
 static void preclean_hash(void) {
-    static u32 cursors[P0_SLOTS];
     // The parked sweep rechecks every membership, including entries
     // republished while this cursor is visiting other views.
     const u32 words = HASH_ENTRIES/64, batch = 128;
@@ -11351,19 +11442,19 @@ static void preclean_hash(void) {
              p0_pcmap_used[cur] - map_base < maps * 8/10) continue;
         u64 start = mach_absolute_time();
         if (p0_block_count[victim]) {
-            u32 cursor = cursors[victim];
-            // Skip clean groups quickly so republished hot entries get
-            // revisited even with sparse views or contended writers.
+            // One pass per victim generation. Wrapping here repeatedly
+            // tombstoned hot entries just reinserted by HC_TRANSLATE.
+            u32 cursor = preclean_cursor[victim];
             for (unsigned skip = 0; skip < 32; ++skip) {
-                if (cursor >= (view_high + 1U)*words) cursor = 0;
+                if (cursor >= (view_high + 1U)*words) break;
                 u32 v = cursor / words, j = cursor % words;
                 cursor += batch;
                 if (!hash_slots_used[v]) { cursor = (v+1)*words; continue; }
                 if (!hash_groups[victim][v][j/64] && !hash_groups[victim][v][j/64+1]) continue;
-                sweep_hash_words(victim, v, j, j + batch);
+                preclean_drops += sweep_hash_words(victim, v, j, j + batch);
                 break;
             }
-            cursors[victim] = cursor;
+            preclean_cursor[victim] = cursor;
         }
         preclean_t2(start);
     }
@@ -11480,7 +11571,13 @@ void tr_flush_parked(bool everything) {
         // the next advance. Even an unexpected occupied destination
         // can use the same ID frontier as immediate kernel reuse.
         u32 victim = (kernel_full || p0_block_count[next]) ? next : p0_next_ring_slot(next);
-        if (kernel_full) kernel_resets++;
+        if (kernel_full) {
+            kernel_resets++;
+            kernel_limit[p0_limit(0)]++;
+        } else {
+            user_limit[p0_limit(p0_cur_slot)]++;
+        }
+        preclean_cursor[victim] = 0;
         bool reset_p1 = part_full(1);
         pthread_mutex_lock(&t2_pub_lock);
         bool reset_t2_p0 = t2_reset_due();
@@ -11663,7 +11760,7 @@ void tr_flush_parked(bool everything) {
             p0_blks, (unsigned long long)PART_BLOCKS_MAX(0), p0_pcm, (size_t)PCMAP_ENTRIES,
             (long)((u8 *)cc_cursor[1] - (u8 *)(cc_base + CC_PART2_WORD)), (unsigned long long)cc_limit,
             hblock_count[1], (unsigned long long)PART_BLOCKS_MAX(1),
-            pc_map_used[1] - (u32)((OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap)), (size_t)PCMAP_ENTRIES);
+            pc_map_used[1] - (u32)((OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap)), (size_t)PART_MAP_ENTRIES(1));
 
     pthread_mutex_lock(&t2_pub_lock);
     t2_epoch[1]++;
@@ -11728,6 +11825,7 @@ void tr_flush_parked(bool everything) {
         __atomic_store_n(&ctx_ptr->block_count, 0ULL, __ATOMIC_RELEASE);
         p0_cur_slot = 1;
         p0_gen_seq = 2;
+        memset(preclean_cursor, 0, sizeof preclean_cursor);
         p0_ring_need_evict = false;
         for (u32 s = 0; s < P0_SLOTS; s++) {
             u32 *s_base = cc_base + engine_p0_slot_word_base(s);
@@ -11823,4 +11921,10 @@ void tr_report_residency(void) {
         (unsigned long)stats.invalidation_membership_tracking_failures, (unsigned long)stats.invalidation_membership_bytes,
         (unsigned long)stats.invalidation_membership_full_scans, (unsigned long)stats.par_fallbacks,
         (unsigned long)fallback_max_ns, (unsigned long)stats.hash_refills);
+    fprintf(stderr, "[cc-limits] kernel_code=%lu kernel_ids=%lu kernel_maps=%lu kernel_tail=%lu "
+            "user_code=%lu user_ids=%lu user_maps=%lu user_other=%lu preclean_drops=%lu "
+            "fallback_hot=%lu fallback_vm3d=%lu fallback_rekey=%lu fallback_overflow=%lu private_retries=%lu\n",
+            kernel_limit[1], kernel_limit[2], kernel_limit[3], kernel_limit[0],
+            user_limit[1], user_limit[2], user_limit[3], user_limit[0], preclean_drops,
+            fallback_hot, fallback_vm3d, fallback_rekey, fallback_overflow, private_retries);
 }

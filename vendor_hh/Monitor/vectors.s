@@ -280,7 +280,7 @@ mon_x87_t2_read_scratch:
     ret
 
 // Save all 32 live guest NEON registers q0..q31 into a 512-byte buffer in x0.
-// Called lazily only when a SIMD STR/STP faults on a tracked PI_PT page in EL1.
+// Used for tracked page-table stores and standalone SIMD device accesses.
     .globl mon_fp_save_all
 mon_fp_save_all:
     stp q0, q1, [x0, #0]
@@ -299,6 +299,26 @@ mon_fp_save_all:
     stp q26, q27, [x0, #416]
     stp q28, q29, [x0, #448]
     stp q30, q31, [x0, #480]
+    ret
+
+    .globl mon_fp_restore_all
+mon_fp_restore_all:
+    ldp q0, q1, [x0, #0]
+    ldp q2, q3, [x0, #32]
+    ldp q4, q5, [x0, #64]
+    ldp q6, q7, [x0, #96]
+    ldp q8, q9, [x0, #128]
+    ldp q10, q11, [x0, #160]
+    ldp q12, q13, [x0, #192]
+    ldp q14, q15, [x0, #224]
+    ldp q16, q17, [x0, #256]
+    ldp q18, q19, [x0, #288]
+    ldp q20, q21, [x0, #320]
+    ldp q22, q23, [x0, #352]
+    ldp q24, q25, [x0, #384]
+    ldp q26, q27, [x0, #416]
+    ldp q28, q29, [x0, #448]
+    ldp q30, q31, [x0, #480]
     ret
 
 // ---- EL0 stubs. Fixed offsets, the translator calls them by address; see EngineLayout. ----

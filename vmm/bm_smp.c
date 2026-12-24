@@ -191,7 +191,7 @@ bool bm_sipi_emulate_trampoline(uint8_t *ram, uint64_t ram_size, uint64_t start_
             else break;
         }
         int ds_idx = (seg_ovr >= 0) ? seg_ovr : 3;
-        uint64_t sb = seg_base_val(sreg[ds_idx], gdtr_base, pe);
+        uint64_t sb = ds_idx == 1 ? cs_base : seg_base_val(sreg[ds_idx], gdtr_base, pe);
         int opsz = op32 ? 4 : 2;
         uint64_t mask = op32 ? 0xFFFFFFFFULL : 0xFFFFULL;
 
@@ -446,6 +446,11 @@ bool bm_sipi_emulate_trampoline(uint8_t *ram, uint64_t ram_size, uint64_t start_
         continue;
     fail:
         fb_console_puts("[SMP] SIPI unsupported op="); fb_console_put_hex(b);
+        fb_console_puts(" bytes=");
+        for (int j = 0; j < 8; ++j) {
+            fb_console_put_hex(r_mem(ram, ram_size, pc + j, 1));
+            fb_console_putc(' ');
+        }
         fb_console_puts(" pc="); fb_console_put_hex(pc);
         fb_console_puts(" step="); fb_console_put_dec((uint64_t)step);
         fb_console_puts(" cr0="); fb_console_put_hex(cr0);

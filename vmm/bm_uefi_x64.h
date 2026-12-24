@@ -3,6 +3,9 @@
 #include <stdbool.h>
 #include "../vendor_hh/CEngine/include/engine_abi.h"
 
+typedef enum { FW_NATIVE, FW_OVMF, FW_SEABIOS } FirmwareMode;
+FirmwareMode bm_picker_firmware(void);
+
 void bm_uefi_retry_selection(void);
 bool bm_storage_cached_ide(void);
 void bm_storage_save_ide(void);
@@ -16,6 +19,7 @@ typedef struct {
 
 void bm_uefi_x64_set_ahci_disk(int host_port);
 void bm_uefi_x64_set_cpu_count(int ncpus);
+void bm_uefi_x64_set_prep_wait(void (*fn)(void));
 void bm_uefi_x64_push_key(uint16_t scan_code, uint16_t unicode_char);
 bool bm_uefi_x64_has_key(void);
 

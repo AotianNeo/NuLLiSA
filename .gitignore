@@ -16,6 +16,10 @@ initramfs/
 *.hdd
 *.raw
 *.bin
+!firmware/ovmf_code.fd
+!firmware/seabios.bin
+!firmware/vgabios-bochs.bin
+!firmware/vgabios-stdvga.bin
 *.aml
 *.exe
 *.pdb

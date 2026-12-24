@@ -64,7 +64,7 @@ static struct {
     uint64_t size, pa;
     Port ports[32];
     uint32_t mask, slots;
-    unsigned submitted, completed, errors, events;
+    unsigned submitted, completed, errors, events, notifications, coalesced;
     bool masked;
     int fd;
     struct chimera_irq_ctl irq;
@@ -197,19 +197,28 @@ static void issue(unsigned i, unsigned reg, uint32_t v) {
 }
 
 typedef void (*Callback)(void);
-static Callback service(bool event) {
+// One refresh publishes all completed PRDBCs before the notification.
+// Host IRQ counts are wakeups, not guest edges. Only guest MSI W1C can
+// require a new edge while the controller level is still asserted.
+enum ServiceReason { SAMPLE, HOST_IRQ, MSI_ACK };
+static Callback service(enum ServiceReason reason) {
     uint32_t status = rd(IS) & a.mask;
     refresh(0);
     bool level = status && (rd(GHC) & 2) && (bm_msi_enabled(2) || !(command & 0x400));
     bool old = atomic_exchange(&pending, level);
     if (a.masked && !status) {
-        // Host MSI disables legacy INTx. Both modes require memory decoding and DMA.
-    if (irq_op(CHIMERA_IRQ_OP_UNMASK))
+        if (irq_op(CHIMERA_IRQ_OP_UNMASK))
             a.errors++;
         else
             a.masked = false;
     }
-    return level && (!old || event) ? notify : NULL;
+    if (!level || !notify) return NULL;
+    if (old && reason != MSI_ACK) {
+        if (reason == HOST_IRQ) a.coalesced++;
+        return NULL;
+    }
+    a.notifications++;
+    return notify;
 }
 static void *wait_irq(void *arg) {
     fprintf(stderr,"[PT-IRQ] ahci host_msi=%u\n",(unsigned)a.irq.pad);
@@ -232,7 +241,7 @@ static void *wait_irq(void *arg) {
         pthread_mutex_lock(&mu);
         a.events = c.count;
         a.masked = true;
-        Callback cb = active ? service(true) : NULL;
+        Callback cb = active ? service(HOST_IRQ) : NULL;
         pthread_mutex_unlock(&mu);
         if (cb)
             cb();
@@ -245,7 +254,7 @@ bool bm_ahci_pt_needs_poll(void) {
 void bm_ahci_pt_poll(void) {
     if (!bm_ahci_pt_needs_poll()) return;
     pthread_mutex_lock(&mu);
-    Callback cb = bm_ahci_pt_needs_poll() ? service(false) : NULL;
+    Callback cb = bm_ahci_pt_needs_poll() ? service(SAMPLE) : NULL;
     pthread_mutex_unlock(&mu);
     if (cb)
         cb();
@@ -254,6 +263,7 @@ void bm_ahci_pt_set_irq_notify(Callback fn) {
     pthread_mutex_lock(&mu);
     notify = fn;
     bool kick = active && pending;
+    if (kick && fn) a.notifications++;
     pthread_mutex_unlock(&mu);
     if (kick && fn)
         fn();
@@ -453,7 +463,8 @@ void bm_ahci_pt_mmio_write(uint64_t g, int n, uint64_t v) {
             goto out;
         // Single MSI must retrigger for ports still pending after W1C (AHCI 10.7.2.1).
         if ((o & ~3U) == IS || (o & ~3U) == GHC || (n == 8 && !o))
-            cb = service((o & ~3U) == IS && bm_msi_enabled(2));
+            cb = service((o & ~3U) == IS && ((uint32_t)(v << s) & a.mask) &&
+                         bm_msi_enabled(2) ? MSI_ACK : SAMPLE);
     }
 out:
     pthread_mutex_unlock(&mu);
@@ -492,7 +503,7 @@ void bm_ahci_pt_pci_write(uint32_t reg, int n, uint32_t v) {
     if (active) {
         if ((reg & ~3U) == 4) {
             command = ((command & ~m) | v) & 0x407;
-            cb = service(false);
+            cb = service(SAMPLE);
         } else if ((reg & ~3U) == 0x24)
             bar = ((bar & ~m) | v) & ~(BM_AHCI_BAR5_SIZE - 1);
     }
@@ -663,8 +674,8 @@ void bm_ahci_pt_dump_stats(void) {
     pthread_mutex_lock(&mu);
     bool enabled = active;
     if (enabled)
-        snprintf(line, sizeof line, "[AHCI-PT] PI=%#x submitted=%u completed=%u irq=%u errors=%u\n", a.mask,
-                a.submitted, a.completed, a.events, a.errors);
+        snprintf(line, sizeof line, "[AHCI-PT] PI=%#x submitted=%u completed=%u irq=%u errors=%u notify=%u coalesced=%u\n", a.mask,
+                a.submitted, a.completed, a.events, a.errors, a.notifications, a.coalesced);
     pthread_mutex_unlock(&mu);
     if (enabled) fputs(line, stderr);
 }

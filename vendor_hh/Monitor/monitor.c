@@ -28,6 +28,7 @@ void mon_x87_t2_read_scratch(void *);
 void mon_x87_spill(void *);
 void mon_x87_reload(void *);
 void mon_fp_save_all(void *);
+void mon_fp_restore_all(const void *);
 void mon_ymm_zero(void);
 void mon_enter_guest(void);
 _Noreturn void mon_restart(void);
@@ -77,6 +78,8 @@ typedef struct {
     u64 rs_saved[MAX_VIEWS]; // where this vCPU's return stack stood when it left each view. 0: not been there yet
     u32 lock_depth, rs_epoch;
     u64 smc_held; // frame + 1: this vCPU's one-off store to a code frame hasn't run yet, so nobody may protect that frame again
+    u32 smc_busy_retries;
+    u64 smc_single_arm; // protected one-instruction retry after retiring the writer itself
     u64 shadow_step_rip;
     bool shadow_stepping; // stepping an x86 instruction in the interrupt shadow, not just its first ARM word
     bool tf_stepping, tf_armed, tf_just_set; // hardware x86 EFLAGS.TF single-step -> #DB (vector 1, DR6.BS)
@@ -803,15 +806,44 @@ static void smc_store(u8 *dst, const u8 *src, unsigned len) {
     else if (len == 4 && !((u64)dst & 3)) STORE(u32);
     else if (len == 8 && !((u64)dst & 7)) STORE(u64);
     else {
-        // Unaligned Normal RAM. No typed misaligned access in EL1.
-        for (unsigned i=0; i<len; ++i) ((volatile u8 *)dst)[i] = src[i];
+        // Plain STR permits unaligned Normal RAM accesses. Keep a scalar
+        // store one instruction, without dereferencing a misaligned C
+        // pointer or using STLR on a misaligned address. A split page
+        // fragment may have any length. Never write past its last byte.
+        __asm__ volatile("dmb ish" ::: "memory");
+        while (len >= 8) {
+            u64 v;
+            memcpy(&v, src, 8);
+            __asm__ volatile("str %0, [%1]" :: "r"(v), "r"(dst) : "memory");
+            src += 8;
+            dst += 8;
+            len -= 8;
+        }
+        if (len >= 4) {
+            u32 v;
+            memcpy(&v, src, 4);
+            __asm__ volatile("str %w0, [%1]" :: "r"(v), "r"(dst) : "memory");
+            src += 4;
+            dst += 4;
+            len -= 4;
+        }
+        if (len >= 2) {
+            u16 v;
+            memcpy(&v, src, 2);
+            __asm__ volatile("strh %w0, [%1]" :: "r"(v), "r"(dst) : "memory");
+            src += 2;
+            dst += 2;
+            len -= 2;
+        }
+        if (len) *(volatile u8 *)dst = *src;
     }
 #undef STORE
 }
 static u8 *const smc_hits = (u8 *)PRIV(OFF_SMC_HITS);
 static u32 *const note_ring_buf = (u32 *)PRIV(OFF_NOTE_RING);
 static u64 *const note_summary_buf = (u64 *)PRIV(OFF_NOTE_SUMMARY);
-static u32 pool_next __attribute__((aligned(64))), pool_free_head, pool_free_count, rmap_next = 1, rmap_free, rmap_free_count;
+static u32 pool_next __attribute__((aligned(64))), pool_free_head, pool_free_count, rmap_next = 1, rmap_free;
+static u32 rmap_free_count __attribute__((unused));
 static u32 rmap2m_next = 1, rmap2m_free, rmap2m_free_count;
 static u64 hole_entry_priv, hole_entry_ram; // root-level descriptors for the private slots
 
@@ -1258,12 +1290,31 @@ static bool guest_read(u64 va, void *out, u32 n, u32 access) {
     u8 *o = out;
     while (n) {
         Walk w = x86_walk(c->cr3, va, access, true);
-        if (!w.ok || !is_ram(w.gpa))
+        if (!w.ok)
             return false;
         u32 chunk = 4096 - (u32)(va & 0xfff);
         if (chunk > n)
             chunk = n;
-        memcpy(o, RAM(w.gpa), chunk);
+        if (is_ram(w.gpa)) {
+            memcpy(o, RAM(w.gpa), chunk);
+        } else {
+            if (c->hybrid || w.gpa < 0xffc00000ULL || w.gpa >= (1ULL << 32))
+                return false;
+            if (chunk > sizeof c->req_r) chunk = sizeof c->req_r;
+            u64 args[6], results[4];
+            memcpy(args, c->req_a, sizeof args);
+            memcpy(results, c->req_r, sizeof results);
+            c->req_a[0] = w.gpa;
+            c->req_a[1] = chunk;
+            c->req_a[2] = 3;
+            c->req_a[5] = 0;
+            hostcall(HC_MMIO);
+            bool ok = c->req_a[5] != 0;
+            if (ok) memcpy(o, c->req_r, chunk);
+            memcpy(c->req_a, args, sizeof args);
+            memcpy(c->req_r, results, sizeof results);
+            if (!ok) return false;
+        }
         o += chunk;
         va += chunk;
         n -= chunk;
@@ -3119,6 +3170,7 @@ static inline void stack_check(void) {
 
 static u64 translate_here(u64 rip, u64 site, u32 kind, bool single) {
     stack_check();
+    me->smc_single_arm = 0; // never carry the retry identity across a translation or cache rotation
     if (is_legacy32())
         rip = (u32)rip;
     /* HC_BOUNDARY and HC_HLT can park. Even a surviving view hit must
@@ -3769,6 +3821,7 @@ static bool arm_decode(u32 w, ArmAccess *a) {
 // Finishes an emulated access: load value into the register, writeback, skip the word.
 static void arm_finish(const ArmAccess *a, u64 r) {
     if (a->load && a->rt != 31) {
+        if (a->bytes < 8) r &= (1ULL << (8 * a->bytes)) - 1;
         if (a->sign) {
             u32 bits = a->bytes * 8u;
             r = (u64)((i64)(r << (64 - bits)) >> (64 - bits));
@@ -3780,6 +3833,27 @@ static void arm_finish(const ArmAccess *a, u64 r) {
     if (a->writeback)
         c->x[a->rn] += (u64)a->wb_delta;
     c->elr += 4;
+}
+
+// Only coalesce an entire transfer after checking both guest pages.
+// 1 = valid, 0 = unsupported, -1 = exception already injected.
+static int device_span(u64 ea, u32 n, u32 access, Walk *out) {
+    u64 last = ea + n - 1;
+    if (last < ea || !canonical(ea) || !canonical(last)) return 0;
+    Walk a = x86_walk(c->cr3, ea, access, true);
+    if (!a.ok) { raise_pf(ea, a.fault_err, rip_here(c->elr)); return -1; }
+    if ((ea ^ last) >> 12) {
+        u64 next = last & ~4095ULL;
+        Walk b = x86_walk(c->cr3, next, access, true);
+        if (!b.ok) { raise_pf(next, b.fault_err, rip_here(c->elr)); return -1; }
+        if (b.gpa != a.gpa + (next - ea)) return 0;
+    }
+    if (a.gpa < 0x80000000ULL || a.gpa > (1ULL<<32) - n ||
+        is_ram(a.gpa) || is_direct(a.gpa) ||
+        is_ram(a.gpa+n-1) || is_direct(a.gpa+n-1)) return 0;
+    if (a.gpa < 0xffc84000ULL && a.gpa + n > 0xffc84000ULL) return 0;
+    *out = a;
+    return 1;
 }
 
 // When only the second page refuses a split access, FAR is that page's start, so FAR can't say whether an access is split: work out its real address.
@@ -5614,67 +5688,181 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
     return true;
 }
 
-// Validate the writer as an instruction fetch, using its actual CPL.
-// A user-data walk rejects supervisor code before the range check.
-static inline u32 smc_writer_access(u32 cpl) {
-    return 16u | (cpl == 3 ? 4u : 0u);
-}
-
-// The last tracked line can contain both instructions and data.
-// The existing translation watermark is rounded up to 16 B. Zero is
-// unknown and 255 includes all multi-frame and unbounded records.
-static bool smc_may_overlap(u16 bits, u8 high, u32 off, u32 len) {
+// Only a negative lookup proves disjointness. No writer bit is required:
+// a remote writer need not have any code on the target frame. Unbounded
+// blocks and dynamic watches publish all ones. Never index fine above 12 GiB.
+static bool smc_may_overlap(u32 fr, u32 off, u32 len) {
     if (!len || off >= 4096 || len > 4096 - off) return true;
+    u16 bits = __atomic_load_n(&smc_code_lines[fr], __ATOMIC_ACQUIRE);
     if (!(bits & smc_line_mask(off, len))) return false;
-    return !high || high == 255 || off < (u32)high * 16;
+    u8 high = __atomic_load_n((u8 *)PRIV(OFF_SMC_MAX) + fr, __ATOMIC_ACQUIRE);
+    if (!high) return true;
+    if (high != 255 && off >= (u32)high * 16) return false;
+    if (fr >= SMC_FINE_FRAMES) return true;
+    const u64 *fine = (const u64 *)PRIV(OFF_SMC_FINE) + 2U * fr;
+    u64 a = __atomic_load_n(fine, __ATOMIC_ACQUIRE);
+    u64 b = __atomic_load_n(fine + 1, __ATOMIC_ACQUIRE);
+    return !(a | b) || (a & smc_half_mask(0, off, len)) || (b & smc_half_mask(1, off, len));
 }
 
-// The caller has decoded an ordinary GPR or SIMD store, including
-// pre/post indexing. Never emulate a split-page or exclusive operation.
-static inline bool smc_kernel_store(u32 cpl, u64 rip, u64 addr, u32 bytes) {
-    return cpl == 0 && !c->hybrid && !c->compat && (rip >> 47) == 0x1ffff &&
-           (addr >> 47) == 0x1ffff && (addr & 4095) + bytes <= 4096 &&
-           (bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8 || bytes == 16);
-}
-static inline bool smc_writer_candidate(u32 cpl, u64 rip, u64 addr, u32 bytes) {
-    return cpl == 3 || (!((addr ^ rip) >> 12) && smc_kernel_store(cpl,rip,addr,bytes));
+typedef struct {
+    u64 gpa;
+    u32 len;
+} SmcPart;
+
+// FAR can name either page. Validate both write translations before
+// changing memory, including noncontiguous and aliased physical frames.
+static unsigned smc_parts(SmcPart parts[2], u64 ea, u32 len, u64 far, u64 fault_gpa) {
+    if (!len || len > 32 || far - ea >= len || ea + len - 1 < ea ||
+        !canonical(ea) || !canonical(ea + len - 1) ||
+        (c->compat && (ea + len - 1) >> 32))
+        return 0;
+    u32 first = 4096 - (ea & 4095);
+    if (len <= first) {
+        parts[0] = (SmcPart){(fault_gpa & ~4095ULL) | (ea & 4095), len};
+        return 1;
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        u64 va = i ? ea + first : ea;
+        Walk w = x86_walk(c->cr3, va, 2u | (c->cpl == 3 ? 4u : 0u), true);
+        if (!w.ok || !is_ram(w.gpa) || is_direct(w.gpa) ||
+            (!((va ^ far) >> 12) && ((w.gpa ^ fault_gpa) >> 12)) ||
+            (__atomic_load_n(&page_info[w.gpa >> 12], __ATOMIC_ACQUIRE) &
+             (PI_PT | PI_HOT_SMC | PI_DIRECT | PI_NOTE)))
+            return 0;
+        parts[i] = (SmcPart){w.gpa, i ? len - first : first};
+    }
+    return 2;
 }
 
-// Under the monitor lock and exclusive translation gate, allow an
-// ordinary write to data sharing a page with its writer only if no
-// translated bytes can be touched. T2 and cross-frame records cover
-// the entire page. Require a live SMP entry and a tracked writer too.
-static bool smc_disjoint_writer(u64 rip, u16 bits, u8 high, u32 off, u32 len, u32 frame) {
-    if (c->hybrid || c0->vcpu_count < 2 ||
-        (smc_may_overlap(bits, high, off, len) &&
-         (!high || !smc_fine_clear(PRIV(OFF_SMC_FINE), frame, rip & 4095, off, len))) ||
-        !(bits & smc_line_mask((u32)rip & 4095, 1)))
-        return false;
-    BlockEntry *b = find_block(c->elr);
-    if (!b || ((b->rip ^ rip) >> 12) ||
-        !(bits & smc_line_mask((u32)b->rip & 4095, 1)))
-        return false;
-    u64 entry = PRIV_VA + OFF_CC + ((u64)b->arm_off << 2);
-    return in_code_cache(entry, 4) &&
-           __atomic_load_n((u32 *)entry, __ATOMIC_ACQUIRE) == 0xd503201fu; // NOP
+static u64 smc_kills(void) {
+    // Paired with smc_count_kills in translate.c. Another invalidation
+    // during a hostcall can only cause an extra conservative stack reset.
+    return __atomic_load_n(&smc_stats[14], __ATOMIC_ACQUIRE);
 }
 
-// A separate supervisor data page can contain translated code too.
-// Only handle upper-half, distinct VA and physical pages and a live T1
-// writer. Require a nonempty, bounded target map and an entirely clear
-// 256-byte lane. Unknown ranges, aliases and all overlap fall back.
-static bool smc_remote_clear(u64 rip, u64 addr, u64 writer_gpa, u64 target,
-                             u16 bits, u8 high, u32 len) {
-    if (c->cpl || c->hybrid || c->compat || c0->vcpu_count < 2 ||
-        (addr >> 47) != 0x1ffff || !((rip ^ addr) >> 12) ||
-        !((writer_gpa ^ target) >> 12) || !bits || !high || high == 255 ||
-        (bits & smc_line_mask(addr & 4095, len)))
+// Called under mon_lock and the exclusive publication gate. Retire all
+// possible dependencies BEFORE storing. Keep PI_CODE set throughout.
+// A false result asks the caller to restart just the writer instruction.
+static bool smc_prepare_store(const SmcPart *parts, unsigned count, u64 writer_rip,
+                              u64 writer_frame, u32 entry, bool single, bool *killed) {
+    u64 before = 0;
+    bool checked = false, safe = true;
+    for (unsigned i = 0; i < count; ++i) {
+        u64 gpa = parts[i].gpa;
+        u32 fr = (u32)(gpa >> 12), len = parts[i].len;
+        if (!smc_may_overlap(fr, gpa & 4095, len)) continue;
+        // Preserve the translator's forward-store split hint. The VMM
+        // dispatches this checked call only for lengths through 16 bytes.
+        bool check_writer = smp && !single && !c->cpl && !c->compat && count == 1 &&
+                            len <= 16 && writer_frame == fr;
+        if (!checked) {
+            before = smc_kills();
+            checked = true;
+        }
+        c->req_a[0] = gpa;
+        c->req_a[1] = KILL_STORE;
+        c->req_a[2] = len;
+        c->req_a[3] = check_writer ? entry : ~0u;
+        c->req_a[4] = writer_rip;
+        c->req_r[0] = 0;
+        c->stat_smc++;
+        hostcall(HC_SMC);
+        if (check_writer && c->req_r[0] != 1) {
+            safe = false;
+            break;
+        }
+    }
+    *killed = checked && smc_kills() != before;
+    if (*killed) reset_all_return_stacks();
+    return safe;
+}
+
+static bool smc_emulate_store(u64 far, u64 fault_gpa, u64 writer_rip, bool *retry) {
+    u32 word = *(u32 *)c->elr;
+    ArmAccess a;
+    u8 buf[32];
+    u32 len, rn;
+    u64 ea;
+    bool wb;
+    i64 delta;
+    bool scalar = arm_decode(word, &a);
+    if (scalar) {
+        if (a.load || a.rn == 31 || (a.writeback && a.rn == a.rt)) return false;
+        ea = arm_address(word, &a);
+        len = a.bytes;
+        rn = a.rn;
+        wb = a.writeback;
+        delta = a.wb_delta;
+        u64 value = a.rt == 31 ? 0 : c->x[a.rt];
+        memcpy(buf, &value, len);
+    } else {
+        if (!decode_pt_wide_store(word, far, buf, &len, &ea, &rn, &wb, &delta, NULL))
+            return false;
+        if (wb && (word & 0x7E400000u) == 0x28000000u &&
+            (rn == (word & 31u) || rn == ((word >> 10) & 31u)))
+            return false;
+    }
+    SmcPart parts[2];
+    unsigned count = smc_parts(parts, ea, len, far, fault_gpa);
+    if (!count) return false;
+    Walk writer = x86_walk(c->cr3, writer_rip, 16u | (c->cpl == 3 ? 4u : 0u), false);
+    // REP bulk stubs issue ordinary STPs. Their caller owns the x86
+    // dependency, while ELR still names the individual faulting pair.
+    u64 site = in_rep_stub(c->elr) ? c->x[R_LR] - 4 : c->elr;
+    if (!writer.ok || !is_ram(writer.gpa) || in_t2_code_region(site)) return false;
+    BlockEntry *b = find_block(site);
+    if (!b) return false;
+    u64 start = PRIV_VA + OFF_CC + (u64)b->arm_off * 4;
+    bool single = me->smc_single_arm == start;
+    if (!in_code_cache(start, 4)) return false;
+    if (!smc_try_write(smc_gate)) {
+        // A translating CPU may need us to park. Never spin or sleep
+        // holding mon_lock. Retry the faulting ARM word unchanged, with
+        // a bounded fallback for sustained publication or a pending park.
+        if (!c->stop_requested && me->smc_busy_retries < 2) {
+            ++me->smc_busy_retries;
+            return true;
+        }
+        me->smc_busy_retries = 0;
         return false;
-    BlockEntry *b = find_block(c->elr);
-    if (!b || ((b->rip ^ rip) >> 12)) return false;
-    u64 entry = PRIV_VA + OFF_CC + ((u64)b->arm_off << 2);
-    return in_code_cache(entry, 4) &&
-           __atomic_load_n((u32 *)entry, __ATOMIC_ACQUIRE) == 0xd503201fu;
+    }
+    me->smc_busy_retries = 0;
+    u32 *entry = (u32 *)PRIV(OFF_CC + (u64)b->arm_off * 4);
+    // Only SMP guarantees an entry NOP. On one CPU the original word
+    // may be an instruction, but a poisoned entry is never resumable.
+    u32 initial = __atomic_load_n(entry, __ATOMIC_ACQUIRE);
+    if ((smp && initial != 0xd503201fu) || initial == (0xd4000001u | (SVC_DEAD << 5))) {
+        __atomic_store_n(smc_gate, 0u, __ATOMIC_SEQ_CST);
+        return false;
+    }
+    bool same = (writer.gpa >> 12) == (fault_gpa >> 12);
+    bool killed;
+    u64 calls = c->stat_smc;
+    // Even a remote page can be a dependency of the running writer.
+    // Don't resume a poisoned multi-instruction block. A one-instruction
+    // retry has no following guest instructions to become stale.
+    if (!smc_prepare_store(parts, count, writer_rip, writer.gpa >> 12, b->arm_off, single, &killed) ||
+        (!single && __atomic_load_n(entry, __ATOMIC_ACQUIRE) != initial)) {
+        __atomic_fetch_add(&smc_stats[12], 1, __ATOMIC_RELAXED);
+        *retry = true;
+    } else {
+        smc_store(RAM(parts[0].gpa), buf, parts[0].len);
+        if (count == 2) smc_store(RAM(parts[1].gpa), buf + parts[0].len, parts[1].len);
+        if (wb) c->x[rn] += (u64)delta;
+        c->elr += 4;
+        __atomic_fetch_add(&smc_stats[killed], 1, __ATOMIC_RELAXED);
+        if (!killed && calls != c->stat_smc)
+            __atomic_fetch_add(&smc_stats[11], 1, __ATOMIC_RELAXED);
+        if (!c->cpl && same) {
+            unsigned bucket = !scalar | ((ea & (len - 1)) ? 2u : 0u) | (wb ? 4u : 0u);
+            __atomic_fetch_add(&smc_stats[3 + bucket], 1, __ATOMIC_RELAXED);
+        } else if (!c->cpl && !killed) {
+            __atomic_fetch_add(&smc_stats[13], 1, __ATOMIC_RELAXED);
+        }
+    }
+    __atomic_store_n(smc_gate, 0u, __ATOMIC_SEQ_CST);
+    return true;
 }
 
 static void handle_data_abort(bool lower) {
@@ -5852,6 +6040,38 @@ static void handle_data_abort(bool lower) {
             u64 ea;
             bool wb;
             i64 delta;
+            u32 op = *(u32 *)c->elr;
+            bool pair = (op & 0xfe000000u) == 0xac000000u;
+            bool q = (op & 0xfe800000u) == 0x3c800000u;
+            if (!c->hybrid && c->model_kernel && (q || pair) &&
+                !!(op & (1u<<22)) == !write &&
+                decode_pt_wide_store(op & ~(1u<<22), far, bytes, &n, &ea,
+                                     &rn, &wb, &delta, NULL) &&
+                n == (pair ? 32u : 16u)) {
+                Walk start;
+                int valid = device_span(ea, n, access, &start);
+                if (valid < 0) return;
+                if (valid) {
+                    u8 regs[32][16] __attribute__((aligned(16)));
+                    mon_fp_save_all(regs);
+                    c->req_a[0] = start.gpa;
+                    c->req_a[1] = n;
+                    c->req_a[2] = write ? 4 : 3;
+                    c->req_a[5] = 0;
+                    if (write) memcpy(c->req_r, bytes, n);
+                    hostcall(HC_MMIO);
+                    if (c->req_a[5] && !write) {
+                        memcpy(regs[op & 31u], c->req_r, 16);
+                        if (pair) memcpy(regs[(op >> 10) & 31u], &c->req_r[2], 16);
+                    }
+                    mon_fp_restore_all(regs);
+                    if (c->req_a[5]) {
+                        if (wb) c->x[rn] += delta;
+                        c->elr += 4;
+                        return;
+                    }
+                }
+            }
             if (write && !c->hybrid && c->model_kernel &&
                 decode_pt_wide_store(*(u32 *)c->elr, far, bytes, &n, &ea, &rn, &wb, &delta, NULL) &&
                 ea == far && n <= 16 && (ea & 4095) + n <= 4096) {
@@ -5872,7 +6092,26 @@ static void handle_data_abort(bool lower) {
                 return;
             stop(STOP_UNSUPPORTED, here, 4, far, esr); // pair, atomic or SIMD access to a device
         }
-        if (arm_splits(arm_address(*(u32 *)c->elr, &a), &a)) {
+        u64 start_va = arm_address(*(u32 *)c->elr, &a);
+        bool split = arm_splits(start_va, &a);
+        if (split && !c->hybrid && c->model_kernel) {
+            int valid = device_span(start_va, a.bytes, access, &w);
+            if (valid < 0) return;
+            if (valid && w.gpa >= 0xffc00000ULL) split = false;
+            else if (valid && w.gpa <= 0xffc00000ULL - a.bytes) {
+                c->req_a[0] = w.gpa;
+                c->req_a[1] = a.bytes;
+                c->req_a[2] = a.load ? 3 : 4;
+                c->req_a[5] = 0;
+                c->req_r[0] = a.load || a.rt == 31 ? 0 : c->x[a.rt];
+                hostcall(HC_MMIO);
+                if (c->req_a[5]) {
+                    arm_finish(&a, c->req_r[0]);
+                    return;
+                }
+            }
+        }
+        if (split) {
             u64 here = rip_here(c->elr);
             if (unsupported_or_ring3_fault(13, 0, true, here, 15, far, esr))
                 return;
@@ -6115,115 +6354,24 @@ static void handle_data_abort(bool lower) {
     if (write && (pi & PI_CODE)) {
         u32 fr = (u32)(gpa >> 12);
         u64 writer_rip = rip_here(c->elr);
-        if (!(pi & (PI_PT | PI_HOT_SMC | PI_DIRECT)) && !in_rep_stub(c->elr) && is_ram(w.gpa) &&
-            !c->stepping && !(c->rflags_sys & RF_TF) && !me->tf_stepping &&
-            !me->shadow_stepping && !pt_step_slot && !me->wrap_single_arm) {
-            bool simple_store = false, wide_store = false, wb = false, all_zero = false;
-            ArmAccess sa;
-            u8 sbuf[32];
-            u32 slen = 0, srn = 0;
-            u64 sea = 0;
-            i64 swb_delta = 0;
-            u32 word = *(u32 *)c->elr;
-            if (arm_decode(word, &sa) && !sa.load && sa.rn != 31 && (!sa.writeback || sa.rn != sa.rt)) {
-                sea = arm_address(word, &sa);
-                if (!arm_splits(sea, &sa) && canonical(sea) && far >= sea && far < sea + sa.bytes) {
-                    u64 sval = sa.rt == 31 ? 0 : c->x[sa.rt];
-                    memcpy(sbuf, &sval, sa.bytes);
-                    slen = sa.bytes;
-                    simple_store = true;
-                }
-            } else if (decode_pt_wide_store(word, far, sbuf, &slen, &sea, &srn, &wb, &swb_delta, &all_zero) &&
-                       ((sea & 0xfffULL) + slen <= 4096ULL)) {
-                // GPR pair writeback with a base alias is unpredictable.
-                wide_store = !wb || (word & 0x7E400000u) != 0x28000000u ||
-                             (srn != (word & 31u) && srn != ((word >> 10) & 31u));
+        bool retry = false;
+        if (!(pi & (PI_PT | PI_HOT_SMC | PI_DIRECT | PI_NOTE)) && is_ram(w.gpa) &&
+            !is_direct(w.gpa) && !c->hybrid && !c->stepping && !(c->rflags_sys & RF_TF) && !me->tf_stepping &&
+            !me->shadow_stepping && !pt_step_slot && !me->wrap_single_arm &&
+            smc_emulate_store(far, w.gpa, writer_rip, &retry)) {
+            mon_unlock();
+            if (retry) {
+                fex_unspill_state();
+                event_delivered = false;
+                c->elr = translate_here(writer_rip, 0, 0, true);
+                if (!event_delivered) me->smc_single_arm = c->elr;
             }
-            bool known_range = (simple_store || wide_store) && canonical(sea) && slen && slen <= 32 && (sea & 4095) + slen <= 4096;
-            u32 ea_off = known_range ? (u32)(sea & 0xfffULL) : 0u;
-            u64 base_gpa = gpa | (u64)ea_off;
-            if (known_range && writer_rip && smc_hits[fr] < 24 && !in_t2_code_region(c->elr) &&
-                (smc_writer_candidate(c->cpl, writer_rip, sea, slen) ||
-                 (simple_store && smc_kernel_store(c->cpl, writer_rip, sea, slen)))) {
-                Walk ww = x86_walk(c->cr3, writer_rip, smc_writer_access(c->cpl), false);
-                if (ww.ok && is_ram(ww.gpa) &&
-                    (c->cpl == 3 || (((writer_rip >> 12) == (sea >> 12)) == ((ww.gpa >> 12) == fr))) &&
-                    (writer_rip & 4095) <= 4081 && smc_try_write(smc_gate)) {
-                    u16 bits = __atomic_load_n(&smc_code_lines[fr], __ATOMIC_ACQUIRE);
-                    bool same = (ww.gpa >> 12) == fr;
-                    u8 high = __atomic_load_n((u8 *)PRIV(OFF_SMC_MAX) + fr, __ATOMIC_ACQUIRE);
-                    if (!same && !c->cpl) {
-                        if (!smc_remote_clear(writer_rip, sea, ww.gpa, base_gpa, bits, high, slen)) {
-                            __atomic_store_n(smc_gate,0u,__ATOMIC_SEQ_CST);
-                            goto full_smc;
-                        }
-                        __atomic_fetch_add(&smc_stats[13],1,__ATOMIC_RELAXED);
-                    }
-                    if (same && !smc_disjoint_writer(writer_rip, bits, high, ea_off, slen, fr)) {
-                        // A 32-byte lane can cover data and a *different*
-                        // block. Ask the translator to check the running
-                        // entry and retire only overlapping dependencies.
-                        BlockEntry *be = !c->cpl && c0->vcpu_count >= 2 && high && high != 255 &&
-                            (bits & smc_line_mask(writer_rip & 4095,1)) ? find_block(c->elr) : 0;
-                        bool safe = false;
-                        if (be && !((be->rip ^ writer_rip) >> 12) &&
-                            (bits & smc_line_mask(be->rip & 4095,1))) {
-                            c->req_a[0] = base_gpa;
-                            c->req_a[1] = KILL_STORE;
-                            c->req_a[2] = slen;
-                            c->req_a[3] = be->arm_off;
-                            c->req_a[4] = writer_rip;
-                            c->req_r[0] = 0;
-                            c->stat_smc++;
-                            hostcall(HC_SMC);
-                            safe = c->req_r[0] == 1;
-                            fex_unspill_state();
-                            reset_all_return_stacks();
-                            __atomic_fetch_add(&smc_stats[safe ? 11 : 12],1,__ATOMIC_RELAXED);
-                        }
-                        if (!safe) {
-                            __atomic_store_n(smc_gate,0u,__ATOMIC_SEQ_CST);
-                            goto full_smc;
-                        }
-                    }
-                    // A remote supervisor store has already proved its lane clear.
-                    bool overlap = !same && (bits & smc_line_mask(ea_off,slen)) != 0;
-                    smc_store(RAM(base_gpa), sbuf, slen);
-                    if (same && !c->cpl) {
-                        unsigned bucket = (wide_store ? 1 : 0) | ((sea & (slen-1)) ? 2 : 0) |
-                                          ((simple_store ? sa.writeback : wb) ? 4 : 0);
-                        __atomic_fetch_add(&smc_stats[3+bucket],1,__ATOMIC_RELAXED);
-                    }
-                    if (overlap) {
-                        smc_hits[fr]++;
-                        c->req_a[0] = base_gpa;
-                        c->req_a[1] = KILL_STORE;
-                        c->req_a[2] = slen;
-                        c->req_a[3] = ~0u;
-                        c->stat_smc++;
-                        hostcall(HC_SMC);
-                        fex_unspill_state();
-                        reset_all_return_stacks();
-                    }
-                    __atomic_fetch_add(&smc_stats[overlap],1,__ATOMIC_RELAXED);
-                    __atomic_store_n(smc_gate,0u,__ATOMIC_SEQ_CST);
-                    if (simple_store) arm_finish(&sa,0);
-                    else {
-                        if (wb) c->x[srn] += (u64)swb_delta;
-                        c->elr += 4;
-                    }
-                    mon_unlock();
-                    return;
-                }
-            }
+            return;
         }
-full_smc:
         __atomic_fetch_add(&smc_stats[2],1,__ATOMIC_RELAXED);
         smc_hits[fr] = 0;
-        if (c->cpl == 0 && (pi & PI_HOT_SMC)) {
+        if (c->cpl == 0 && (pi & PI_HOT_SMC))
             __atomic_fetch_and(&page_info[fr], (u8)~PI_HOT_SMC, __ATOMIC_RELEASE);
-            smc_hits[fr] = 0;
-        }
         c->req_a[0] = gpa;
         c->req_a[1] = KILL_STORE;
         c->req_a[2] = 4096u;
@@ -6231,9 +6379,10 @@ full_smc:
         c->stat_smc++;
         __atomic_fetch_and(&page_info[gpa >> 12], (u8)~PI_CODE, __ATOMIC_RELEASE); // before the kill: see frame_unprotected
         t2_sync_on_trap();
+        u64 before = smc_kills();
         hostcall(HC_SMC);
         fex_unspill_state();
-        reset_all_return_stacks();
+        if (smc_kills() != before) reset_all_return_stacks();
         shadow_install(v, far, &w, true);
         tlbi_va(view_asid(c->view), far);
         if (smp)
@@ -9388,7 +9537,8 @@ static bool rdmsr(u32 m, u64 *v) {
             return true;
         case MSR_APIC_BASE:
             *v = (c->hybrid && c->hybrid_apic_base_msr) ? c->hybrid_apic_base_msr
-                                                        : (c->apic_base | (c->apic_enabled ? 1ULL << 11 : 0) | 1ULL << 8);
+                : (c->apic_base | (c->apic_enabled ? 1ULL << 11 : 0) |
+                   (cpu_index() == 0 ? 1ULL << 8 : 0));
             return true;
         case MSR_CORE_THREAD_COUNT:
             if (c->hybrid && c->msr_core_thread_count) {
@@ -10116,6 +10266,10 @@ void mon_sync(void) {
         stop(STOP_MONITOR_FAULT, 0, SVC_REP_PAGE, c->elr, 0);
     if (!page_rep && me->smc_held)
         __atomic_store_n(&me->smc_held, 0, __ATOMIC_RELEASE);
+    if (ec != 0x24) {
+        me->smc_single_arm = 0;
+        me->smc_busy_retries = 0;
+    }
     if (ec != 0x24 && me->wrap_single_arm)
         me->wrap_single_arm = 0ULL;
     if (ec == 0x24) {
@@ -11564,6 +11718,7 @@ void mon_sync(void) {
 
 void mon_irq(void) {
     lazy_sync(false);
+    me->smc_single_arm = 0;
     /* ChimeraVM-Linux: Linux owns host GICv3 — never touch ICC_IAR1/EOIR1,
      * and always exit via HC_IRQ so Linux services the pending hardware IRQ. */
     u64 prof_t0 = c->profile_el1_ticks ? RSR(cntvct_el0) : 0;

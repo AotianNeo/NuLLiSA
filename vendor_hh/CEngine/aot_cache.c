@@ -341,7 +341,12 @@ typedef struct {
     uint64_t page_hash;
 } AotFrameHashEntry;
 
+// Advisory only: collisions can change admission/retention, never identity.
+// Published records and old stage tables must stay alive for lock-free readers.
+#define AOT_RECENT_SLOTS (1U << 17)
 struct AotCache {
+    uint64_t recent_miss[AOT_RECENT_SLOTS];
+    uint64_t hot[AOT_RECENT_SLOTS];
     bool user_t1_only;
     char    *path;
     uint64_t abi_hash;
@@ -810,6 +815,14 @@ static bool aot_allowed(const AotCache *c, const AotKey *key) {
            (key->mode_bits & (AOT_MODE_CPL_MASK | AOT_MODE_IS_T2)) == 3;
 }
 
+static bool aot_hot(const AotCache *c, uint64_t kh) {
+    return __atomic_load_n(&c->hot[kh % AOT_RECENT_SLOTS], __ATOMIC_RELAXED) == kh;
+}
+
+static void aot_note_hot(AotCache *c, uint64_t kh) {
+    __atomic_store_n(&c->hot[kh % AOT_RECENT_SLOTS], kh, __ATOMIC_RELAXED);
+}
+
 bool aot_lookup(AotCache *c, const AotKey *key, AotBlockView *out_view) {
     if (!c || !key || key->abi_hash != c->abi_hash || !aot_allowed(c, key))
         return false;
@@ -823,8 +836,10 @@ bool aot_lookup(AotCache *c, const AotKey *key, AotBlockView *out_view) {
             *out_view = dv;
         if (key->mode_bits & AOT_MODE_IS_T2)
             __atomic_fetch_add(&c->stats.hits_t2, 1ULL, __ATOMIC_RELAXED);
-        else
+        else {
+            aot_note_hot(c, kh);
             __atomic_fetch_add(&c->stats.hits_t1, 1ULL, __ATOMIC_RELAXED);
+        }
         return true;
     }
 
@@ -835,11 +850,18 @@ bool aot_lookup(AotCache *c, const AotKey *key, AotBlockView *out_view) {
             aot_view_from_hdr(staged, out_view);
         if (key->mode_bits & AOT_MODE_IS_T2)
             __atomic_fetch_add(&c->stats.hits_t2, 1ULL, __ATOMIC_RELAXED);
-        else
+        else {
+            aot_note_hot(c, kh);
             __atomic_fetch_add(&c->stats.hits_t1, 1ULL, __ATOMIC_RELAXED);
+        }
         return true;
     }
 
+    // A second miss after saturation can enter a bounded hot reserve.
+    if (!(key->mode_bits & AOT_MODE_IS_T2) &&
+        __atomic_load_n(&c->staged_bytes, __ATOMIC_RELAXED) >= c->max_bytes * 7 / 8 &&
+        __atomic_exchange_n(&c->recent_miss[kh % AOT_RECENT_SLOTS], kh, __ATOMIC_RELAXED) == kh)
+        aot_note_hot(c, kh);
     __atomic_fetch_add(&c->stats.misses, 1ULL, __ATOMIC_RELAXED);
     return false;
 }
@@ -852,6 +874,20 @@ bool aot_t1_room(const AotCache *c, uint32_t words, uint16_t maps, uint16_t relo
     size_t used = __atomic_load_n(&c->staged_bytes, __ATOMIC_RELAXED);
     return used < c->max_bytes &&
            aot_record_disk_size(words, maps, relocs, 0) <= c->max_bytes - used;
+}
+
+// Extra RAM only, never extra disk space. Avoid taking the writer mutex
+// on every cold miss once the ordinary staging budget has filled.
+static bool aot_hot_room(const AotCache *c, uint64_t kh, size_t used, size_t bytes) {
+    uint64_t limit = c->max_bytes + c->max_bytes / 8;
+    return used < limit && bytes <= limit - used && aot_hot(c, kh);
+}
+
+bool aot_t1_candidate(const AotCache *c, const AotKey *key, uint32_t words, uint16_t maps, uint16_t relocs) {
+    if (aot_t1_room(c, words, maps, relocs)) return true;
+    return c && key && aot_hot_room(c, aot_hash_key(key),
+        __atomic_load_n(&c->staged_bytes, __ATOMIC_RELAXED),
+        aot_record_disk_size(words, maps, relocs, 0));
 }
 
 bool aot_record(AotCache *c, const AotBlockView *view) {
@@ -892,7 +928,8 @@ bool aot_record(AotCache *c, const AotBlockView *view) {
         }
     } else {
         size_t used = __atomic_load_n(&c->staged_bytes, __ATOMIC_RELAXED);
-        if (used >= c->max_bytes || rec_sz > c->max_bytes - used) {
+        if ((used >= c->max_bytes || rec_sz > c->max_bytes - used) &&
+            !aot_hot_room(c, kh, used, rec_sz)) {
             pthread_mutex_unlock(&c->lock);
             return false;
         }
@@ -1319,6 +1356,16 @@ bool aot_save(AotCache *c) {
             else
                 t1_items[t1_n++] = it;
         }
+    }
+
+    // Partition only T1, outside the writer lock. Reused disk entries and
+    // late hot arrivals survive trimming before one-off staged entries.
+    uint32_t hot_n = 0;
+    for (uint32_t i = 0; i < t1_n; ++i) {
+        if (!aot_hot(c, t1_items[i].key_hash)) continue;
+        AotEmitItem tmp = t1_items[hot_n];
+        t1_items[hot_n++] = t1_items[i];
+        t1_items[i] = tmp;
     }
 
     // Strict persistence order: AOT_PRIO_PINNED > AOT_PRIO_TIER2 > AOT_PRIO_TIER1.

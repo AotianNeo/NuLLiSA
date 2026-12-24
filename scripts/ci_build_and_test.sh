@@ -114,6 +114,14 @@ run_suite "wave3_eviction" bash /ws/tests/wave3_eviction.sh
 run_suite "wave3b" bash /ws/tests/wave3b.sh
 run_suite "wave4a" bash /ws/tests/wave4a.sh
 run_suite "vm3d_vsync" bash /ws/tests/vm3d_vsync.sh
+run_suite "arch_caps_test" bash /ws/tests/arch_caps_test.sh
+run_suite "cc_aot_test" bash /ws/tests/cc_aot_test.sh
+run_suite "cpu_topo_test" bash /ws/tests/cpu_topo_test.sh
+run_suite "io_fastpath_test" bash /ws/tests/io_fastpath_test.sh
+run_suite "smc_fine_test" bash /ws/tests/smc_fine_test.sh
+run_suite "fwcfg_pflash_test" bash /ws/tests/fwcfg_pflash_test.sh
+run_suite "piix4_acpi_test" bash /ws/tests/piix4_acpi_test.sh
+run_suite "fw_exec_real_test" bash /ws/tests/fw_exec_real_test.sh
 echo "::endgroup::"
 t7=$(date +%s)
 

@@ -6,6 +6,7 @@
  * giving true 1:1 driverless absolute pointer positioning with zero acceleration drift.
  */
 #include "bm_uhci.h"
+#include "../kmod/bm_svga_port.h"
 #include "bm_pc.h"
 #include "fb_console.h"
 #include <pthread.h>
@@ -48,7 +49,7 @@ static uint8_t  g_ep0_buf[256];
 static uint32_t g_ep0_len = 0;
 static uint32_t g_ep0_pos = 0;
 static bool     g_ep0_in = false;
-static uint8_t  g_ep1_toggle = 0;
+static uint8_t  g_ep1_toggle __attribute__((unused)) = 0;
 
 /* Absolute tablet report ring buffer */
 typedef struct {
@@ -162,6 +163,25 @@ static uint32_t build_str_desc(uint8_t idx, uint8_t *out) {
     return (uint32_t)out[0];
 }
 
+_Static_assert(BM_UHCI_FAST_BASE == BM_UHCI_BAR4_DEFAULT, "UHCI fast BAR");
+static BmSvgaSelector *io_mailbox;
+
+static void publish_uhci_locked(void) {
+    if (!io_mailbox) return;
+    uint64_t snap = 0;
+    if (g_ready && (g_pci_cmd & 1U) && (g_bar4 & ~31U) == BM_UHCI_FAST_BASE)
+        snap = BM_UHCI_FAST_TAG | ((uint64_t)g_frnum << 16) | g_usbsts;
+    __atomic_store_n(&io_mailbox->uhci_snapshot, snap, __ATOMIC_RELEASE);
+}
+
+// Bound during platform reset before the vCPUs run, even without SVGA PT.
+void bm_uhci_bind_ports(BmSvgaSelector *s) {
+    pthread_mutex_lock(&g_uhci_mu);
+    io_mailbox = s;
+    publish_uhci_locked();
+    pthread_mutex_unlock(&g_uhci_mu);
+}
+
 static inline void uhci_sync_shadows_locked(void) {
     bool rdy = __atomic_load_n(&g_ready, __ATOMIC_RELAXED);
     bool pend = false;
@@ -175,6 +195,7 @@ static inline void uhci_sync_shadows_locked(void) {
         __atomic_store_n(&g_last_frame_tick, bm_pc_cntvct(), __ATOMIC_RELEASE);
     __atomic_store_n(&published_frame, g_frnum, __ATOMIC_RELEASE);
     __atomic_store_n(&published_status, g_usbsts, __ATOMIC_RELEASE);
+    publish_uhci_locked();
     __atomic_store_n(&g_irq_pend, pend, __ATOMIC_RELEASE);
     __atomic_store_n(&g_run_active, run, __ATOMIC_RELEASE);
 }
@@ -257,9 +278,13 @@ void bm_uhci_pci_write(uint32_t reg, int size, uint32_t val) {
     if (off == 0x04 && (reg & 3U) == 0) {
         __atomic_store_n(&g_pci_cmd, (uint16_t)(val & 0x0547U), __ATOMIC_RELEASE);
     } else if (off == 0x20) {
-        uint32_t nb4 = (val == 0xFFFFFFFFU) ? ((~(BM_UHCI_BAR4_SIZE - 1U)) | 1U)
-                                            : ((val & ~(BM_UHCI_BAR4_SIZE - 1U)) | 1U);
-        __atomic_store_n(&g_bar4, nb4, __ATOMIC_RELEASE);
+        unsigned shift = (reg & 3U) * 8U;
+        if ((size == 1 || size == 2 || size == 4) && (reg & 3U) + (unsigned)size <= 4) {
+            uint32_t lanes = (size == 4 ? UINT32_MAX : (1U << (8 * size)) - 1U) << shift;
+            uint32_t cur = __atomic_load_n(&g_bar4, __ATOMIC_RELAXED);
+            uint32_t bar = (cur & ~lanes) | ((val << shift) & lanes);
+            __atomic_store_n(&g_bar4, (bar & ~(BM_UHCI_BAR4_SIZE - 1U)) | 1U, __ATOMIC_RELEASE);
+        }
     } else if (off == 0x3C && (reg & 3U) == 0) {
         if (val & 0xFFU) g_irq_line = (uint8_t)(val & 0xFFU);
     } else if (off == 0xC0) {
@@ -267,8 +292,8 @@ void bm_uhci_pci_write(uint32_t reg, int size, uint32_t val) {
         uint16_t w1c = w & 0xAF00U;
         g_legsup = (uint16_t)((g_legsup & ~w1c) & ~0x50FFU) | (w & 0x50FFU);
     }
+    publish_uhci_locked();
     pthread_mutex_unlock(&g_uhci_mu);
-    (void)size;
 }
 
 bool bm_uhci_io_hit(uint16_t port) {
@@ -413,7 +438,11 @@ bool bm_uhci_mouse_abs(uint8_t buttons, uint16_t x, uint16_t y, int8_t wheel) {
     __atomic_store_n(&g_rep_t, nt, __ATOMIC_RELEASE);
     g_reps_pushed++;
 kick:
-    pending = uhci_kick_ep1_locked();
+    // The interrupt stays level until W1C. Still service every armed TD.
+    {
+        bool was_pending = g_irq_pend;
+        pending = uhci_kick_ep1_locked() && !was_pending;
+    }
 out:
     pthread_mutex_unlock(&g_uhci_mu);
     return pending;
@@ -560,7 +589,7 @@ static int exec_td(uint32_t td_pa, uint32_t *next_out, bool *short_out) {
         uint32_t h = g_rep_h, t = g_rep_t;
         if (h == t) {
             /* No new report: NAK without clearing Active */
-            td[1] = ctrl | (1U << 19);
+            if (!(ctrl & (1U << 19))) td[1] = ctrl | (1U << 19);
             return 0;
         }
         TabletRep rep = g_rep_q[h];
@@ -604,7 +633,6 @@ static void walk_qh(uint32_t qh_pa) {
         int rc = exec_td(td_pa, &next, &is_short);
         if (rc == 0) {
             /* NAK: stay on this TD */
-            qh[1] = elem;
             return;
         }
         /* Linux appends requests by activating an inactive dummy TD.
@@ -724,12 +752,13 @@ void bm_uhci_dump_stats(void) {
     uint16_t cmd = g_usbcmd, sts = g_usbsts, intr = g_usbintr, p1 = g_portsc[0];
     uint8_t addr = g_dev_addr, cfg = g_dev_cfg;
     uint64_t tds = g_tds_done, sent = g_reps_sent, pushed = g_reps_pushed;
+    uint64_t fast = io_mailbox ? __atomic_load_n(&io_mailbox->uhci_reads, __ATOMIC_RELAXED) : 0;
     uint64_t ior = __atomic_load_n(&g_io_r, __ATOMIC_RELAXED), iow = g_io_w;
     pthread_mutex_unlock(&g_uhci_mu);
 
-    fprintf(stderr, "[UHCI] cmd=0x%x sts=0x%x intr=0x%x p1=0x%x addr=%u cfg=%u td=%llu abs=%llu/%llu io=%llu/%llu\n",
+    fprintf(stderr, "[UHCI] cmd=0x%x sts=0x%x intr=0x%x p1=0x%x addr=%u cfg=%u td=%llu abs=%llu/%llu io=%llu/%llu el1_reads=%llu\n",
             cmd, sts, intr, p1, addr, cfg,
             (unsigned long long)tds,
             (unsigned long long)sent, (unsigned long long)pushed,
-            (unsigned long long)ior, (unsigned long long)iow);
+            (unsigned long long)ior, (unsigned long long)iow, (unsigned long long)fast);
 }

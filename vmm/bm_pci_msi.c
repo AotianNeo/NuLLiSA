@@ -1,5 +1,8 @@
 #define _GNU_SOURCE 1
 #include "bm_pci_msi.h"
+#include "linux_compat/linux_pthread_compat.h"
+#include <dirent.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -12,18 +15,57 @@ typedef struct {
     MsiPost post;
     atomic_bool enabled;
     unsigned long long count;
-    int cpu;
+    int guest_cpu;
     unsigned vec;
 } Endpoint;
 static Endpoint devices[12];
-void bm_pin_worker(unsigned core) {
-    /* A dynamically claimed device inherits the claiming vCPU mask. */
-    cpu_set_t cpus;
-    CPU_ZERO(&cpus);
-    CPU_SET(core,&cpus);
-    int rc=pthread_setaffinity_np(pthread_self(),sizeof cpus,&cpus);
-    fprintf(stderr,"[AFFINITY] worker cpu=%u rc=%d\n",core,rc);
+
+/* IRQ_OP_ENABLE overrides irqaffinity=0 before starting each worker. Restore
+ * only lines registered by chimeravm_pt, including after a dynamic claim.
+ * The ioctl returns no Linux IRQ number, so match the proc handler directory. */
+static void pin_passthrough_irqs(void) {
+    DIR *irqs = opendir("/proc/irq");
+    if (!irqs) {
+        perror("[AFFINITY] /proc/irq");
+        return;
+    }
+    struct dirent *entry;
+    while ((entry = readdir(irqs))) {
+        unsigned irq;
+        char extra;
+        if (sscanf(entry->d_name, "%u%c", &irq, &extra) != 1) continue;
+        int dir = openat(dirfd(irqs), entry->d_name, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+        if (dir < 0) continue;
+        if (faccessat(dir, "chimeravm_pt", F_OK, 0) == 0) {
+            int fd = openat(dir, "smp_affinity_list", O_RDWR | O_CLOEXEC);
+            char mask[3];
+            if (fd < 0) {
+                fprintf(stderr, "[AFFINITY] cannot open irq=%u affinity: %s\n", irq, strerror(errno));
+            } else if (pread(fd, mask, sizeof mask, 0) != 2 || memcmp(mask, "0\n", 2)) {
+                ssize_t written = write(fd, "0\n", 2);
+                int err = written < 0 ? errno : written == 2 ? 0 : EIO;
+                fprintf(stderr, "[AFFINITY] passthrough irq=%u host_cpu=0 rc=%d\n", irq, err);
+            }
+            if (fd >= 0) close(fd);
+        }
+        close(dir);
+    }
+    closedir(irqs);
 }
+
+void bm_pin_worker(unsigned host_hint) {
+    /* The device hints are Linux CPU IDs, never guest APIC destinations. */
+    int reserve = linux_reserve_cpu0_requested();
+    unsigned host = reserve ? 0 : host_hint;
+    int rc = linux_pin_host_cpu(host);
+    if (rc == EINVAL && host) {
+        host = 0;
+        rc = linux_pin_host_cpu(host);
+    }
+    fprintf(stderr,"[AFFINITY] PCI worker host_cpu=%u rc=%d\n", host, rc);
+    if (reserve) pin_passthrough_irqs();
+}
+/* All masks, priorities, cursor positions and results are guest-relative. */
 int bm_irq_pick(unsigned mask,const unsigned *tpr,unsigned n,unsigned cursor) {
     int best=-1;
     for(unsigned i=0;i<n;i++){
@@ -40,7 +82,7 @@ void bm_msi_init_n(unsigned slot,unsigned next,int bar,unsigned nvecs,MsiPost po
     Endpoint *e=devices+slot;
     e->nvecs=nvecs;
     pthread_mutex_init(&e->lock,NULL);
-    e->cpu=-1;
+    e->guest_cpu=-1;
     e->post=post;
     e->cfg[0]=0x01800005 | ((bar>=0 ? 0x98u : next)<<8);
     if(bar>=0){
@@ -65,8 +107,8 @@ static void send_locked(Endpoint *e,bool event,unsigned i){
     if(msg[1] || (addr&0xfff00000)!=0xfee00000 || mode>1 || vec<16 ||
        ((data&0xc000)==0x8000))return;
     uint64_t route=((uint64_t)((addr>>12)&255)<<56)|((addr&4)<<9)|(mode<<8)|vec;
-    int cpu=e->post(vec,route);
-    if(cpu>=0){e->cpu=cpu;e->vec=vec;e->count++;*pending&=~bit;}
+    int guest_cpu=e->post(vec,route);
+    if(guest_cpu>=0){e->guest_cpu=guest_cpu;e->vec=vec;e->count++;*pending&=~bit;}
 }
 bool bm_msi_signal(unsigned slot){return bm_msi_signal_vec(slot,0);}
 bool bm_msi_signal_vec(unsigned slot,unsigned i){
@@ -113,8 +155,8 @@ void bm_msi_dump(void){
         if(!e->post)continue;
         char line[512];
         pthread_mutex_lock(&e->lock);
-        snprintf(line, sizeof line,"[MSI] slot=%d mode=%s cpu=%d vec=%#x count=%llu\n",i,
-            e->cfg[6]>>31?"MSIX":e->enabled?"MSI":"INTx",e->cpu,e->vec,e->count);
+        snprintf(line, sizeof line,"[MSI] slot=%d mode=%s guest_vcpu=%d vec=%#x count=%llu\n",i,
+            e->cfg[6]>>31?"MSIX":e->enabled?"MSI":"INTx",e->guest_cpu,e->vec,e->count);
         pthread_mutex_unlock(&e->lock);
         fputs(line, stderr);
     }

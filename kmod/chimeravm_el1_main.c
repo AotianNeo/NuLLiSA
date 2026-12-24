@@ -25,6 +25,8 @@
 #include <linux/string.h>
 #include <linux/interrupt.h>
 #include <linux/wait.h>
+#include <linux/completion.h>
+#include <linux/kthread.h>
 #include <linux/atomic.h>
 #include <linux/jiffies.h>
 #include <linux/sched.h>
@@ -201,6 +203,8 @@ struct chimera_dev {
     u64 pt_cursor;
     u64 has_entso;
     bool ready;
+    struct completion mem_ready;
+    int mem_err;
     struct chimera_bar_slot bar_slots[CHIMERA_MAX_BAR_MAPS];
     struct chimera_irq_slot irq_slots[CHIMERA_MAX_IRQ_SLOTS];
     atomic_t open_cnt;
@@ -580,10 +584,14 @@ static bool fast_call(struct chimera_dev *d, struct chimera_irq_fast *q,
     case CH_HC_PORT: {
         BmSvgaSelector *s = (void *)((u8 *)d->priv_va + CH_OFF_MON_DATA + BM_SELECTOR_OFF);
         u32 idx;
-        if (key != BM_SELECTOR_PORT + 1 || a[1] != 4 || a[2] ||
+        // Preserve the BSP's pending device poll on a port exit.
+        if (!cpu && q && smp_load_acquire(&q->force_el0)) return false;
+        if (!a[2] && bm_uhci_fast_read(s, key, a[1], &r[0])) return true;
+        if (key != BM_SELECTOR_PORT + 1 || a[1] != 4 ||
             cpu >= BM_SELECTOR_CPUS || smp_load_acquire(&s->enabled) != BM_SELECTOR_MAGIC ||
             !READ_ONCE(s->slot[cpu].pending)) return false;
         idx = READ_ONCE(s->slot[cpu].index);
+        if (a[2]) return bm_svga_shadow_write(s, cpu, idx, (u32)a[3]);
         // SVGA3 uses direct MMIO offsets. Never issue a physical INDEX
         // write or read a guest-virtualized register through this path.
         switch (idx) {
@@ -1463,6 +1471,15 @@ static long chimera_ioc_map_bar(struct chimera_dev *d, unsigned long arg)
     return 0;
 }
 
+static int chimera_wait_mem(struct chimera_dev *d)
+{
+    if (!completion_done(&d->mem_ready)) {
+        if (wait_for_completion_killable(&d->mem_ready))
+            return -EINTR;
+    }
+    return d->mem_err;
+}
+
 static long chimera_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
     struct chimera_dev *d = g_dev;
@@ -1474,6 +1491,9 @@ static long chimera_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
         return kick_runners(d, mask) ? -EAGAIN : 0;
     }
     case CHIMERA_IOC_GET_INFO: {
+        int err = chimera_wait_mem(d);
+        if (err)
+            return err;
         struct chimera_info info = {
             .ram_pa    = d->ram_pa,
             .ram_size  = d->ram_size,
@@ -1503,6 +1523,8 @@ static long chimera_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
             return -EFAULT;
         if (s.num_vcpus < 1 || s.num_vcpus > CHIMERA_MAX_VCPUS)
             return -EINVAL;
+        if (chimera_wait_mem(d))
+            return d->mem_err ?: -EINTR;
 
         mutex_lock(&d->lock);
         if (s.fb_pa && s.fb_size) {
@@ -1771,19 +1793,24 @@ static int chimera_mmap(struct file *filp, struct vm_area_struct *vma)
         return ret;
     }
 
-    if (off == CHIMERA_MMAP_RAM_OFF && len <= d->ram_size)
-        pa = d->ram_pa;
-    else if (off == CHIMERA_MMAP_HIGH_OFF && d->ram_size > BM_LOW_RAM_LIMIT &&
-             len <= d->ram_size - BM_LOW_RAM_LIMIT)
-        pa = d->ram_pa + BM_LOW_RAM_LIMIT;
-    else if (off == CHIMERA_MMAP_PRIV_OFF && len <= SZ_1G)
-        pa = d->priv_pa;
-    else if (off == CHIMERA_MMAP_PRIV_HI && len <= SZ_1G)
-        pa = d->priv_upper_pa;
-    else if (off == CHIMERA_MMAP_FB_OFF && len <= d->fb_size)
+    if (off == CHIMERA_MMAP_FB_OFF && len <= d->fb_size) {
         pa = d->fb_pa;
-    else
-        return -EINVAL;
+    } else {
+        int err = chimera_wait_mem(d);
+        if (err)
+            return err;
+        if (off == CHIMERA_MMAP_RAM_OFF && len <= d->ram_size)
+            pa = d->ram_pa;
+        else if (off == CHIMERA_MMAP_HIGH_OFF && d->ram_size > BM_LOW_RAM_LIMIT &&
+                 len <= d->ram_size - BM_LOW_RAM_LIMIT)
+            pa = d->ram_pa + BM_LOW_RAM_LIMIT;
+        else if (off == CHIMERA_MMAP_PRIV_OFF && len <= SZ_1G)
+            pa = d->priv_pa;
+        else if (off == CHIMERA_MMAP_PRIV_HI && len <= SZ_1G)
+            pa = d->priv_upper_pa;
+        else
+            return -EINVAL;
+    }
 
     return remap_pfn_range(vma, vma->vm_start, pa >> PAGE_SHIFT,
                            len, vma->vm_page_prot);
@@ -1827,18 +1854,82 @@ static struct miscdevice chimera_misc = {
     .mode  = 0600,
 };
 
+static int chimera_cma_worker(void *data)
+{
+    struct chimera_dev *d = (struct chimera_dev *)data;
+    struct cma *cma = dev_get_cma_area(NULL);
+    struct cma *aux = chimera_private_cma ?: cma;
+    unsigned long ram_pages = 0;
+    unsigned long priv_pages = SZ_1G >> PAGE_SHIFT;
+    unsigned int align_2m = 9; /* 2 MiB = 2^9 * 4 KiB */
+
+    while (d->ram_size >= (512ULL << 20)) {
+        ram_pages = d->ram_size >> PAGE_SHIFT;
+        d->ram_page = cma_alloc(cma, ram_pages, align_2m, false);
+        if (d->ram_page) break;
+        d->ram_size -= 128ULL << 20;
+    }
+    if (!d->ram_page) {
+        pr_err("chimeravm_el1: cma_alloc(guest RAM) failed\n");
+        d->mem_err = -ENOMEM;
+        complete_all(&d->mem_ready);
+        return 0;
+    }
+    d->priv_page = cma_alloc(cma, priv_pages, align_2m, false);
+    if (!d->priv_page) {
+        pr_err("chimeravm_el1: cma_alloc(lower PRIV 1024MB) failed\n");
+        cma_release(cma, d->ram_page, ram_pages);
+        d->ram_page = NULL;
+        d->mem_err = -ENOMEM;
+        complete_all(&d->mem_ready);
+        return 0;
+    }
+    /* TTBRs, shadow pool, kernel access and contexts stay in lower PRIV.
+     * Upper PRIV can use the other bank when the host has a PCI hole. */
+    d->priv_upper = cma_alloc(aux, priv_pages, align_2m, false);
+    if (!d->priv_upper) {
+        cma_release(cma, d->priv_page, priv_pages);
+        cma_release(cma, d->ram_page, ram_pages);
+        d->priv_page = NULL;
+        d->ram_page = NULL;
+        d->mem_err = -ENOMEM;
+        complete_all(&d->mem_ready);
+        return 0;
+    }
+    d->priv_upper_pa = page_to_phys(d->priv_upper);
+    d->ram_pa  = page_to_phys(d->ram_page);
+    d->priv_pa = page_to_phys(d->priv_page);
+    d->ram_va  = page_to_virt(d->ram_page);
+    d->priv_va = page_to_virt(d->priv_page);
+    if (!IS_ALIGNED(d->ram_pa | d->priv_pa | d->priv_upper_pa | d->ram_size | d->priv_size, SZ_2M)) {
+        cma_release(aux, d->priv_upper, priv_pages);
+        cma_release(cma, d->priv_page, priv_pages);
+        cma_release(cma, d->ram_page, ram_pages);
+        d->priv_upper = d->priv_page = d->ram_page = NULL;
+        d->mem_err = -EINVAL;
+        complete_all(&d->mem_ready);
+        return 0;
+    }
+    d->mem_err = 0;
+    complete_all(&d->mem_ready);
+    pr_info("chimeravm_el1: CMA ready ram_pa=%pa (%lluMB) priv_pa=%pa (%lluMB) entso=%llu\n",
+            &d->ram_pa, d->ram_size >> 20,
+            &d->priv_pa, d->priv_size >> 20,
+            d->has_entso);
+    return 0;
+}
+
 static int __init chimera_init(void)
 {
     int ret;
     struct cma *cma = dev_get_cma_area(NULL);
     struct cma *aux = chimera_private_cma ?: cma;
-    unsigned long ram_pages;
+    struct task_struct *th;
     u64 host = (u64)totalram_pages() << PAGE_SHIFT;
     u64 reserve = host >= (9ULL << 30) ? (1536ULL << 20) : (1200ULL << 20);
     u64 target = requested_mb ? min_t(u64, requested_mb, 24576) :
                  (host >= (9ULL << 30) ? 8192 : 3584);
     u64 budget;
-    unsigned long priv_pages = SZ_1G >> PAGE_SHIFT;
     unsigned int align_2m = 9; /* 2 MiB = 2^9 * 4 KiB */
 
     g_dev = kzalloc(sizeof(*g_dev), GFP_KERNEL);
@@ -1850,6 +1941,7 @@ static int __init chimera_init(void)
         atomic64_set(&g_dev->vcpu_wake_seq[i], 0);
     }
     mutex_init(&g_dev->lock);
+    init_completion(&g_dev->mem_ready);
     atomic_set(&g_dev->open_cnt, 0);
     {
         int i;
@@ -1860,7 +1952,7 @@ static int __init chimera_init(void)
             atomic_set(&g_dev->irq_slots[i].waiters, 0);
         }
     }
-    
+
     g_dev->priv_size = CH_PRIV_SIZE;
     g_dev->has_entso = probe_apple_entso() ? 1ULL : 0ULL;
 
@@ -1877,65 +1969,39 @@ static int __init chimera_init(void)
     g_dev->ram_size = round_down(min_t(u64, target << 20,
         budget - CH_PRIV_SIZE - CH_FB_SIZE - SZ_32M), 2ULL << 20);
     BUILD_BUG_ON(PAGE_SHIFT != 12);
-    while (g_dev->ram_size >= (512ULL << 20)) {
-        ram_pages = g_dev->ram_size >> PAGE_SHIFT;
-        g_dev->ram_page = cma_alloc(cma, ram_pages, align_2m, false);
-        if (g_dev->ram_page) break;
-        g_dev->ram_size -= 128ULL << 20;
-    }
-    if (!g_dev->ram_page) {
-        pr_err("chimeravm_el1: cma_alloc(guest RAM) failed\n");
-        kfree(g_dev);
-        return -ENOMEM;
-    }
-    g_dev->priv_page = cma_alloc(cma, priv_pages, align_2m, false);
-    if (!g_dev->priv_page) {
-        pr_err("chimeravm_el1: cma_alloc(lower PRIV 1024MB) failed\n");
-        cma_release(cma, g_dev->ram_page, ram_pages);
-        kfree(g_dev);
-        return -ENOMEM;
-    }
-    /* TTBRs, shadow pool, kernel access and contexts stay in lower PRIV.
-     * Upper PRIV can use the other bank when the host has a PCI hole. */
-    g_dev->priv_upper = cma_alloc(aux, priv_pages, align_2m, false);
-    if (!g_dev->priv_upper) {
-        cma_release(cma, g_dev->priv_page, priv_pages);
-        cma_release(cma, g_dev->ram_page, ram_pages);
-        kfree(g_dev);
-        return -ENOMEM;
-    }
-    g_dev->priv_upper_pa = page_to_phys(g_dev->priv_upper);
+
+    /* Allocate 8 MiB VFB synchronously (<1ms), register /dev/chimeravm immediately,
+     * and run the multi-GiB RAM+PRIV CMA allocation asynchronously in parallel
+     * with PCI/AHCI/xHCI/USB/DRM initcalls and /init startup. */
     g_dev->fb_page = cma_alloc(aux, CH_FB_SIZE >> PAGE_SHIFT, align_2m, false);
     if (!g_dev->fb_page) {
         pr_err("chimeravm_el1: cma_alloc(FB 8MB) failed\n");
-        cma_release(aux, g_dev->priv_upper, priv_pages);
-        cma_release(cma, g_dev->priv_page, priv_pages);
-        cma_release(cma, g_dev->ram_page, ram_pages);
         kfree(g_dev);
         return -ENOMEM;
     }
     g_dev->fb_pa   = page_to_phys(g_dev->fb_page);
     g_dev->fb_size = CH_FB_SIZE;
-    g_dev->ram_pa  = page_to_phys(g_dev->ram_page);
-    g_dev->priv_pa = page_to_phys(g_dev->priv_page);
-    g_dev->ram_va  = page_to_virt(g_dev->ram_page);
-    g_dev->priv_va = page_to_virt(g_dev->priv_page);
     memset(page_to_virt(g_dev->fb_page), 0, CH_FB_SIZE);
 
-    ret = IS_ALIGNED(g_dev->ram_pa | g_dev->priv_pa | g_dev->priv_upper_pa | g_dev->ram_size |
-                     g_dev->priv_size, SZ_2M) ? misc_register(&chimera_misc) : -EINVAL;
+    ret = misc_register(&chimera_misc);
     if (ret) {
         cma_release(aux, g_dev->fb_page, CH_FB_SIZE >> PAGE_SHIFT);
-        cma_release(aux, g_dev->priv_upper, priv_pages);
-        cma_release(cma, g_dev->priv_page, priv_pages);
-        cma_release(cma, g_dev->ram_page, ram_pages);
         kfree(g_dev);
         return ret;
     }
-    pr_info("chimeravm_el1: loaded /dev/chimeravm ram_pa=%pa (%lluMB) priv_pa=%pa (%lluMB) entso=%llu\n",
-            &g_dev->ram_pa, g_dev->ram_size >> 20,
-            &g_dev->priv_pa, g_dev->priv_size >> 20,
-            g_dev->has_entso);
+    th = kthread_run(chimera_cma_worker, g_dev, "chimera_cma");
+    if (IS_ERR(th)) {
+        chimera_cma_worker(g_dev);
+        if (g_dev->mem_err) {
+            ret = g_dev->mem_err;
+            misc_deregister(&chimera_misc);
+            cma_release(aux, g_dev->fb_page, CH_FB_SIZE >> PAGE_SHIFT);
+            kfree(g_dev);
+            return ret;
+        }
+    }
+    pr_info("chimeravm_el1: loaded /dev/chimeravm (async CMA target=%lluMB entso=%llu)\n",
+            g_dev->ram_size >> 20, g_dev->has_entso);
     return 0;
 }
 
@@ -1945,6 +2011,7 @@ static void __exit chimera_exit(void)
     struct cma *aux = chimera_private_cma ?: cma;
     misc_deregister(&chimera_misc);
     if (g_dev) {
+        wait_for_completion(&g_dev->mem_ready);
         chimera_release_resources(g_dev);
         if (g_dev->fb_page)
             cma_release(aux, g_dev->fb_page, CH_FB_SIZE >> PAGE_SHIFT);

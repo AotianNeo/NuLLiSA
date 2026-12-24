@@ -2,12 +2,13 @@ static int find_ram_file(const char *, bool *);
 static void normalize_u16_path(const uint16_t *, char *, size_t);
 typedef struct {
     int id, file, drive, extra_disk; /* extra_disk: 0=primary/cdrom, >0 = extra disk index (extra_disk-1) */
+    FirmwareMode firmware;
     bool usb;
     char label[96], path[132];
     const uint8_t *opts;
     unsigned len;
 } BootCard;
-static BootCard cards[BM_MAX_RAM_FILES + SLOTS + LINUX_MAX_EXTRA_DISKS + 4];
+static BootCard cards[BM_MAX_RAM_FILES + SLOTS + LINUX_MAX_EXTRA_DISKS + 6];
 static int card_count, default_card, timeout_sec;
 static uint8_t esp_hd[42];
 static uint16_t read16(const void *p) {
@@ -114,6 +115,22 @@ static bool parse_option(EfiVar *v, BootCard *c, bool local) {
         snprintf(c->label, sizeof c->label, "Boot%04X", c->id);
     return true;
 }
+static bool fw_image_available(const char *name) {
+#ifdef __linux__
+    const char *dir = getenv("CHIMERA_FW_DIR");
+    if (!dir || !*dir)
+        dir = "/usr/share/nullisa";
+    char full[PATH_MAX];
+    int n = snprintf(full, sizeof full, "%s/%s", dir, name);
+    if (n > 0 && (size_t)n < sizeof full && access(full, R_OK) == 0)
+        return true;
+    n = snprintf(full, sizeof full, "%s/%s.gz", dir, name);
+    return n > 0 && (size_t)n < sizeof full && access(full, R_OK) == 0;
+#else
+    (void)name;
+    return false;
+#endif
+}
 static void boot_list(uint32_t part, const uint8_t *guid, bool gpt) {
     memset(esp_hd, 0, 42);
     if (gpt) {
@@ -145,6 +162,7 @@ static void boot_list(uint32_t part, const uint8_t *guid, bool gpt) {
             put_global(u"BootOrder", ids, count * 2, 7);
         order = global_var(u"BootOrder");
     }
+    memset(cards, 0, sizeof cards);
     card_count = default_card = 0;
     bool seen[SLOTS] = {0};
     int count = order ? order->size / 2 : 0;
@@ -251,11 +269,17 @@ static void boot_list(uint32_t part, const uint8_t *guid, bool gpt) {
         snprintf(item->path, sizeof item->path, "Legacy MBR / %s", ed->dev_path);
         fprintf(stderr, "[UEFI-BOOT] %s %s\n", item->label, item->path);
     }
+    if (fw_image_available("ovmf_code.fd"))
+        cards[card_count++] = (BootCard){.id = -1, .file = -1, .firmware = FW_OVMF,
+            .label = "EDK2 OVMF (UEFI)", .path = "O  /  Start OVMF from reset"};
+    if (fw_image_available("seabios.bin"))
+        cards[card_count++] = (BootCard){.id = -1, .file = -1, .firmware = FW_SEABIOS,
+            .label = "SeaBIOS (Legacy BIOS)", .path = "B  /  Start SeaBIOS from reset"};
     fprintf(stderr, "[UEFI-BOOT] cards=%d BootOrder=%u BootNext=%d default=%d timeout=%d\n", card_count,
             count, once, default_card, timeout_sec);
 }
 static bool promote(BootCard *c) {
-    if (c->drive || c->extra_disk) return false;
+    if (c->drive || c->extra_disk || c->firmware != FW_NATIVE) return false;
     if (c->id < 0) {
         int id = 0;
         for (;; id++) {

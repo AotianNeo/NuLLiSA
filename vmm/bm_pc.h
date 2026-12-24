@@ -11,6 +11,8 @@
 #define BM_PC_IRQ_UHCI   (1U << 4)
 
 void bm_pc_init(void);
+void bm_pc_fw_cmos(uint64_t low, uint64_t high, uint32_t ncpu);
+void bm_pc_reset_phase(bool enabled);
 void bm_pc_set_fast_io(void *ptr);
 void bm_pc_dump_fast_io(void);
 void bm_pc_set_cpu_count(int ncpus);

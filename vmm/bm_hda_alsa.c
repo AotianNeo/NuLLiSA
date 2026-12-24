@@ -701,7 +701,7 @@ uint32_t bm_hda_pci_read(uint32_t reg, int size) {
     uint32_t val = 0;
     switch (off) {
     case 0x00: val = bm_hda_pt_active() ? bm_hda_pt_pci_id() : 0x26688086U; break;
-    case 0x04: val = (uint32_t)g_pci_cmd | (0x0010U << 16); break; /* CapList */
+    case 0x04: val = __atomic_load_n(&g_pci_cmd, __ATOMIC_RELAXED) | (0x0010U << 16); break; /* CapList */
     case 0x08: val = 0x04030001U; break; /* Multimedia Audio (HDA) */
     case 0x0C: val = 0x00000000U; break;
     case 0x10: val = g_bar0 & ~0x3FFFU; break;
@@ -721,7 +721,8 @@ uint32_t bm_hda_pci_read(uint32_t reg, int size) {
 void bm_hda_pci_write(uint32_t reg, int size, uint32_t val) {
     pthread_mutex_lock(&g_hda_mu);
     uint32_t off = reg & ~3U;
-    if (off == 0x04 && (reg & 3U) == 0) g_pci_cmd = (uint16_t)(val & 0x0546U);
+    if (off == 0x04 && (reg & 3U) == 0)
+        __atomic_store_n(&g_pci_cmd, (uint16_t)(val & 0x0546U), __ATOMIC_RELEASE);
     else if (off == 0x10) {
         if (val == 0xFFFFFFFFU) g_bar0 = ~(uint32_t)(BM_HDA_BAR0_SIZE - 1U);
         else g_bar0 = val & ~(uint32_t)(BM_HDA_BAR0_SIZE - 1U);
@@ -734,6 +735,7 @@ void bm_hda_pci_write(uint32_t reg, int size, uint32_t val) {
 
 bool bm_hda_mmio_hit(uint64_t gpa) {
     if (!bm_hda_ready()) return false;
+    if (!(__atomic_load_n(&g_pci_cmd, __ATOMIC_ACQUIRE) & 2U)) return false;
     uint64_t base = atomic_load_explicit(&g_bar0, memory_order_acquire);
     return base != 0 && gpa >= base && gpa < base + BM_HDA_BAR0_SIZE;
 }
