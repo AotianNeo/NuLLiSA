@@ -58,7 +58,7 @@ Boot it on **VMware Fusion (Apple Silicon)**, **Parallels Desktop**, **QEMU HVF/
 - **EL1 Two-Tier SMP JIT** — Multi-vCPU (up to 16 cores) x86_64 binary translation with ring-evicted translation cache, AOT cache, AVX2/BMI2/SSSE3/x87 emission, and EL1 fast-path I/O & IRQ handling.
 - **Direct PCI Shadow-DMA Passthrough** — Automatic probe & passthrough for VMware SVGA3 (`15ad:0406`, full D3D11/120 Hz rational VSync with zero guest driver patching), Intel HDA (`15ad:1977`, warm-silence stream keepalive eliminating pause/seek AudioQueue stalls), AHCI, NVMe (`15ad:07f0`), VMXNET3 10 Gbps NIC (`15ad:07b0`), Intel 82574L NIC, and opt-in xHCI USB 3.x (`15ad:077a`, activated on `ExitBootServices` handoff) with automatic software fallback.
 - **VMware Backdoor Bridge** — Transparent `0x5658`/`0x5659` (RPCI/TCLO/HB) forwarding supporting unmodified WHQL VMware Tools (HGFS, clipboard, dynamic HiDPI display resize, DnD).
-- **Graphical Boot Picker, Built-in EFI Shell & BIOS CSM** — Mouse/keyboard UEFI volume picker with multi-disk & USB flash drive discovery (GPT/MBR/superfloppy ESP + Legacy USB MBR, automatic AHCI port handoff keeping the primary disk attached on Port 3), live hotplug rescan, persistent guest NVRAM (`bcfg` / `dmpstore` / `shutdown /r /fw`), built-in `Shell>`, and experimental 16/32-bit Legacy BIOS CSM (`INT 10h/13h/15h/1Ah`) with automatic AHCI/IDE handoff.
+- **Graphical Boot Picker, Full EDK2 EFI Shell 2.2 & BIOS CSM** — Mouse/keyboard UEFI volume picker with multi-disk & USB flash drive discovery (GPT/MBR/superfloppy ESP + Legacy USB MBR, automatic AHCI port handoff keeping the primary disk attached on Port 3), live hotplug rescan, persistent guest NVRAM (`bcfg` / `dmpstore` / `shutdown /r /fw`), official full-profile TianoCore EDK2 UEFI Shell 2.2 (`firmware/shellx64.efi`, with HII/UnicodeCollation/DevicePath/PciRootBridgeIo and nested `LoadImage`/`StartImage`/`Exit` returning to Boot Picker), and experimental 16/32-bit Legacy BIOS CSM (`INT 10h/13h/15h/1Ah`) with automatic AHCI/IDE handoff.
 - **Rescue Console** — Automatic GPU/console rebind and dual-output (`tty0` + serial) rescue shell on fatal error or missing boot media.
 
 ## Quick Start
@@ -135,6 +135,7 @@ Outputs in `build/`: `BOOTAA64.EFI`, `BOOTAA64.nosvga3.EFI`, and `ChimeraVM-Linu
 
 ```text
 ├── docs/        # Banner and visual assets
+├── firmware/    # Official TianoCore EDK2 UEFI Shell 2.2 full profile (shellx64.efi)
 ├── kernel/      # Linux 6.12 config fragment & kernel patches
 ├── kmod/        # ARM64 EL1 hypervisor trampoline & device driver (GPL-2.0)
 ├── scripts/     # Docker builder, monitor/VMM/EFI/ISO packaging scripts
@@ -147,4 +148,4 @@ Outputs in `build/`: `BOOTAA64.EFI`, `BOOTAA64.nosvga3.EFI`, and `ChimeraVM-Linu
 
 - Core userspace VMM, scripts, and tests: **MIT License** — see [LICENSE](LICENSE).
 - Linux kernel module (`kmod/`): **GPL-2.0** (compatible with the Linux kernel).
-- Third-party components retain their original licenses: Zydis (MIT), box64 emitter headers (MIT), DejaVu / Bitstream Vera fonts ([`vmm/LICENSE_DEJAVU`](vmm/LICENSE_DEJAVU)).
+- Third-party components retain their original licenses: Zydis (MIT), box64 emitter headers (MIT), TianoCore EDK2 UEFI Shell (`firmware/shellx64.efi`, BSD-2-Clause-Patent), DejaVu / Bitstream Vera fonts ([`vmm/LICENSE_DEJAVU`](vmm/LICENSE_DEJAVU)).

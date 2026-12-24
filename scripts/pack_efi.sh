@@ -2,11 +2,15 @@
 set -euo pipefail
 VER=$(cat /ws/kernel/VERSION)
 ROOTFS=$(mktemp -d /tmp/initramfs_root.XXXXXX)
-mkdir -p "$ROOTFS"/{bin,sbin,dev,proc,sys,tmp,mnt,etc}
+mkdir -p "$ROOTFS"/{bin,sbin,dev,proc,sys,tmp,mnt,etc,usr/share/nullisa}
 cp /ws/scripts/aot_init.sh "$ROOTFS/aot_init.sh"
 cp /out/chimeravm-vmm "$ROOTFS/bin/chimeravm-vmm"
 strip --strip-all "$ROOTFS/bin/chimeravm-vmm"
 chmod 755 "$ROOTFS/bin/chimeravm-vmm"
+if [ -f /ws/firmware/shellx64.efi ]; then
+  cp /ws/firmware/shellx64.efi "$ROOTFS/usr/share/nullisa/shellx64.efi"
+  chmod 644 "$ROOTFS/usr/share/nullisa/shellx64.efi"
+fi
 cp /bin/busybox.static "$ROOTFS/bin/busybox"
 chmod 755 "$ROOTFS/bin/busybox"
 mknod -m 600 "$ROOTFS/dev/console" c 5 1

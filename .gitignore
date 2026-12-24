@@ -8,6 +8,7 @@ initramfs/
 *.elf
 *.efi
 *.EFI
+!firmware/shellx64.efi
 *.iso
 *.img
 *.vmdk

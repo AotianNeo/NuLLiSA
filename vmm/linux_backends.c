@@ -2050,16 +2050,17 @@ struct evdev_slot {
     int  rel_dx, rel_dy, rel_wh;
 };
 
-static void push_uefi_key_from_evdev(uint16_t code, bool shift) {
+static void push_uefi_key_from_evdev(uint16_t code, bool shift, bool ctrl) {
     uint16_t sc = 0, un = 0;
     static const char q1[] = "qwertyuiop";
     static const char q2[] = "asdfghjkl";
     static const char q3[] = "zxcvbnm";
-    if (code >= KEY_1 && code <= KEY_9) un = (uint16_t)('1' + (code - KEY_1));
-    else if (code == KEY_0) un = '0';
-    else if (code >= KEY_Q && code <= KEY_P) { char c = q1[code - KEY_Q]; un = (uint16_t)(shift ? c - 32 : c); }
-    else if (code >= KEY_A && code <= KEY_L) { char c = q2[code - KEY_A]; un = (uint16_t)(shift ? c - 32 : c); }
-    else if (code >= KEY_Z && code <= KEY_M) { char c = q3[code - KEY_Z]; un = (uint16_t)(shift ? c - 32 : c); }
+    static const char dig_shift[] = "!@#$%^&*(";
+    if (code >= KEY_1 && code <= KEY_9) un = (uint16_t)(shift ? dig_shift[code - KEY_1] : ('1' + (code - KEY_1)));
+    else if (code == KEY_0) un = (uint16_t)(shift ? ')' : '0');
+    else if (code >= KEY_Q && code <= KEY_P) { char c = q1[code - KEY_Q]; un = (uint16_t)(ctrl ? (c - 'a' + 1) : (shift ? c - 32 : c)); }
+    else if (code >= KEY_A && code <= KEY_L) { char c = q2[code - KEY_A]; un = (uint16_t)(ctrl ? (c - 'a' + 1) : (shift ? c - 32 : c)); }
+    else if (code >= KEY_Z && code <= KEY_M) { char c = q3[code - KEY_Z]; un = (uint16_t)(ctrl ? (c - 'a' + 1) : (shift ? c - 32 : c)); }
     else if (code >= KEY_F1 && code <= KEY_F10) sc = (uint16_t)(0x0B + (code - KEY_F1));
     else if (code == KEY_F11) sc = 0x15;
     else if (code == KEY_F12) sc = 0x16;
@@ -2082,6 +2083,12 @@ static void push_uefi_key_from_evdev(uint16_t code, bool shift) {
         case KEY_PAGEDOWN:  sc = 0x0A; break;
         case KEY_MINUS:     un = shift ? '_' : '-'; break;
         case KEY_EQUAL:     un = shift ? '+' : '='; break;
+        case KEY_LEFTBRACE: un = shift ? '{' : '['; break;
+        case KEY_RIGHTBRACE:un = shift ? '}' : ']'; break;
+        case KEY_SEMICOLON: un = shift ? ':' : ';'; break;
+        case KEY_APOSTROPHE:un = shift ? '"' : '\''; break;
+        case KEY_GRAVE:     un = shift ? '~' : '`'; break;
+        case KEY_BACKSLASH: un = shift ? '|' : '\\'; break;
         case KEY_DOT:       un = shift ? '>' : '.'; break;
         case KEY_COMMA:     un = shift ? '<' : ','; break;
         case KEY_SLASH:     un = shift ? '?' : '/'; break;
@@ -2220,7 +2227,7 @@ static void *input_thread(void *arg) {
                         uint8_t sc = (uint8_t)ev.code | (ev.value ? 0 : 0x80);
                         inp_lock();
                         bm_pc_kbd_push_byte(sc);
-                        if (ev.value) push_uefi_key_from_evdev(ev.code, shift_down);
+                        if (ev.value) push_uefi_key_from_evdev(ev.code, shift_down, mod_ctrl != 0);
                         inp_unlock();
                         inp_notify();
                     } else {
@@ -2236,7 +2243,7 @@ static void *input_thread(void *arg) {
                             inp_lock();
                             bm_pc_kbd_push_byte(0xE0);
                             bm_pc_kbd_push_byte(sc | (ev.value ? 0 : 0x80));
-                            if (ev.value) push_uefi_key_from_evdev(ev.code, shift_down);
+                            if (ev.value) push_uefi_key_from_evdev(ev.code, shift_down, mod_ctrl != 0);
                             inp_unlock();
                             inp_notify();
                         }

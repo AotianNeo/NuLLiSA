@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -67,19 +68,29 @@ static bool guid_eq(const XGuid *a, const XGuid *b) {
     return a && b && memcmp(a, b, 16) == 0;
 }
 
-static const XGuid G_LOADED_IMAGE = {0x5b1b31a1,0x9562,0x11d2,{0x8e,0x3f,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
-static const XGuid G_DEVICE_PATH  = {0x09576e91,0x6d3f,0x11d2,{0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
-static const XGuid G_SIMPLE_FS    = {0x964e5b22,0x6459,0x11d2,{0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
-static const XGuid G_BLOCK_IO     = {0x964e5b21,0x6459,0x11d2,{0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
-static const XGuid G_DISK_IO      = {0xce345171,0xba0b,0x11d2,{0x8e,0x4f,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
-static const XGuid G_FILE_INFO    = {0x09576e92,0x6d3f,0x11d2,{0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
-static const XGuid G_FS_INFO      = {0x09576e93,0x6d3f,0x11d2,{0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
-static const XGuid G_GOP          = {0x9042a9de,0x23dc,0x4a38,{0x96,0xfb,0x7a,0xde,0xd0,0x80,0x51,0x6a}};
-static const XGuid G_TEXT_OUT     = {0x387477c2,0x69c7,0x11d2,{0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
-static const XGuid G_TEXT_IN      = {0x387477c1,0x69c7,0x11d2,{0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
-static const XGuid G_TEXT_IN_EX   = {0xdd9e7534,0x7762,0x4698,{0x8c,0x14,0xf5,0x85,0x17,0xa6,0x25,0xaa}};
-static const XGuid G_ACPI20       = {0x8868e871,0xe4f1,0x11d3,{0xbc,0x22,0x00,0x80,0xc7,0x3c,0x88,0x81}};
-static const XGuid G_GLOBAL_VAR     = {0x8be4df61,0x93ca,0x11d2,{0xaa,0x0d,0x00,0xe0,0x98,0x03,0x2b,0x8c}};
+static const XGuid G_LOADED_IMAGE    = {0x5b1b31a1,0x9562,0x11d2,{0x8e,0x3f,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
+static const XGuid G_LOADED_IMAGE_DP = {0xbc62157e,0x3e33,0x4fec,{0x99,0x20,0x2d,0x3b,0x36,0xd7,0x50,0xdf}};
+static const XGuid G_DEVICE_PATH     = {0x09576e91,0x6d3f,0x11d2,{0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
+static const XGuid G_DP_TO_TEXT      = {0x8b843e20,0x8132,0x4852,{0x90,0xcc,0x55,0x1a,0x4e,0x4a,0x7f,0x1c}};
+static const XGuid G_DP_FROM_TEXT    = {0x05c99a21,0xc70f,0x4ad2,{0x8a,0x5f,0x35,0xdf,0x33,0x43,0xf5,0x1e}};
+static const XGuid G_DP_UTILITIES    = {0x0379be4e,0xd706,0x437d,{0xb0,0x37,0xed,0xb8,0x2f,0xb7,0x72,0xa4}};
+static const XGuid G_UNICODE_COLL2   = {0xa4c751fc,0x23ae,0x4c3e,{0x92,0xe9,0x49,0x64,0xcf,0x63,0xf3,0x49}};
+static const XGuid G_UNICODE_COLL1   = {0x1d85cd7f,0xf43d,0x11d2,{0x9a,0x0c,0x00,0x90,0x27,0x3f,0xc1,0x4d}};
+static const XGuid G_HII_DATABASE    = {0xef9fc172,0xa1b2,0x4693,{0xb3,0x27,0x6d,0x32,0xfc,0x41,0x60,0x42}};
+static const XGuid G_HII_STRING      = {0x0fd96974,0x23aa,0x4cdc,{0xb9,0xcb,0x98,0xd1,0x77,0x50,0x32,0x2a}};
+static const XGuid G_PCI_ROOT_IO     = {0x2f707ebb,0x4a1a,0x11d4,{0x9a,0x38,0x00,0x90,0x27,0x3f,0xc1,0x4d}};
+static const XGuid G_SIMPLE_FS       = {0x964e5b22,0x6459,0x11d2,{0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
+static const XGuid G_BLOCK_IO        = {0x964e5b21,0x6459,0x11d2,{0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
+static const XGuid G_DISK_IO         = {0xce345171,0xba0b,0x11d2,{0x8e,0x4f,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
+static const XGuid G_FILE_INFO       = {0x09576e92,0x6d3f,0x11d2,{0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
+static const XGuid G_FS_INFO         = {0x09576e93,0x6d3f,0x11d2,{0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
+static const XGuid G_FS_VOL_LABEL    = {0xdb47d7d3,0xfe81,0x11d3,{0x9a,0x35,0x00,0x90,0x27,0x3f,0xc1,0x4d}};
+static const XGuid G_GOP             = {0x9042a9de,0x23dc,0x4a38,{0x96,0xfb,0x7a,0xde,0xd0,0x80,0x51,0x6a}};
+static const XGuid G_TEXT_OUT        = {0x387477c2,0x69c7,0x11d2,{0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
+static const XGuid G_TEXT_IN         = {0x387477c1,0x69c7,0x11d2,{0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
+static const XGuid G_TEXT_IN_EX      = {0xdd9e7534,0x7762,0x4698,{0x8c,0x14,0xf5,0x85,0x17,0xa6,0x25,0xaa}};
+static const XGuid G_ACPI20          = {0x8868e871,0xe4f1,0x11d3,{0xbc,0x22,0x00,0x80,0xc7,0x3c,0x88,0x81}};
+static const XGuid G_GLOBAL_VAR      = {0x8be4df61,0x93ca,0x11d2,{0xaa,0x0d,0x00,0xe0,0x98,0x03,0x2b,0x8c}};
 static const XGuid G_CHIMERA_NVRAM __attribute__((unused)) = {0xc1a0e5a0,0x1234,0x4b56,{0x9a,0x78,0xc4,0x1e,0x2a,0x00,0x00,0x01}};
 
 #ifndef CHIMERA_EFIVAR_DIR
@@ -143,6 +154,24 @@ enum {
     /* BlockIO & DiskIO */
     SVC_BLK_RESET, SVC_BLK_READ, SVC_BLK_WRITE, SVC_BLK_FLUSH,
     SVC_DISK_READ, SVC_DISK_WRITE,
+    /* Unicode Collation */
+    SVC_UC_STRICOLL, SVC_UC_METAIMATCH, SVC_UC_STRLWR, SVC_UC_STRUPR, SVC_UC_FAT_TO_STR, SVC_UC_STR_TO_FAT,
+    /* HII Database */
+    SVC_HII_NEW_PKG_LIST, SVC_HII_REM_PKG_LIST, SVC_HII_UPD_PKG_LIST, SVC_HII_LIST_PKG_LISTS,
+    SVC_HII_EXP_PKG_LISTS, SVC_HII_REG_NOTIFY, SVC_HII_UNREG_NOTIFY,
+    SVC_HII_FIND_KBD, SVC_HII_GET_KBD, SVC_HII_SET_KBD, SVC_HII_GET_PKG_HANDLE,
+    /* HII String */
+    SVC_HIIS_NEW_STR, SVC_HIIS_GET_STR, SVC_HIIS_SET_STR, SVC_HIIS_GET_LANGS, SVC_HIIS_GET_SEC_LANGS,
+    /* DevicePath ToText / FromText / Utilities */
+    SVC_DP_NODE_TO_TEXT, SVC_DP_PATH_TO_TEXT, SVC_DP_TEXT_TO_NODE, SVC_DP_TEXT_TO_PATH,
+    SVC_DPU_GET_SIZE, SVC_DPU_DUP, SVC_DPU_APPEND_PATH, SVC_DPU_APPEND_NODE,
+    SVC_DPU_APPEND_INST, SVC_DPU_NEXT_INST, SVC_DPU_IS_MULTI, SVC_DPU_CREATE_NODE,
+    /* PCI Root Bridge I/O */
+    SVC_PRB_PCI_RD, SVC_PRB_PCI_WR, SVC_PRB_MEM_RD, SVC_PRB_MEM_WR,
+    SVC_PRB_IO_RD, SVC_PRB_IO_WR, SVC_PRB_FLUSH, SVC_PRB_GET_ATTR, SVC_PRB_SET_ATTR,
+    SVC_PRB_CONFIG, SVC_PRB_UNSUP,
+    /* Child image direct return trampoline (uses 2 slots for 11-byte custom stub) */
+    SVC_CHILD_RETURN, SVC_CHILD_RETURN_PAD,
     SVC_COUNT
 };
 
@@ -172,12 +201,19 @@ static uint64_t g_dsk_disk_gpa = 0, g_dsk_part_gpa = 0;
 static uint64_t g_blk_reads = 0;
 
 /* Handles (arbitrary distinct nonzero guest pointers) */
-#define H_IMAGE  0x00120100ULL
-#define H_FS     0x00120200ULL
-#define H_CONOUT 0x00120300ULL
-#define H_CONIN  0x00120400ULL
-#define H_GOP    0x00120500ULL
-#define H_DISK   0x00120600ULL
+#define H_IMAGE    0x00120100ULL
+#define H_FS       0x00120200ULL
+#define H_CONOUT   0x00120300ULL
+#define H_CONIN    0x00120400ULL
+#define H_GOP      0x00120500ULL
+#define H_DISK     0x00120600ULL
+#define H_EDK2     0x00120700ULL
+#define H_PCI_ROOT 0x00120800ULL
+
+#define SELECTION_EDK2_SHELL (-2)
+#ifndef NULLISA_EDK2_SHELL_PATH
+#define NULLISA_EDK2_SHELL_PATH "/usr/share/nullisa/shellx64.efi"
+#endif
 
 static uint64_t g_st_gpa = 0, g_bs_gpa = 0, g_rt_gpa = 0;
 static uint64_t g_li_gpa = 0, g_dp_gpa = 0, g_fs_gpa = 0, g_gop_gpa = 0;
@@ -201,11 +237,11 @@ static bool     g_verbose_log = true;
 
 /* Guest protocol binding registry */
 typedef struct { uint64_t handle; XGuid guid; uint64_t iface; } ProtoEntry;
-static ProtoEntry g_protos[64];
+static ProtoEntry g_protos[512];
 static int g_proto_cnt = 0;
 
 /* Guest page allocator (free list of allocated segments) */
-#define MAX_SEGS 256
+#define MAX_SEGS 2048
 #define MAP_CAPACITY (16 + 2 * MAX_SEGS)
 static MemSeg g_segs[MAX_SEGS];
 static int g_seg_cnt = 0;
@@ -217,9 +253,45 @@ typedef struct {
     int      file_idx;
     uint64_t pos;
     uint64_t gpa; /* guest EFI_FILE_PROTOCOL struct address */
+    char     dir_path[160];
 } OpenFile;
-#define MAX_OPEN_FILES 32
+#define MAX_OPEN_FILES 64
 static OpenFile g_open_files[MAX_OPEN_FILES];
+
+/* Cached official TianoCore EDK2 Full Profile Shell.efi binary */
+static uint8_t *g_edk2_shell_buf = NULL;
+static size_t   g_edk2_shell_sz  = 0;
+
+static bool edk2_shell_load_cached(void) {
+    if (g_edk2_shell_buf && g_edk2_shell_sz >= 0x100) return true;
+#ifdef __linux__
+    const char *path = getenv("NULLISA_SHELL_EFI");
+    if (!path || !path[0]) path = NULLISA_EDK2_SHELL_PATH;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0x100 || st.st_size > (8L << 20)) {
+        close(fd);
+        return false;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)st.st_size);
+    if (!buf) { close(fd); return false; }
+    size_t got = 0;
+    while (got < (size_t)st.st_size) {
+        ssize_t r = read(fd, buf + got, (size_t)st.st_size - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    if (got != (size_t)st.st_size) { free(buf); return false; }
+    g_edk2_shell_buf = buf;
+    g_edk2_shell_sz  = got;
+    fprintf(stderr, "[UEFI-SHELL] loaded full EDK2 shellx64.efi (%zu KiB) from %s\n", got >> 10, path);
+    return true;
+#else
+    return false;
+#endif
+}
 
 static uint64_t g_outer_os_ind_supp = 0;
 
@@ -324,6 +396,7 @@ static uint64_t stub_addr(uint32_t id) { return X64_STUB_BASE + (uint64_t)id * 8
 
 static void emit_all_stubs(void) {
     for (uint32_t id = 1; id < SVC_COUNT; id++) {
+        if (id == SVC_CHILD_RETURN || id == SVC_CHILD_RETURN_PAD) continue;
         uint8_t *p = g_ram + stub_addr(id);
         /* mov eax, id (B8 <id:32>); out 0xE9, eax (E7 E9); ret (C3) */
         p[0] = 0xB8;
@@ -335,6 +408,17 @@ static void emit_all_stubs(void) {
         p[6] = 0xE9;
         p[7] = 0xC3;
     }
+    /* Custom 11-byte stub for SVC_CHILD_RETURN: preserves child's RAX in RCX before out 0xE9 */
+    uint8_t *cr = g_ram + stub_addr(SVC_CHILD_RETURN);
+    uint32_t cid = SVC_CHILD_RETURN;
+    cr[0] = 0x48; cr[1] = 0x89; cr[2] = 0xC1; /* mov rcx, rax */
+    cr[3] = 0xB8;
+    cr[4] = (uint8_t)(cid & 0xFF);
+    cr[5] = (uint8_t)((cid >> 8) & 0xFF);
+    cr[6] = (uint8_t)((cid >> 16) & 0xFF);
+    cr[7] = (uint8_t)((cid >> 24) & 0xFF);
+    cr[8] = 0xE7; cr[9] = 0xE9; /* out 0xE9, eax */
+    cr[10] = 0xC3; /* ret */
 }
 
 static uint32_t crc32_ieee(const void *buf, size_t len) {
@@ -748,6 +832,11 @@ static int run_uefi_boot_menu(bool force) {
         }
         int a = action(&m, key, uefi_now_ns());
         if (a == SHELL) {
+            if (edk2_shell_load_cached()) {
+                fprintf(stderr, "[UEFI-BOOT] launching full EDK2 UEFI Shell (shellx64.efi)\n");
+                bmenu_close_io(&m);
+                return SELECTION_EDK2_SHELL;
+            }
             int result = run_uefi_shell(&m);
             if (result == SHELL_RET_BOOT)
                 break;
@@ -1008,12 +1097,22 @@ static void register_proto(uint64_t handle, const XGuid *g, uint64_t iface) {
             return;
         }
     }
-    if (g_proto_cnt < 64) {
+    if (g_proto_cnt < (int)(sizeof(g_protos) / sizeof(g_protos[0]))) {
         g_protos[g_proto_cnt].handle = handle;
         g_protos[g_proto_cnt].guid = *g;
         g_protos[g_proto_cnt].iface = iface;
         g_proto_cnt++;
     }
+}
+
+static bool unregister_proto(uint64_t handle, const XGuid *g) {
+    for (int i = 0; i < g_proto_cnt; i++) {
+        if (g_protos[i].handle == handle && guid_eq(&g_protos[i].guid, g)) {
+            g_protos[i] = g_protos[--g_proto_cnt];
+            return true;
+        }
+    }
+    return false;
 }
 
 static uint64_t find_proto(uint64_t handle, const XGuid *g) {
@@ -1078,6 +1177,10 @@ static uint64_t alloc_pages_internal(int type, uint32_t mem_type, uint64_t pages
     g_alloc_cur = p + bytes;
     if (g_seg_cnt < MAX_SEGS) {
         g_segs[g_seg_cnt++] = (MemSeg){p, pages, mem_type, 1};
+    } else {
+        for (int i = 0; i < MAX_SEGS; i++) {
+            if (!g_segs[i].used) { g_segs[i] = (MemSeg){p, pages, mem_type, 1}; break; }
+        }
     }
     g_map_key++;
     *addr_io = p;
@@ -1176,13 +1279,14 @@ static int find_ram_file(const char *norm, bool *is_dir) {
     return find_ram_file_exact(norm, is_dir);
 }
 
-static uint64_t alloc_file_handle(bool is_dir, int file_idx) {
+static uint64_t alloc_file_handle(bool is_dir, int file_idx, const char *dir_path) {
     for (int i = 0; i < MAX_OPEN_FILES; i++) {
         if (!g_open_files[i].used) {
             g_open_files[i].used = true;
             g_open_files[i].is_dir = is_dir;
             g_open_files[i].file_idx = file_idx;
             g_open_files[i].pos = 0;
+            snprintf(g_open_files[i].dir_path, sizeof(g_open_files[i].dir_path), "%s", dir_path ? dir_path : "");
             if (!g_open_files[i].gpa) {
                 g_open_files[i].gpa = data_alloc(128, 16);
                 uint64_t *fp = (uint64_t *)(g_ram + g_open_files[i].gpa);
@@ -1266,6 +1370,28 @@ static bool load_pe32plus_x64(const uint8_t *data, uint64_t sz, uint64_t load_ba
     *img_size_out = img_size;
     return true;
 }
+
+extern uint64_t bm_engine_gva_to_gpa(uint64_t cr3, uint64_t va);
+static uint8_t *rt_ptr(EngineCtx *ctx, uint64_t va) {
+    if (!va) return 0;
+    if (bm_span(va, 1, g_ram_size) && !g_ebs_done) return g_ram + va;
+    uint64_t gpa = bm_engine_gva_to_gpa(ctx->cr3, va);
+    if (gpa != ~0ULL && bm_span(gpa, 1, g_ram_size)) return g_ram + gpa;
+    return 0;
+}
+
+static uint64_t arg_n(EngineCtx *ctx, int n) {
+    if (n == 0) return ctx->x[1]; /* RCX */
+    if (n == 1) return ctx->x[2]; /* RDX */
+    if (n == 2) return ctx->x[8]; /* R8 */
+    if (n == 3) return ctx->x[9]; /* R9 */
+    uint64_t sp_va = ctx->x[4] + 0x28ULL + (uint64_t)(n - 4) * 8ULL;
+    uint8_t *p = rt_ptr(ctx, sp_va);
+    if (p) return *(const uint64_t *)p;
+    return 0;
+}
+
+#include "uefi_edk2_protocols.inc"
 
 void bm_uefi_x64_build_acpi_for_bios(uint8_t *ram,uint64_t size) {
     if (size<0x120000) return;
@@ -1357,6 +1483,9 @@ bool bm_uefi_x64_init(uint8_t *guest_ram, uint64_t guest_ram_size,
     memset(g_vars, 0, sizeof(g_vars));
     memset(g_key_notifies, 0, sizeof(g_key_notifies));
     memset(g_uefi_timers, 0, sizeof(g_uefi_timers));
+    memset(g_children, 0, sizeof(g_children));
+    g_img_depth = 0;
+    hii_reset_all();
 
     g_tpl=4; g_map_key=1; g_call_count=0;
     g_image_exited=false;
@@ -1418,9 +1547,11 @@ bool bm_uefi_x64_init(uint8_t *guest_ram, uint64_t guest_ram_size,
     int selection = retry_selection;
     retry_selection = -1;
     if (selection < 0) selection = run_uefi_boot_menu(force_menu);
-    if (selection < 0 || selection >= card_count) return false;
-    last_selection = selection;
-    BootCard *chosen = &cards[selection];
+    bool edk2_shell_boot = (selection == SELECTION_EDK2_SHELL && g_edk2_shell_buf && g_edk2_shell_sz >= 0x100);
+    if (!edk2_shell_boot && (selection < 0 || selection >= card_count)) return false;
+    BootCard shell_card = {.id = -1, .file = -1, .label = "EDK2 UEFI Shell", .path = "\\EFI\\BOOT\\Shell.efi"};
+    BootCard *chosen = edk2_shell_boot ? &shell_card : &cards[selection];
+    if (!edk2_shell_boot) last_selection = selection;
     if (chosen->extra_disk > 0) {
         int ed_idx = chosen->extra_disk - 1;
         const LinuxExtraDisk *ed = linux_extra_disk_get(ed_idx);
@@ -1442,14 +1573,25 @@ bool bm_uefi_x64_init(uint8_t *guest_ram, uint64_t guest_ram_size,
     if (bios_drive == 224 && g_ram_size >= X64_ALLOC_END + 0x5000)
         acpi_base = X64_ALLOC_END;
     if (bios_drive) { g_ebs_done=true; return true; }
-    int boot_idx = chosen->file;
-    const char *boot_win = chosen->path, *boot_rel = g_files[boot_idx].path;
+    const uint8_t *pe_data = NULL;
+    uint64_t pe_size = 0;
+    const char *boot_win = chosen->path;
+    const char *boot_rel = "shellx64.efi";
+    if (edk2_shell_boot) {
+        pe_data = g_edk2_shell_buf;
+        pe_size = g_edk2_shell_sz;
+    } else {
+        int boot_idx = chosen->file;
+        boot_rel = g_files[boot_idx].path;
+        pe_data = g_files[boot_idx].data;
+        pe_size = g_files[boot_idx].size;
+    }
     uint16_t current = chosen->id;
     put_global(u"BootCurrent", &current, chosen->id < 0 ? 0 : 2, 6);
     fprintf(stderr, "[UEFI-BOOT] BootCurrent=%04X path=%s options=%u\n", current, boot_win, chosen->len);
     fb_console_puts("[UEFI-X64] Loading "); fb_console_puts(boot_rel); fb_console_putc('\n');
     uint64_t entry_rip = 0, img_sz = 0;
-    if (!load_pe32plus_x64(g_files[boot_idx].data, g_files[boot_idx].size, X64_IMAGE_BASE, &entry_rip, &img_sz)) {
+    if (!load_pe32plus_x64(pe_data, pe_size, X64_IMAGE_BASE, &entry_rip, &img_sz)) {
         fb_console_puts("[UEFI-X64] ERROR: failed to load PE32+ boot image\n");
         return false;
     }
@@ -1564,9 +1706,7 @@ bool bm_uefi_x64_init(uint8_t *guest_ram, uint64_t guest_ram_size,
 
     /* SimpleTextOut */
     uint64_t out_mode_gpa = data_alloc(32, 8);
-    *(int32_t *)(g_ram + out_mode_gpa + 0) = 1; /* MaxMode */
-    *(int32_t *)(g_ram + out_mode_gpa + 4) = 0; /* Mode */
-    *(int32_t *)(g_ram + out_mode_gpa + 8) = 7; /* Attribute */
+    con_init(out_mode_gpa, edk2_shell_boot);
     g_conout_gpa = data_alloc(80, 8);
     uint64_t *co = (uint64_t *)(g_ram + g_conout_gpa);
     for (int i = 0; i < 9; i++) co[i] = stub_addr(SVC_OUT_RESET + (uint32_t)i);
@@ -1672,8 +1812,9 @@ bool bm_uefi_x64_init(uint8_t *guest_ram, uint64_t guest_ram_size,
     *(uint64_t *)(g_ram + g_li_gpa + 0x58) = stub_addr(SVC_IMG_UNLOAD);
 
     /* Register initial handles & protocols */
-    register_proto(H_IMAGE,  &G_LOADED_IMAGE, g_li_gpa);
-    register_proto(H_IMAGE,  &G_DEVICE_PATH,  img_fp_gpa);
+    register_proto(H_IMAGE,  &G_LOADED_IMAGE,    g_li_gpa);
+    register_proto(H_IMAGE,  &G_LOADED_IMAGE_DP, img_fp_gpa);
+    register_proto(H_IMAGE,  &G_DEVICE_PATH,     img_fp_gpa);
     register_proto(H_DISK,   &G_BLOCK_IO,     g_blk_disk_gpa);
     register_proto(H_DISK,   &G_DISK_IO,      g_dsk_disk_gpa);
     register_proto(H_DISK,   &G_DEVICE_PATH,  disk_dp_gpa);
@@ -1686,6 +1827,7 @@ bool bm_uefi_x64_init(uint8_t *guest_ram, uint64_t guest_ram_size,
     register_proto(H_CONOUT, &G_TEXT_OUT,     g_conout_gpa);
     register_proto(H_CONIN,  &G_TEXT_IN,      g_conin_gpa);
     register_proto(H_CONIN,  &G_TEXT_IN_EX,   g_conin_ex_gpa);
+    register_edk2_shell_protocols();
 
     *entry_rip_out = entry_rip;
     *img_handle_out = H_IMAGE;
@@ -1695,26 +1837,6 @@ bool bm_uefi_x64_init(uint8_t *guest_ram, uint64_t guest_ram_size,
     fb_console_puts(" entry="); fb_console_put_hex(entry_rip);
     fb_console_puts(" sz="); fb_console_put_dec(img_sz >> 10); fb_console_puts(" KB\n");
     return true;
-}
-
-extern uint64_t bm_engine_gva_to_gpa(uint64_t cr3, uint64_t va);
-static uint8_t *rt_ptr(EngineCtx *ctx, uint64_t va) {
-    if (!va) return 0;
-    if (bm_span(va, 1, g_ram_size) && !g_ebs_done) return g_ram + va;
-    uint64_t gpa = bm_engine_gva_to_gpa(ctx->cr3, va);
-    if (gpa != ~0ULL && bm_span(gpa, 1, g_ram_size)) return g_ram + gpa;
-    return 0;
-}
-
-static uint64_t arg_n(EngineCtx *ctx, int n) {
-    if (n == 0) return ctx->x[1]; /* RCX */
-    if (n == 1) return ctx->x[2]; /* RDX */
-    if (n == 2) return ctx->x[8]; /* R8 */
-    if (n == 3) return ctx->x[9]; /* R9 */
-    uint64_t sp_va = ctx->x[4] + 0x28ULL + (uint64_t)(n - 4) * 8ULL;
-    uint8_t *p = rt_ptr(ctx, sp_va);
-    if (p) return *(const uint64_t *)p;
-    return 0;
 }
 
 static void log_guid(const XGuid *g) {
@@ -1780,7 +1902,19 @@ void bm_uefi_x64_call(EngineCtx *ctx, uint32_t id) {
         if (ret == XEFI_SUCCESS) *(uint64_t *)(g_ram + a2) = addr;
         break;
     }
-    case SVC_BS_FREE_POOL: ret = optical_boot ? optical_release(a0, 0) : XEFI_SUCCESS; break;
+    case SVC_BS_FREE_POOL: {
+        if (optical_boot) { ret = optical_release(a0, 0); break; }
+        for (int i = 0; i < g_seg_cnt; i++) {
+            if (g_segs[i].used && g_segs[i].base == a0) {
+                g_segs[i].used = 0;
+                if (g_segs[i].base + g_segs[i].pages * 4096ULL == g_alloc_cur && g_segs[i].base >= X64_ALLOC_BASE)
+                    g_alloc_cur = g_segs[i].base;
+                break;
+            }
+        }
+        ret = XEFI_SUCCESS;
+        break;
+    }
 
     case SVC_BS_CREATE_EVENT:
     case SVC_BS_CREATE_EVENT_EX: {
@@ -1945,10 +2079,15 @@ void bm_uefi_x64_call(EngineCtx *ctx, uint32_t id) {
     case SVC_BS_LOCATE_HANDLE:
     case SVC_BS_LOCATE_HANDLE_BUF: {
         const XGuid *g = a1 && bm_span(a1, 16, g_ram_size) ? (const XGuid *)(g_ram + a1) : 0;
-        uint64_t hits[16]; int nh = 0;
-        for (int i = 0; i < g_proto_cnt && nh < 16; i++) {
-            if (a0 == 0 /* AllHandles */ || (a0 == 2 /* ByProtocol */ && g && guid_eq(&g_protos[i].guid, g)))
-                hits[nh++] = g_protos[i].handle;
+        uint64_t hits[128]; int nh = 0;
+        for (int i = 0; i < g_proto_cnt && nh < 128; i++) {
+            if (a0 == 0 /* AllHandles */ || (a0 == 2 /* ByProtocol */ && g && guid_eq(&g_protos[i].guid, g))) {
+                bool dup = false;
+                for (int j = 0; j < nh; j++) {
+                    if (hits[j] == g_protos[i].handle) { dup = true; break; }
+                }
+                if (!dup) hits[nh++] = g_protos[i].handle;
+            }
         }
         if (!nh) {
             if (g_verbose_log && g_call_count < 90) {
@@ -1961,15 +2100,19 @@ void bm_uefi_x64_call(EngineCtx *ctx, uint32_t id) {
             uint64_t *bsz = a3 && bm_span(a3, 8, g_ram_size) ? (uint64_t *)(g_ram + a3) : 0;
             uint64_t a4 = arg_n(ctx, 4);
             uint64_t need = (uint64_t)nh * 8ULL;
-            if (!bsz || *bsz < need) { if (bsz) *bsz = need; ret = XEFI_BUFFER_TOO_SMALL; break; }
+            if (!bsz || *bsz < need || !a4 || !bm_span(a4, need, g_ram_size)) {
+                if (bsz) *bsz = need;
+                ret = XEFI_BUFFER_TOO_SMALL;
+                break;
+            }
             memcpy(g_ram + a4, hits, (size_t)need);
             *bsz = need;
         } else {
             uint64_t *cnt = a3 && bm_span(a3, 8, g_ram_size) ? (uint64_t *)(g_ram + a3) : 0;
             uint64_t a4 = arg_n(ctx, 4);
             uint64_t *buf_out = a4 && bm_span(a4, 8, g_ram_size) ? (uint64_t *)(g_ram + a4) : 0;
-            uint64_t mem = 0;
-            alloc_pages_internal(0, 4, 1, &mem);
+            uint64_t mem = uefi_pool_alloc((uint64_t)nh * 8ULL);
+            if (!mem) { ret = XEFI_OUT_OF_RESOURCES; break; }
             memcpy(g_ram + mem, hits, (size_t)nh * 8);
             if (cnt) *cnt = (uint64_t)nh;
             if (buf_out) *buf_out = mem;
@@ -1981,19 +2124,33 @@ void bm_uefi_x64_call(EngineCtx *ctx, uint32_t id) {
         uint64_t *hp = a0 && bm_span(a0, 8, g_ram_size) ? (uint64_t *)(g_ram + a0) : 0;
         const XGuid *g = a1 && bm_span(a1, 16, g_ram_size) ? (const XGuid *)(g_ram + a1) : 0;
         if (hp && g) {
-            if (*hp == 0) *hp = 0x00180000ULL + (uint64_t)g_proto_cnt * 16ULL;
+            if (*hp == 0) *hp = uefi_alloc_handle();
             register_proto(*hp, g, a3);
             ret = XEFI_SUCCESS;
         } else ret = XEFI_INVALID_PARAMETER;
         break;
     }
+    case SVC_BS_REINSTALL_PROTO: {
+        const XGuid *g = a1 && bm_span(a1, 16, g_ram_size) ? (const XGuid *)(g_ram + a1) : 0;
+        if (a0 && g) {
+            register_proto(a0, g, a3);
+            ret = XEFI_SUCCESS;
+        } else ret = XEFI_INVALID_PARAMETER;
+        break;
+    }
+    case SVC_BS_UNINSTALL_PROTO: {
+        const XGuid *g = a1 && bm_span(a1, 16, g_ram_size) ? (const XGuid *)(g_ram + a1) : 0;
+        ret = (a0 && g && unregister_proto(a0, g)) ? XEFI_SUCCESS : XEFI_NOT_FOUND;
+        break;
+    }
     case SVC_BS_INSTALL_MULTI: {
         uint64_t *hp = a0 && bm_span(a0, 8, g_ram_size) ? (uint64_t *)(g_ram + a0) : 0;
         if (hp) {
-            if (*hp == 0) *hp = 0x00180000ULL + (uint64_t)g_proto_cnt * 16ULL;
-            for (int k = 1; k < 15; k += 2) {
+            if (*hp == 0) *hp = uefi_alloc_handle();
+            for (int k = 1; k < 31; k += 2) {
                 uint64_t gp = arg_n(ctx, k);
                 if (!gp) break;
+                if (!bm_span(gp, 16, g_ram_size)) { ret = XEFI_INVALID_PARAMETER; break; }
                 uint64_t ifp = arg_n(ctx, k + 1);
                 register_proto(*hp, (const XGuid *)(g_ram + gp), ifp);
             }
@@ -2001,15 +2158,99 @@ void bm_uefi_x64_call(EngineCtx *ctx, uint32_t id) {
         } else ret = XEFI_INVALID_PARAMETER;
         break;
     }
-    case SVC_BS_REINSTALL_PROTO:
-    case SVC_BS_UNINSTALL_PROTO:
-    case SVC_BS_UNINSTALL_MULTI:
+    case SVC_BS_UNINSTALL_MULTI: {
+        for (int k = 1; k < 31; k += 2) {
+            uint64_t gp = arg_n(ctx, k);
+            if (!gp) break;
+            if (bm_span(gp, 16, g_ram_size))
+                unregister_proto(a0, (const XGuid *)(g_ram + gp));
+        }
+        ret = XEFI_SUCCESS;
+        break;
+    }
     case SVC_BS_REG_PROTO_NOTIFY:
     case SVC_BS_CONNECT_CTRL:
     case SVC_BS_DISCONNECT_CTRL:
         ret = XEFI_SUCCESS; break;
-    case SVC_BS_LOCATE_DEVPATH: ret = XEFI_NOT_FOUND; break;
-    case SVC_BS_PROTOS_PER_HANDLE: ret = XEFI_NOT_FOUND; break;
+    case SVC_BS_LOCATE_DEVPATH: {
+        /* (Protocol, **DevicePath, *Device) */
+        const XGuid *g = a0 && bm_span(a0, 16, g_ram_size) ? (const XGuid *)(g_ram + a0) : 0;
+        uint64_t *dpp = a1 && bm_span(a1, 8, g_ram_size) ? (uint64_t *)(g_ram + a1) : 0;
+        uint64_t *dev_out = a2 && bm_span(a2, 8, g_ram_size) ? (uint64_t *)(g_ram + a2) : 0;
+        if (!g || !dpp || !dev_out || !*dpp || !bm_span(*dpp, 4, g_ram_size)) {
+            ret = XEFI_INVALID_PARAMETER; break;
+        }
+        uint64_t req_dp = *dpp;
+        uint64_t req_sz = dp_size_bytes(req_dp);
+        uint64_t best_h = 0, best_len = 0;
+        for (int i = 0; i < g_proto_cnt; i++) {
+            if (!guid_eq(&g_protos[i].guid, g)) continue;
+            uint64_t hdp = find_proto(g_protos[i].handle, &G_DEVICE_PATH);
+            if (!hdp) continue;
+            uint64_t hsz = dp_size_bytes(hdp);
+            if (hsz < 4 || hsz > req_sz) continue;
+            uint64_t pre = hsz - 4ULL;
+            if (pre >= best_len && (!pre || memcmp(g_ram + req_dp, g_ram + hdp, (size_t)pre) == 0)) {
+                best_len = pre;
+                best_h = g_protos[i].handle;
+            }
+        }
+        if (best_h) {
+            *dpp = req_dp + best_len;
+            *dev_out = best_h;
+            ret = XEFI_SUCCESS;
+        } else {
+            ret = XEFI_NOT_FOUND;
+        }
+        break;
+    }
+    case SVC_BS_PROTOS_PER_HANDLE: {
+        /* (Handle, ***ProtocolBuffer, *ProtocolBufferCount) */
+        uint64_t *buf_out = a1 && bm_span(a1, 8, g_ram_size) ? (uint64_t *)(g_ram + a1) : 0;
+        uint64_t *cnt_out = a2 && bm_span(a2, 8, g_ram_size) ? (uint64_t *)(g_ram + a2) : 0;
+        if (!a0 || !buf_out || !cnt_out) { ret = XEFI_INVALID_PARAMETER; break; }
+        XGuid gs[64]; int ng = 0;
+        for (int i = 0; i < g_proto_cnt && ng < 64; i++) {
+            if (g_protos[i].handle == a0) gs[ng++] = g_protos[i].guid;
+        }
+        if (!ng) { *buf_out = 0; *cnt_out = 0; ret = XEFI_SUCCESS; break; }
+        uint64_t mem = uefi_pool_alloc((uint64_t)ng * (8ULL + 16ULL));
+        if (!mem) { ret = XEFI_OUT_OF_RESOURCES; break; }
+        uint64_t gbase = mem + (uint64_t)ng * 8ULL;
+        for (int i = 0; i < ng; i++) {
+            *(uint64_t *)(g_ram + mem + (uint64_t)i * 8ULL) = gbase + (uint64_t)i * 16ULL;
+            memcpy(g_ram + gbase + (uint64_t)i * 16ULL, &gs[i], 16);
+        }
+        *buf_out = mem;
+        *cnt_out = (uint64_t)ng;
+        ret = XEFI_SUCCESS;
+        break;
+    }
+    case SVC_BS_LOAD_IMAGE: {
+        /* (BootPolicy, ParentImageHandle, DevicePath, SourceBuffer, SourceSize, *ImageHandle) */
+        uint64_t src_sz = arg_n(ctx, 4);
+        uint64_t ih_gpa = arg_n(ctx, 5);
+        if (!ih_gpa || !bm_span(ih_gpa, 8, g_ram_size)) { ret = XEFI_INVALID_PARAMETER; break; }
+        uint64_t new_h = 0;
+        ret = uefi_load_child_image(a1, a2, a3, src_sz, &new_h);
+        if (ret == XEFI_SUCCESS) *(uint64_t *)(g_ram + ih_gpa) = new_h;
+        break;
+    }
+    case SVC_BS_START_IMAGE: {
+        /* (ImageHandle, *ExitDataSize, **ExitData) */
+        ret = uefi_start_child_image(ctx, a0, a1, a2);
+        if (ret == XEFI_SUCCESS) {
+            ctx->x[0] = 0;
+            return; /* ctx->x[1], x[2], x[4] already primed for child entry */
+        }
+        break;
+    }
+    case SVC_BS_UNLOAD_IMAGE: {
+        LoadedChild *ch = find_child(a0);
+        if (ch) { ch->used = false; ret = XEFI_SUCCESS; }
+        else ret = XEFI_INVALID_PARAMETER;
+        break;
+    }
     case SVC_BS_GET_MONO:
         if (a0 && bm_span(a0, 8, g_ram_size)) *(uint64_t *)(g_ram + a0) = g_mono++;
         ret = XEFI_SUCCESS; break;
@@ -2072,27 +2313,56 @@ void bm_uefi_x64_call(EngineCtx *ctx, uint32_t id) {
         bm_host_system_reset(a0 == 2); /* EfiResetShutdown=2, Cold=0, Warm=1 */
         for (;;) __asm__ volatile("wfi");
 
-    /* Console Text Output */
+    /* Console Text Output (GOP-backed 16-color terminal + serial mirror) */
     case SVC_OUT_RESET:
+        g_con.attr = 0x07;
+        con_clear_screen();
+        ret = XEFI_SUCCESS; break;
     case SVC_OUT_TEST:
+        ret = XEFI_SUCCESS; break;
     case SVC_OUT_SET_MODE:
+        if (a1 > 1) { ret = XEFI_UNSUPPORTED; break; }
+        con_apply_mode((uint32_t)a1);
+        con_clear_screen();
+        ret = XEFI_SUCCESS; break;
     case SVC_OUT_SET_ATTR:
+        g_con.attr = (uint8_t)(a1 & 0x7FU);
+        con_sync_guest_mode();
+        ret = XEFI_SUCCESS; break;
     case SVC_OUT_SET_POS:
+        if (a1 >= g_con.cols || a2 >= g_con.rows) { ret = XEFI_UNSUPPORTED; break; }
+        con_erase_cursor();
+        g_con.cx = (uint32_t)a1;
+        g_con.cy = (uint32_t)a2;
+        con_draw_cursor();
+        con_sync_guest_mode();
+        ret = XEFI_SUCCESS; break;
     case SVC_OUT_EN_CURSOR:
+        con_erase_cursor();
+        g_con.cursor_vis = (a1 != 0);
+        con_draw_cursor();
+        con_sync_guest_mode();
         ret = XEFI_SUCCESS; break;
-    case SVC_OUT_CLEAR: fb_console_clear(0x0A1018); ret = XEFI_SUCCESS; break;
-    case SVC_OUT_QUERY_MODE:
-        if (a2 && bm_span(a2, 8, g_ram_size)) *(uint64_t *)(g_ram + a2) = g_fb_w / 7;
-        if (a3 && bm_span(a3, 8, g_ram_size)) *(uint64_t *)(g_ram + a3) = g_fb_h / 11;
+    case SVC_OUT_CLEAR:
+        con_clear_screen();
+        fb_console_clear(0x0A1018);
         ret = XEFI_SUCCESS; break;
+    case SVC_OUT_QUERY_MODE: {
+        if (a1 > 1) { ret = XEFI_UNSUPPORTED; break; }
+        uint32_t full_c = g_fb_w ? (g_fb_w / 8U) : 80U;
+        uint32_t full_r = g_fb_h ? (g_fb_h / 16U) : 25U;
+        if (full_c > CON_MAX_COLS) full_c = CON_MAX_COLS;
+        if (full_r > CON_MAX_ROWS) full_r = CON_MAX_ROWS;
+        uint64_t qc = (a1 == 0) ? 80ULL : (uint64_t)(full_c < 80U ? 80U : full_c);
+        uint64_t qr = (a1 == 0) ? 25ULL : (uint64_t)(full_r < 25U ? 25U : full_r);
+        if (a2 && bm_span(a2, 8, g_ram_size)) *(uint64_t *)(g_ram + a2) = qc;
+        if (a3 && bm_span(a3, 8, g_ram_size)) *(uint64_t *)(g_ram + a3) = qr;
+        ret = XEFI_SUCCESS; break;
+    }
     case SVC_OUT_STR: {
         const uint16_t *s = a1 && bm_span(a1, 2, g_ram_size) ? (const uint16_t *)(g_ram + a1) : 0;
         if (s) {
-            for (int i = 0; s[i] && i < 1024; i++) {
-                uint16_t ch = s[i];
-                if (ch < 0x80) fb_console_putc((char)ch);
-                else fb_console_putc('?');
-            }
+            for (int i = 0; s[i] && i < 8192; i++) con_putc_u16(s[i]);
         }
         ret = XEFI_SUCCESS; break;
     }
@@ -2218,16 +2488,19 @@ void bm_uefi_x64_call(EngineCtx *ctx, uint32_t id) {
     /* SimpleFileSystem & File */
     case SVC_FS_OPEN_VOL: {
         uint64_t *root_out = a1 && bm_span(a1, 8, g_ram_size) ? (uint64_t *)(g_ram + a1) : 0;
-        uint64_t h = alloc_file_handle(true, -1);
+        uint64_t h = alloc_file_handle(true, -1, "");
         if (h && root_out) { *root_out = h; ret = XEFI_SUCCESS; }
         else ret = XEFI_OUT_OF_RESOURCES;
         break;
     }
     case SVC_FILE_OPEN: {
+        OpenFile *parent = lookup_open_file(a0);
         uint64_t *new_h = a1 && bm_span(a1, 8, g_ram_size) ? (uint64_t *)(g_ram + a1) : 0;
         const uint16_t *fn = a2 && bm_span(a2, 2, g_ram_size) ? (const uint16_t *)(g_ram + a2) : 0;
-        char norm[128];
-        normalize_u16_path(fn, norm, sizeof(norm));
+        bool is_abs = fn && (fn[0] == '\\' || fn[0] == '/');
+        char raw_norm[128], norm[160];
+        normalize_u16_path(fn, raw_norm, sizeof(raw_norm));
+        combine_rel_path((parent && parent->is_dir) ? parent->dir_path : "", raw_norm, is_abs, norm, sizeof(norm));
         bool is_dir = false;
         int idx = find_ram_file(norm, &is_dir);
         if (idx == -2) {
@@ -2238,7 +2511,7 @@ void bm_uefi_x64_call(EngineCtx *ctx, uint32_t id) {
         fb_console_puts("[FS] OPEN: "); fb_console_puts(norm[0] ? norm : "/");
         if (is_dir) fb_console_puts(" (dir)\n");
         else { fb_console_puts(" ("); fb_console_put_dec(g_files[idx].size); fb_console_puts(" B)\n"); }
-        uint64_t h = alloc_file_handle(is_dir, idx);
+        uint64_t h = alloc_file_handle(is_dir, idx, is_dir ? norm : "");
         if (h && new_h) { *new_h = h; ret = XEFI_SUCCESS; }
         else ret = XEFI_OUT_OF_RESOURCES;
         break;
@@ -2252,7 +2525,10 @@ void bm_uefi_x64_call(EngineCtx *ctx, uint32_t id) {
         OpenFile *f = lookup_open_file(a0);
         uint64_t *szp = a1 && bm_span(a1, 8, g_ram_size) ? (uint64_t *)(g_ram + a1) : 0;
         if (!f || !szp) { ret = XEFI_INVALID_PARAMETER; break; }
-        if (f->is_dir) { *szp = 0; ret = XEFI_SUCCESS; break; }
+        if (f->is_dir) {
+            ret = dir_read_next_entry(f, szp, a2);
+            break;
+        }
         const BmRamFile *rf = &g_files[f->file_idx];
         if (f->pos >= rf->size) { *szp = 0; ret = XEFI_SUCCESS; break; }
         uint64_t avail = rf->size - f->pos;
@@ -2307,6 +2583,12 @@ void bm_uefi_x64_call(EngineCtx *ctx, uint32_t id) {
             *(uint64_t *)(info + 24) = 256ULL << 20;
             *(uint32_t *)(info + 32) = 4096;
             write_u16_str(a3 + 36, "CHIMERABM");
+            *bsz = need;
+            ret = XEFI_SUCCESS;
+        } else if (guid_eq(g, &G_FS_VOL_LABEL)) {
+            uint64_t need = 20;
+            if (*bsz < need) { *bsz = need; ret = XEFI_BUFFER_TOO_SMALL; break; }
+            write_u16_str(a3, "CHIMERABM");
             *bsz = need;
             ret = XEFI_SUCCESS;
         } else ret = XEFI_UNSUPPORTED;
@@ -2419,6 +2701,8 @@ void bm_uefi_x64_call(EngineCtx *ctx, uint32_t id) {
 
     case SVC_BS_EXIT:
         if (!g_ebs_done) {
+            if (g_img_depth > 0 && uefi_return_from_child(ctx, a1, a2, a3))
+                return;
             fprintf(stderr,"[UEFI-X64] BS->Exit(handle=0x%llx, status=0x%llx) -> returning to Boot Picker\n",
                     (unsigned long long)a0,(unsigned long long)a1);
             g_image_exit_status = a1;
@@ -2429,6 +2713,7 @@ void bm_uefi_x64_call(EngineCtx *ctx, uint32_t id) {
         break;
 
     default:
+        if (dispatch_edk2_svc(ctx, id, a0, a1, a2, a3, &ret)) break;
         if (g_call_count < 64) {
             fb_console_puts("[UEFI-X64] unhandled svc=");
             fb_console_put_dec(id);
