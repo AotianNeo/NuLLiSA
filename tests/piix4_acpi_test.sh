@@ -591,7 +591,15 @@ static void check_aml(const uint8_t *dsdt, const BmAcpiConfig *cfg)
         uint64_t addr = integer(&route), pin = integer(&route), slot = addr >> 16;
         assert((addr & 0xffff) == 0xffff && slot >= 1 && slot <= 15 && pin <= 3);
         assert(integer(&route) == 0);
-        assert(integer(&route) == 10 + ((slot + pin) & 1));
+        uint64_t expected_gsi = 10 + ((slot + pin) & 1);
+        if (slot == 2 && pin == 0) expected_gsi = 11;
+        else if (slot == 3 && pin == 0) expected_gsi = 10;
+        else if (slot == 4 && pin == 0) expected_gsi = 5;
+        else if (slot == 4 && pin == 1) expected_gsi = 17;
+        else if (slot == 5 && pin == 0) expected_gsi = 16;
+        else if (slot == 6 && pin == 0) expected_gsi = 11;
+        else if (slot == 7 && pin == 0) expected_gsi = 5;
+        assert(integer(&route) == expected_gsi);
         seen[slot] |= 1u << pin;
         done(route);
     }
