@@ -36,6 +36,7 @@ typedef struct {
     BmSvgaState state;
     struct { uint32_t index, pending; uint64_t fast_writes, reads, acks, busy, bar_reads; } slot[BM_SELECTOR_CPUS];
     uint64_t uhci_snapshot, uhci_reads, mask_skips;
+    uint32_t svga_port, pad_port;
 } BmSvgaSelector;
 _Static_assert(BM_SELECTOR_OFF + sizeof(BmSvgaSelector) <= 0x84000ULL, "selector overlaps fast tables");
 
@@ -43,16 +44,21 @@ _Static_assert(BM_SELECTOR_OFF + sizeof(BmSvgaSelector) <= 0x84000ULL, "selector
 // can still use these helpers in the kernel hostcall fallback.
 _Static_assert(__builtin_offsetof(BmSvgaSelector, slot) == 88, "monitor slot ABI");
 
-// One release store publishes PCI decode, FRNUM and USBSTS together.
-// Decode only the default BAR (below all allowed SVGA relocations).
+// One release store publishes PCI decode, relocated BAR4 base, FRNUM and USBSTS together:
+// [63:48] = 0x5548 tag, [47:32] = BAR4 I/O base (non-zero), [31:16] = FRNUM, [15:0] = USBSTS.
 #define BM_UHCI_FAST_BASE 0xc040U
-#define BM_UHCI_FAST_TAG 0x5548434900000000ULL
+#define BM_UHCI_FAST_TAG16 0x5548ULL
+static inline uint64_t bm_uhci_pack_snap(uint16_t base, uint16_t frnum, uint16_t usbsts) {
+    return (BM_UHCI_FAST_TAG16 << 48) | ((uint64_t)base << 32) | ((uint64_t)frnum << 16) | usbsts;
+}
 static inline bool bm_uhci_fast_read(BmSvgaSelector *s, uint32_t port, uint64_t size,
                                      uint64_t *result) {
-    uint32_t off = port - BM_UHCI_FAST_BASE;
-    if ((off != 2 && off != 6) || (size != 1 && size != 2)) return false;
     uint64_t snap = BM_LOAD_ACQ(&s->uhci_snapshot);
-    if ((snap & 0xffffffff00000000ULL) != BM_UHCI_FAST_TAG) return false;
+    if ((snap >> 48) != BM_UHCI_FAST_TAG16) return false;
+    uint32_t base = (uint32_t)((snap >> 32) & 0xffffU);
+    if (!base) return false;
+    uint32_t off = port - base;
+    if ((off != 2 && off != 6) || (size != 1 && size != 2)) return false;
     *result = (snap >> (off == 2 ? 0 : 16)) & (size == 1 ? 255U : 65535U);
     BM_INC_RELAXED(&s->uhci_reads);
     return true;

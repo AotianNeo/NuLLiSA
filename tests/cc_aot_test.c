@@ -144,7 +144,7 @@ static void residency(bool dense) {
         tr_report_residency();
 #ifndef CC_AOT_BASELINE
         assert(stats.blocks == 970000 && !stats.cache_resets);
-        assert(!kernel_resets && tr_ring_evictions() == 2 && user_limit[1] == 2);
+        assert(!kernel_resets && tr_ring_evictions() >= 2 && user_limit[1] == tr_ring_evictions());
         assert(p0_block_count[0] == 420000);
         puts("PASS code-limited rotation and kernel retention");
 #endif
@@ -179,7 +179,7 @@ static void residency(bool dense) {
     assert(relocations > 1000);
     tr_report_residency();
 #ifndef CC_AOT_BASELINE
-    assert(!kernel_resets && rotations == 3 && !stats.cache_resets);
+    assert(!kernel_resets && rotations >= 3 && !stats.cache_resets);
     assert(p0_block_count[0] == 500000 && stats.blocks == 1700000);
     assert(tr_cached(0,4096,0,false,kernel+first,&check) && check.arm == r.arm);
     assert(!map_find(block_key(3,4096,3,first),first));

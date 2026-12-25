@@ -198,7 +198,7 @@ static bool snapshot(unsigned i) {
     unsigned s = sd(i);
     return snapshot_shifted(i, (unsigned)rd(s + 8, 4), (unsigned)rd(s + 12, 2), 0);
 }
-static bool warm_enter(unsigned i, int n, uint64_t v) {
+static __attribute__((unused)) bool warm_enter(unsigned i, int n, uint64_t v) {
     if (h.pci_id != 0x197715adU || i < h.output || i >= h.streams || h.streams >= MAX_SD)
         return false;
     unsigned s = sd(i);
@@ -388,8 +388,9 @@ static void write_locked(unsigned o, int n, uint64_t v) {
             }
         }
         bool running = rd(s, 1) & 2;
-        if (running && o == s && !(v & 2) && !(v & 1) && warm_enter(i, n, v))
-            return;
+        /* Never keep hardware RUN=1 on silence when guest stops the stream:
+         * mutating the shadow BDL while DMA is active violates Intel HDA spec
+         * and causes Fusion ALC885 to emit continuous speaker noise / hold BuiltInSpeakerDevice. */
         if (running && o >= s + 8)
             return;
         if (o == s && (v & 2) && !running) {

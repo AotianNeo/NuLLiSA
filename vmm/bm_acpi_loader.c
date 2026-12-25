@@ -227,7 +227,10 @@ static void pci_root(Aml *a, uint32_t hole_start, uint32_t hole_end)
 
     size_t crs = crs_begin(a);
     word_range(a, 2, 0, 0xff);
-    word_range(a, 1, 0, 0xcf7);
+    /* Carve out legacy PS/2 ports 0x60 & 0x64 so sibling _SB_.KBD0 has zero ACPI resource conflict on Windows. */
+    word_range(a, 1, 0, 0x5f);
+    word_range(a, 1, 0x61, 0x63);
+    word_range(a, 1, 0x65, 0xcf7);
     word_range(a, 1, 0xd00, 0xffff);
     memory_range(a, 0xa0000, 0xbffff);
     memory_range(a, hole_start, hole_end);
@@ -263,6 +266,8 @@ static void ps2_device(Aml *a, bool keyboard)
 {
     size_t dev = device(a, keyboard ? "KBD0" : "MOU0");
     pnp_id(a, "_HID", keyboard ? 0x0303 : 0x0f13);
+    aml_name(a, "_STA");
+    aml_integer(a, 0x0f);
     size_t crs = crs_begin(a);
     if (keyboard) {
         BYTES(a, 0x47, 1, 0x60, 0, 0x60, 0, 1, 1);

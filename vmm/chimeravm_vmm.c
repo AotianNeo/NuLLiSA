@@ -561,6 +561,16 @@ static void hv_reset(void) {
 
 static BmPiix4State south;
 static bool south_poweroff_req;
+static uint64_t south_pm_ticks(void *p) {
+    (void)p;
+    return bm_pc_cntvct() - bm_pc_tsc_base();
+}
+static void sync_south_pm_fast_io(void) {
+    uint16_t port = (fw != FW_NATIVE && bm_piix4_pm_io_enabled(&south))
+                        ? (uint16_t)(bm_piix4_pm_base(&south) + 8U)
+                        : (fw == FW_NATIVE ? 0x608U : 0U);
+    bm_pc_set_pm_tmr_port(port);
+}
 static void pam_changed(void *p, unsigned index, uint8_t old, uint8_t now) {
     (void)p; (void)old;
     bm_pflash_pam_write((uint8_t)(0x59U + index), now);
@@ -618,6 +628,8 @@ static void reset_platform(void) {
         bm_pc_fw_cmos(bm_low(g_ram_size), bm_high(g_ram_size),
                       fw == FW_SEABIOS ? 1U : (uint32_t)g_ncpus);
         bm_piix4_init(&south, 0xb000);
+        south.clock_ticks = south_pm_ticks;
+        south.clock_freq_hz = bm_pc_cntfrq();
         south.on_pam_change = pam_changed;
         south.on_poweroff = firmware_poweroff;
         south_poweroff_req = false;
@@ -628,6 +640,7 @@ static void reset_platform(void) {
                    BM_SELECTOR_OFF + sizeof(BmSvgaSelector) <= CH_TABLE_OFF &&
                    CHIMERA_MAX_VCPUS <= BM_SELECTOR_CPUS, "selector mailbox layout");
     bm_pc_set_fast_io(g_priv + OFF_MON_DATA + 0x83100ULL);
+    sync_south_pm_fast_io();
     bm_svga3_bind_selector((void *)(g_priv + OFF_MON_DATA + BM_SELECTOR_OFF));
     hlt = (void *)(g_priv + OFF_MON_DATA + CHIMERA_HLT_FAST_OFF);
     *hlt = (struct chimera_hlt_fast){.enabled = kernel_hlt, .ap_max_hlt_us = 200000,
@@ -635,7 +648,7 @@ static void reset_platform(void) {
     __atomic_store_n(&hlt->magic, CHIMERA_HLT_FAST_MAGIC, __ATOMIC_RELEASE);
     g_irq_fast = (volatile struct chimera_irq_fast *)(g_priv + OFF_MON_DATA + CHIMERA_IRQ_FAST_OFF);
     memset((void *)g_irq_fast, 0, sizeof(*g_irq_fast));
-    g_irq_fast->poll_interval_ticks = bm_pc_cntfrq() / (bm_e1000_pt_active() ? 10ULL : 500ULL); /* watchdog only. RTC/PIT deadlines and device kicks preempt it */
+    g_irq_fast->poll_interval_ticks = bm_pc_cntfrq() / 500ULL; /* fast 2ms during boot/UHCI enum; drops to 10Hz once UHCI configured + PT NIC active */
     g_irq_fast->max_retries = 64U;
     __atomic_store_n(&g_irq_fast->magic, CHIMERA_IRQ_FAST_MAGIC, __ATOMIC_RELEASE);
     __atomic_store_n(&g_irq_fast->enabled, 1U, __ATOMIC_RELEASE);
@@ -682,6 +695,8 @@ static void storage_claim(uint64_t off, bool write, int size, uint64_t val) {
                          (off >= 4 && off <= 7 && off + size >= 8 &&
                           (val & (1ULL << (31 - 8 * (off - 4))))));
     if (g_bar_claimed || (!g_os_handoff && !ghc)) return;
+    /* Defer claiming AHCI-PT if firmware has not yet enabled PCI MEM+BME (e.g. early OVMF BAR5 probe). */
+    if (g_enable_ahci_pt && (bm_ahci_pci_read(4, 2) & 6) != 6) return;
     g_bar_claimed = true;
     g_storage_mode = STORAGE_AHCI;
     fprintf(stderr, "[STORAGE-PROBE] AHCI BAR5 accessed (off=0x%llx %s) -> locking STORAGE_AHCI\n",
@@ -940,6 +955,13 @@ static uint32_t poll_and_sample_dev_irqs(void) {
     } else {
         bm_uhci_poll();
         if (bm_uhci_irq_pending()) mask |= BM_PC_IRQ_UHCI;
+    }
+    if (g_irq_fast && (bm_e1000_pt_active() || bm_vmxnet3.active)) {
+        uint64_t want = (bm_xhci.active || bm_uhci_configured())
+                            ? (bm_pc_cntfrq() / 10ULL)
+                            : (bm_pc_cntfrq() / 500ULL);
+        if (__atomic_load_n(&g_irq_fast->poll_interval_ticks, __ATOMIC_RELAXED) != want)
+            __atomic_store_n(&g_irq_fast->poll_interval_ticks, want, __ATOMIC_RELEASE);
     }
 
     if (!bm_hda_pt_active() || !bm_msi_enabled(4)) bm_hda_poll();
@@ -1463,14 +1485,17 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
                 parked = true;
                 park_self(cpu);
             }
-            // First execution in a kernel ISR or DPC can require hundreds
-            // of translations. Prepare misses in TLS before taking the
-            // global writer lock. Commit still validates the address space,
+            // First execution in a kernel ISR/DPC or 64-bit user process burst can
+            // require hundreds of translations. Prepare misses in TLS before taking
+            // the global writer lock. Commit still validates the address space,
             // protection, generations and duplicate publication under lock.
-            bool prepared = !c->req_a[4] && c->cpl == 0 && !c->compat &&
-                (rip >> 47) == 0x1ffff && !(wm & TR_WALK_LEGACY32) &&
+            bool par_elig = !c->req_a[4] && !c->compat && !(wm & TR_WALK_LEGACY32) &&
+                ((c->cpl == 0 && (rip >> 47) == 0x1ffff) ||
+                 (c->cpl == 3 && (rip >> 47) == 0));
+            bool prepared = par_elig &&
                 tr_translate_try_prepare_unlocked(view,cr3,c->cpl,c->compat,rip);
-            if (!prepared && !c->req_a[4] && !c->req_a[2]) {
+            if (!prepared && !c->req_a[4] &&
+                (!c->req_a[2] || (int32_t)c->req_a[3] == SVC_LOOKUP_MISS)) {
                 tr_take(true);
                 if (!__atomic_load_n(&g_park_req,__ATOMIC_ACQUIRE) &&
                     tr_cached(view,cr3,c->cpl,c->compat,rip,&r)) {
@@ -1485,10 +1510,6 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
                 pthread_rwlock_unlock(&g_tr_lock);
                 continue;
             }
-            // Bound optional slices to a 12 us target. Keep optional reclamation out of
-            // an ISR/DPC burst. ID allocation and parked flush retain
-            // their mandatory reclamation barriers.
-            if (c->cpl || c->apic_tpr < 32) tr_reclaim_cooperative(&tr_waiters);
             if (tr_needs_flush()) { pthread_rwlock_unlock(&g_tr_lock); flush_cc_smp(cpu); continue; }
             if (!prepared && !tr_translate_fast(view,cr3,c->cpl,c->compat,rip,c->req_a[4]!=0,&r)) {
                 pthread_rwlock_unlock(&g_tr_lock);
@@ -1501,6 +1522,10 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
                 prepared = true;
             }
             if (prepared) {
+                // Bound optional slices to a 12 us target. Keep optional reclamation out of
+                // fast cache hits and ISR/DPC bursts. ID allocation and parked flush retain
+                // their mandatory reclamation barriers.
+                if (c->cpl || c->apic_tpr < 32) tr_reclaim_cooperative(&tr_waiters);
                 int status=tr_translate_commit(&r);
                 if (status<=0) {
                     pthread_rwlock_unlock(&g_tr_lock);
@@ -1538,6 +1563,8 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
                 (int32_t)c->req_a[3] != SVC_LOOKUP_MISS)
                 tr_link(c->req_a[2], (int32_t)c->req_a[3], r.arm, r.key);
             tr_hash_insert(view, rip, r.arm);
+            if (!post && r.frames[0] != ~0ULL)
+                tr_hash_seed_frame_page(view, r.key, c->cpl, c->compat, rip, r.frames[0]);
         }
         pthread_rwlock_unlock(&g_tr_lock);
         if (post) tr_translate_post();
@@ -1564,11 +1591,12 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
          * headroom (enforced internally by limit_end in tr_lookup_tail). Gating on
          * !tr_needs_flush() left hot loops trapping on HC_CALL_TAIL forever (44k/s)! */
         uint64_t site = c->req_a[0];
-        tr_take(true);
-        bool done=tr_tail_done(site);
-        pthread_rwlock_unlock(&g_tr_lock);
-        if (done) { tail_hits++; return; }
         tr_take(false);
+        if (tr_tail_done(site)) {
+            tail_hits++;
+            pthread_rwlock_unlock(&g_tr_lock);
+            return;
+        }
         int status = tr_lookup_tail_ex(site, c->req_a[1]);
         if (status==TR_TAIL_INVALID) {tail_invalid++;tail_last=site;}
         if (status==TR_TAIL_PATCHED) {
@@ -1874,8 +1902,10 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
                 uint32_t reg = (cf8 & 0xFCU) + (uint32_t)(port - 0xCFCU);
                 if (fw != FW_NATIVE && bm_piix4_pci_hit(bus, dev, func)) {
                     pthread_mutex_lock(&g_dev_lock);
-                    if (is_write) bm_piix4_pci_write(&south, bus, dev, func, reg, sz, val);
-                    else c->req_r[0] = bm_piix4_pci_read(&south, bus, dev, func, reg, sz);
+                    if (is_write) {
+                        bm_piix4_pci_write(&south, bus, dev, func, reg, sz, val);
+                        sync_south_pm_fast_io();
+                    } else c->req_r[0] = bm_piix4_pci_read(&south, bus, dev, func, reg, sz);
                     pthread_mutex_unlock(&g_dev_lock);
                     return;
                 }
@@ -3223,7 +3253,8 @@ static void *bg_prep_thread(void *arg) {
         bm_e1000_set_irq_notify(irq_fast_notify);
         bm_e1000_init(g_ram, g_ram_size, mac);
     }
-    if (bm_e1000_pt_active()) g_irq_fast->poll_interval_ticks = bm_pc_cntfrq() / 10ULL;
+    if ((bm_e1000_pt_active() || bm_vmxnet3.active) && bm_xhci.active)
+        g_irq_fast->poll_interval_ticks = bm_pc_cntfrq() / 10ULL;
     storage_reset();
     bm_uhci_init(g_ram, bm_low(g_ram_size));
     bm_hda_set_irq_notify(irq_fast_notify);
@@ -3325,8 +3356,11 @@ int main(int argc, char **argv) {
     }
     parse_cmdline_flags(argc, argv, &disk_arg, &net_arg);
     if (fw != FW_NATIVE) {
-        g_enable_ahci_pt = g_enable_nvme_pt = g_enable_xhci_pt = false;
-        if (fw == FW_SEABIOS) g_enable_vmxnet3_pt = false;
+        if (fw == FW_SEABIOS) {
+            g_enable_ahci_pt = false;
+            g_enable_vmxnet3_pt = false;
+        }
+        g_enable_nvme_pt = g_enable_xhci_pt = false;
         if (g_forced_mode == STORAGE_PROBE)
             g_forced_mode = fw == FW_SEABIOS ? STORAGE_IDE : STORAGE_AHCI;
     }
@@ -3455,7 +3489,8 @@ int main(int argc, char **argv) {
                 return 1;
             }
             fw = target_fw;
-            g_enable_ahci_pt = g_enable_nvme_pt = g_enable_xhci_pt = false;
+            if (fw == FW_SEABIOS) g_enable_ahci_pt = false;
+            g_enable_nvme_pt = g_enable_xhci_pt = false;
             g_forced_mode = g_storage_mode = (fw == FW_SEABIOS) ? STORAGE_IDE : STORAGE_AHCI;
             if (!packed_ram && !map_packed_guest_ram(g_dev_fd, g_ram_size)) {
                 fb_console_show_error_screen("FIRMWARE RAM MAP FAILED", "map_packed_guest_ram() failed");
@@ -3650,6 +3685,33 @@ int main(int argc, char **argv) {
     for (int j = 1; j < g_ncpus; j++)
         if (__atomic_load_n(&g_vcpu_th_ready[j], __ATOMIC_ACQUIRE)) pthread_join(g_vcpu_th[j], NULL);
     tr_aot_flush();
+    {
+        uint64_t hc_sum = 0;
+        for (int i = 0; i < 32; i++) hc_sum += __atomic_load_n(&g_hc_counts[i], 0);
+        fprintf(stderr, "[HC-TOTAL] sum=%llu", (unsigned long long)hc_sum);
+        for (int i = 0; i < 32; i++) {
+            uint64_t d = __atomic_load_n(&g_hc_counts[i], 0);
+            if (!d) continue;
+            if (g_hc_names[i]) fprintf(stderr, " %s=%llu", g_hc_names[i], (unsigned long long)d);
+            else fprintf(stderr, " HC%d=%llu", i, (unsigned long long)d);
+        }
+        fprintf(stderr, "\n");
+        char pc[4096];
+        fb_stats_capture(pc, sizeof pc);
+        bm_pc_dump_stats();
+        bm_pc_dump_fast_io();
+        bm_pc_dump_ps2();
+        fb_stats_capture(NULL, 0);
+        fputs(pc, stderr);
+        bm_addr fills = 0, splits = 0;
+        for (int cpu = 0; cpu < g_ncpus; ++cpu) {
+            fills += ctx_for_cpu(cpu)->stat_hp_2m_fills;
+            splits += ctx_for_cpu(cpu)->stat_hp_2m_splits;
+        }
+        fprintf(stderr, "[HUGEPAGE] block2m=%llu split4k=%llu active2m=%llu\n", fills, splits,
+                __atomic_load_n((bm_addr *)(g_priv + OFF_MON_DATA + (1ULL << 19) + 16), __ATOMIC_RELAXED));
+        hlt_stats();
+    }
     cache_stats();
     bm_msi_dump();
     bm_svga3_pt_dump_stats();

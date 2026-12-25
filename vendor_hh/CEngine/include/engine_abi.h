@@ -43,7 +43,7 @@
 // Page 0 of OFF_PIC_TABLE (slots 0..255 = 4 KiB) stores PicEpochTable { seq, view_epoch[MAX_VIEWS] }.
 // Allocatable PIC slots start at PIC_FIRST_SLOT (256 = page 1).
 #define PIC_FIRST_SLOT 256U
-#define PIC_P0_SLOTS_PER_RING 28672U // Slot 0: [256..28671], Slots 1..3: 28,672 each (114,688 total Part 0)
+#define PIC_P0_SLOTS_PER_RING 14336U // 8 * 14,336 = 114,688 total Part 0 (Slot 0: [256..14335], Slots 1..7: 14,336 each)
 #define PIC_P1_BASE 114688U          // 16,384 slots [114688..131071] for Part 1 private cache
 #define PIC_SLOT_NONE 0xFFFFFFFFU
 #define OFF_CTX_END (OFF_CTX + (3ULL << 20))
@@ -91,14 +91,14 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define PCMAP_BYTES_PRIV (128ULL << 20)
 #define CC_PART2_WORD ((OFF_CC2 - OFF_CC) / 4)
 
-// Kernel code occupies the low half up to the T2 island. Three
-// rotating user slots share the high half. All targets stay within
-// branch reach of the existing T2 island and their nearest stub bank.
-#define P0_SLOTS 4U
-#define P0_USER_WORDS (40U << 18)
-#define P0_USER_BLOCKS (240U << 10)
-#define P0_KERNEL_BLOCKS ((uint32_t)BLOCKS_MAX - 3U * P0_USER_BLOCKS)
-#define CC_T2_OFF (122ULL << 20)
+// Kernel code occupies the low half up to the T2 island. Seven
+// rotating user slots share the high half (6/7 live simultaneously = ~99 MiB peak).
+// All targets stay within branch reach of the T2 island and their nearest stub bank.
+#define P0_SLOTS 8U
+#define P0_USER_WORDS ((17U << 18) + (1U << 17))
+#define P0_USER_BLOCKS (110U << 10)
+#define P0_KERNEL_BLOCKS ((uint32_t)BLOCKS_MAX - (P0_SLOTS - 1U) * P0_USER_BLOCKS)
+#define CC_T2_OFF (120ULL << 20)
 #define CC_T2_SIZE (4ULL << 20)
 #define CC_T2_WORDS ((uint32_t)(CC_T2_SIZE / 4ULL))
 #define CC_T2_WORD0 ((uint32_t)(CC_T2_OFF / 4ULL))
@@ -217,9 +217,10 @@ static inline uint32_t engine_p0_words(uint32_t slot) {
 }
 static inline int engine_p0_slot_of_word(uint32_t word) {
     if (word < CC_T2_WORD0) return 0;
-    if (word < CC_T2_WORD0 + CC_T2_WORDS || word >= CC_SIZE / 4) return -1;
-    if (word < engine_p0_slot_word_base(2)) return 1;
-    return word < engine_p0_slot_word_base(3) ? 2 : 3;
+    uint32_t u0 = CC_T2_WORD0 + CC_T2_WORDS;
+    if (word < u0 || word >= CC_SIZE / 4) return -1;
+    uint32_t s = 1U + (word - u0) / P0_USER_WORDS;
+    return (int)(s >= P0_SLOTS ? P0_SLOTS - 1U : s);
 }
 static inline uint32_t engine_p0_first(uint32_t slot) {
     return slot ? P0_KERNEL_BLOCKS + (slot - 1U) * P0_USER_BLOCKS : 0;
@@ -242,7 +243,7 @@ _Static_assert(CC_SIZE == (248ULL << 20) && OFF_CC - OFF_STUBS == (2ULL << 20) &
 _Static_assert(OFF_FEX_L1_END <= OFF_BLOCKS && OFF_BLOCKS + BLOCKS_MAX * 32ULL <= OFF_PCMAP,
                "part 0 block table overlaps L1 or PcMap");
 _Static_assert(OFF_PCMAP + PCMAP_BYTES <= OFF_BLOCKS_T2, "part 0 PcMap overlaps T2");
-_Static_assert(CC_T2_OFF + CC_T2_SIZE + 3ULL * P0_USER_WORDS * 4 <= CC_SIZE, "P0 slots exceed CC_SIZE");
+_Static_assert(CC_T2_OFF + CC_T2_SIZE + (P0_SLOTS - 1ULL) * P0_USER_WORDS * 4 <= CC_SIZE, "P0 slots exceed CC_SIZE");
 _Static_assert((PCMAP_BYTES / sizeof(uint32_t)) % BLOCKS_MAX == 0, "P0 map partition");
 _Static_assert(OFF_BLOCKS_T2 + 2ULL * T2_BLOCKS_MAX * 32ULL <= OFF_META_T2, "OFF_BLOCKS_T2 runs past OFF_META_T2");
 _Static_assert(OFF_META_T2 + 2ULL * T2_BLOCKS_MAX * sizeof(T2TrapMeta) <= OFF_PCMAP_T2, "OFF_META_T2 runs past OFF_PCMAP_T2");

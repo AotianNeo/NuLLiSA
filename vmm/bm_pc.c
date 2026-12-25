@@ -217,7 +217,7 @@ typedef struct {
     uint64_t rtc_w_hits;       /* +0xD8: EL1 fast-path OUT 0x71 count */
     uint8_t  rtc_irq_flags;    /* +0xE0: pending IRQ flags (0x10=UF, 0x40=PF) */
     uint8_t  rtc_last_c;       /* +0xE1: last RegC returned on clear-on-read */
-    uint8_t  rtc_pad[2];       /* +0xE2: zero */
+    uint16_t pm_tmr_port;      /* +0xE2: active ACPI PM_TMR I/O port (0x608 native, 0xB008 OVMF, 0=disabled) */
     uint32_t rtc_period_hz;    /* +0xE4: from cmos_regs[0x0A] & 0x0F (0,256,128,32768>>(rs-1)) */
     uint64_t rtc_lock_fail;    /* +0xE8: EL1 try-lock contention fallbacks to HC_PORT */
 } BmFastIo;
@@ -286,12 +286,20 @@ void bm_pc_set_fast_io(void *ptr) {
     g_fast_io->rtc_w_hits = 0;
     g_fast_io->rtc_irq_flags = g_rtc_irq_flags;
     g_fast_io->rtc_last_c = g_last_cmos_c;
-    g_fast_io->rtc_pad[0] = 0;
-    g_fast_io->rtc_pad[1] = 0;
+    g_fast_io->pm_tmr_port = 0x608U;
     g_fast_io->rtc_period_hz = rtc_period_hz_from_a(g_cmos[0x0A]);
     g_fast_io->rtc_lock_fail = 0;
     __atomic_store_n(&g_fast_io->ext_magic, BM_FAST_IO_EXT_MAGIC, __ATOMIC_RELEASE);
     __atomic_store_n(&g_fast_io->enabled, 1U, __ATOMIC_RELEASE);
+}
+
+void bm_pc_set_pm_tmr_port(uint16_t port) {
+    if (g_fast_io)
+        __atomic_store_n(&g_fast_io->pm_tmr_port, port, __ATOMIC_RELEASE);
+}
+
+uint64_t bm_pc_tsc_base(void) {
+    return g_tsc_base;
 }
 
 void bm_pc_dump_fast_io(void) {
@@ -1364,7 +1372,12 @@ void bm_pc_mmio_write(uint64_t gpa, int size, uint64_t val) {
             else if (g_ioapic_sel >= 0x10 && g_ioapic_sel < 0x40) {
                 int idx = (int)((g_ioapic_sel - 0x10) >> 1);
                 if (g_ioapic_sel & 1) g_ioapic_redir[idx] = (g_ioapic_redir[idx] & 0xFFFFFFFFULL) | (val << 32);
-                else g_ioapic_redir[idx] = (g_ioapic_redir[idx] & ~0xFFFFFFFFULL) | (val & 0xFFFFFFFFULL);
+                else {
+                    g_ioapic_redir[idx] = (g_ioapic_redir[idx] & ~0xFFFFFFFFULL) | (val & 0xFFFFFFFFULL);
+                    /* Once the OS unmasks any valid IOAPIC redirection entry, leave legacy firmware PIC mode. */
+                    if (firmware_pic && !(val & 0x10000ULL) && (val & 0xFFULL) >= 0x10ULL)
+                        firmware_pic = false;
+                }
             }
         }
     }

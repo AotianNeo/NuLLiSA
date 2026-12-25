@@ -24,7 +24,7 @@ extern void sse_mmx_cache_reset(void);
 extern bool tr_walk_is_legacy32(void);
 
 #define T2_MAX_LOOPS_PER_BUCKET 65536U
-#define T2_BUCKETS 5U // 0..3: p0 ring slots 0..3, 4: p1 private
+#define T2_BUCKETS (P0_SLOTS + 1U) // 0..P0_SLOTS-1: p0 ring slots, P0_SLOTS: p1 private
 #define T2_MAX_BODY_INSNS 640
 #define T2_MAX_UNROLL_INSNS 640
 #define T2_MAX_INLINE_INSNS 64
@@ -40,7 +40,7 @@ extern bool tr_walk_is_legacy32(void);
 #define T2_WINDOW_MS 2000ULL
 #define T2_FAST_WINDOW_MS 200ULL
 #define T2_OLD_WINDOW_MS 400ULL
-#define T2_POLL_US 4000U
+#define T2_POLL_US 2000U
 #define T2_OLD_POLL_US 15000U
 
 enum { T2_IDLE = 0, T2_COMPILING = 1, T2_PROMOTED = 2, T2_REJECTED = 3, T2_DEAD = 4 };
@@ -326,7 +326,7 @@ static inline const u8 *t2_ram_at(u64 gpa) {
 }
 
 static inline u32 t2_bucket_of(u32 part, u32 p0_slot) {
-    return part ? 4U : (p0_slot & 3U);
+    return part ? P0_SLOTS : (p0_slot & (P0_SLOTS - 1U));
 }
 
 static void t2_t1_map_insert(u32 idx, u32 bucket, u32 pos) {
@@ -5728,7 +5728,7 @@ static int t2_collect_batch_locked(T2LoopDesc batch[16], int batch_max, u32 vc,
         }
     }
     if (any_samples) {
-        u32 remaining = 64;
+        u32 remaining = 256;
         u32 first = cursor->next_vcpu < vc ? cursor->next_vcpu : 0;
         for (u32 step = 0; step < vc; step++) {
             u32 vi = first + step;
@@ -5742,8 +5742,12 @@ static int t2_collect_batch_locked(T2LoopDesc batch[16], int batch_max, u32 vc,
                 cursor->backlog = true;
                 break;
             }
-            if (head - tail > T2_SAMPLE_RING) {
-                __atomic_fetch_add(&t2_stat_ring_overrun, head - tail - T2_SAMPLE_RING, __ATOMIC_RELAXED);
+            u32 diff = head - tail;
+            if (diff > (1U << 30)) {
+                /* vCPU reset t2_sample_head back to 0 */
+                tail = head;
+            } else if (diff > T2_SAMPLE_RING) {
+                __atomic_fetch_add(&t2_stat_ring_overrun, diff - T2_SAMPLE_RING, __ATOMIC_RELAXED);
                 tail = head - T2_SAMPLE_RING;
             }
             // Never account a hit unless a qualifying loop can be claimed.
@@ -5807,7 +5811,7 @@ static void *t2_worker_main(void *arg) {
     const u32 base_us = t2_old_promo ? T2_OLD_POLL_US : T2_POLL_US;
     const u32 max_us = t2_old_promo ? 1000000U : 500000U;
     u32 poll_us = __atomic_load_n(&t2_pending_ic_cnt, __ATOMIC_ACQUIRE) ? 200U : base_us;
-    const int batch_max = t2_old_promo ? 4 : 16;
+    const int batch_max = t2_old_promo ? 4 : 32;
     u32 last_wake_gen = 0;
     T2SampleCursor cursor = {0};
 
@@ -5880,7 +5884,7 @@ static void *t2_worker_main(void *arg) {
         poll_us = has_pic ? (fresh_ic_wake ? 200U : 500U) : base_us;
 
         u64 now = t2_now_ms();
-        T2LoopDesc batch[16];
+        T2LoopDesc batch[32];
         pthread_mutex_lock(&t2_meta_lock);
         int batch_n = t2_collect_batch_locked(batch, batch_max, vc, has_prio_now, any_samples, now, &cursor);
         if (has_pic && batch_n < batch_max) {
@@ -6261,7 +6265,7 @@ void t2_on_flush(bool everything, int evicted_p0_slot, bool reset_t2_p0, u64 new
                 }
             }
         } else if (evicted_p0_slot < 0) {
-            t2_clear_bucket(4U); // private p1 flush
+            t2_clear_bucket(P0_SLOTS); // private p1 flush
         }
     }
     if (everything) {

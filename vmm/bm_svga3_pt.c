@@ -367,6 +367,7 @@ static uint64_t g_bar2_len = 0;
  *   PCI BAR1 (0x14): 128 MiB 32-bit pref MEM -> real SVGA3 BAR2 VRAM
  *   PCI BAR2 (0x18): 2 MiB 32-bit MEM -> virtual heap g_fifo */
 static _Atomic uint16_t g_io_base = BM_SVGA2_IO_BASE;
+static _Atomic uint16_t g_cmd_reg = 0x0007U; /* IO | MEM | BUS_MASTER */
 static bool     g_io_probe = false;
 static _Atomic uint32_t g_svga_reg_idx = 0U;
 static BmSvgaSelector *selector;
@@ -374,9 +375,14 @@ static _Thread_local unsigned selector_cpu = BM_SELECTOR_CPUS;
 _Static_assert(BM_SELECTOR_PORT == BM_SVGA2_IO_BASE, "default index port");
 
 static void publish_selector(void) {
-    if (selector)
-        __atomic_store_n(&selector->enabled, g_active && g_io_base == BM_SELECTOR_PORT ?
-                         BM_SELECTOR_MAGIC : 0U, __ATOMIC_RELEASE);
+    if (!selector) return;
+    uint16_t base = atomic_load_explicit(&g_io_base, memory_order_acquire);
+    uint16_t cmd = atomic_load_explicit(&g_cmd_reg, memory_order_acquire);
+    bool ok = g_active && base != 0U && (cmd & 1U);
+    __atomic_store_n(&selector->enabled, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&selector->svga_port, ok ? (uint32_t)base : 0U, __ATOMIC_RELEASE);
+    if (ok)
+        __atomic_store_n(&selector->enabled, BM_SELECTOR_MAGIC, __ATOMIC_RELEASE);
 }
 
 // The standalone device tests can link without the USB controller.
@@ -434,7 +440,6 @@ static uint32_t g_log_fifo_w = 0;
 /* PCI0 _CRS covers [0xE0000000, 0xFEBFFFFF]; allow BAR relocations up to GOP FB at 0xFD000000. */
 #define BM_SVGA3_GPA_RELOC_LIMIT 0xFD000000ULL
 
-static _Atomic uint16_t g_cmd_reg = 0x0007U; /* IO | MEM | BUS_MASTER */
 static uint8_t  g_guest_irq = BM_SVGA3_GUEST_GSI;
 static uint32_t g_scr_w = 1024U;
 static uint32_t g_scr_h = 768U;
@@ -2629,6 +2634,7 @@ void bm_svga3_pt_pci_write(uint8_t bus, uint8_t dev, uint8_t fn, uint32_t reg, i
 
     if (aligned == 0x04) {
         g_cmd_reg = (uint16_t)(next & 0x0547U);
+        publish_selector();
     } else if (aligned == 0x3C) {
         g_guest_irq = (uint8_t)(next & 0xFFU);
     } else if (aligned == 0x10) {

@@ -169,8 +169,9 @@ static BmSvgaSelector *io_mailbox;
 static void publish_uhci_locked(void) {
     if (!io_mailbox) return;
     uint64_t snap = 0;
-    if (g_ready && (g_pci_cmd & 1U) && (g_bar4 & ~31U) == BM_UHCI_FAST_BASE)
-        snap = BM_UHCI_FAST_TAG | ((uint64_t)g_frnum << 16) | g_usbsts;
+    uint32_t base = g_bar4 & ~31U;
+    if (g_ready && (g_pci_cmd & 1U) && base != 0U && base <= 0xffe0U)
+        snap = bm_uhci_pack_snap((uint16_t)base, g_frnum, g_usbsts);
     __atomic_store_n(&io_mailbox->uhci_snapshot, snap, __ATOMIC_RELEASE);
 }
 

@@ -79,11 +79,12 @@ static void test_shift(void) {
 }
 
 static void test_retire(void) {
-    const u32 n = 195000, base = engine_p0_first(3);
+    const u32 vslot = p0_next_ring_slot(p0_next_ring_slot(p0_cur_slot));
+    const u32 n = engine_p0_capacity(vslot) - 512U, base = engine_p0_first(vslot);
     for (u32 i=0;i<n;i++) {
         HostBlock *b = &hblocks[base+i];
         b->rip = 4096ULL * (i+1);
-        b->entry_word = engine_p0_slot_word_base(3)+4*i;
+        b->entry_word = engine_p0_slot_word_base(vslot)+4*i;
         block_table[base+i].arm_off=b->entry_word;
         block_table[base+i].arm_words=4;
         b->registered = true;
@@ -101,9 +102,9 @@ static void test_retire(void) {
     old->read_bytes = 1;
     u32 ds = dead_slot(KEY_DOMAIN,old->rip);
     dead_slots[ds] = dead+1;
-    p0_block_count[3] = n;
-    u64 arm = tr_cc_va(cc_base + engine_p0_slot_word_base(3));
-    hblocks[base].entry_word = engine_p0_slot_word_base(3);
+    p0_block_count[vslot] = n;
+    u64 arm = tr_cc_va(cc_base + engine_p0_slot_word_base(vslot));
+    hblocks[base].entry_word = engine_p0_slot_word_base(vslot);
     tr_hash_insert(0,4096,arm);
     assert(stats.invalidation_membership_reliable && shared_hash_views[base][0]);
     u32 h = crc32c64(4096) & (HASH_ENTRIES-1);
@@ -233,7 +234,7 @@ static void test_user_ring(void) {
     // Exercise the real advance path, including the first inline switch,
     // a stale indirect entry reinserted after preclean and a full wrap.
     tr_cpl = 3;
-    for (unsigned step = 0; step < 9; ++step) {
+    for (unsigned step = 0; step < P0_SLOTS + 6U; ++step) {
         u32 cur = p0_cur_slot, next = p0_next_ring_slot(cur);
         u32 old = p0_next_ring_slot(next);
         assert(next != old && !p0_block_count[next] && !retired_count);
@@ -251,7 +252,7 @@ static void test_user_ring(void) {
         link_block(id);
         map_insert(KEY_DOMAIN,b->rip,id+1);
         p0_pcmap_used[cur] = engine_p0_map_base(cur+1);
-        if (!step) {
+        if (step < P0_SLOTS - 3U) {
             assert(!part_full(0) && p0_try_advance_empty_slot());
         } else {
             assert(part_full(0) && !p0_try_advance_empty_slot());
@@ -311,7 +312,7 @@ int main(void) {
     tr_cpl=0;
     assert(p0_alloc_slot()==0);
     tr_cpl=3;
-    assert(p0_alloc_slot()==1 && p0_next_ring_slot(3)==1);
+    assert(p0_alloc_slot()==1 && p0_next_ring_slot(P0_SLOTS - 1U)==1);
     test_shift();
     test_view_slices();
     test_retire();

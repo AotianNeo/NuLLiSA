@@ -20,10 +20,10 @@ esp_drop() {
     umount "$esp" || { echo '[AOT] unmount failed, refusing handoff'; reboot -f; exit 1; }
 }
 aot_budget() {
-    mb=${CHIMERA_AOT_MAX_MB:-64}
+    mb=${CHIMERA_AOT_MAX_MB:-104}
     case "$mb" in
         [1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-6]) ;;
-        *) mb=64 ;;
+        *) mb=104 ;;
     esac
 }
 aot_stamp() {
@@ -91,19 +91,32 @@ aot_save_esp() {
     bytes=$(stat -c%s "$cache")
     ok=1
     free=$(df -k "$esp" | awk 'END{print $4}')
-    echo "[AOT] $dev free=$free KiB cache=$bytes bytes"
-    if ! [ "$free" -ge $(((bytes+1023)/1024+8192)) ]; then
+    old_kb=0
+    if [ -f "$dest" ]; then
+        old_bytes=$(stat -c%s "$dest" 2>/dev/null || echo 0)
+        old_kb=$(((old_bytes+1023)/1024))
+    fi
+    need_kb=$(((bytes+1023)/1024+4096))
+    echo "[AOT] $dev free=$free KiB old=$old_kb KiB cache=$bytes bytes"
+    if ! [ $((free + old_kb)) -ge "$need_kb" ]; then
         echo "[AOT] insufficient space"
     elif ! mount -o remount,rw "$dev" "$esp"; then
         echo "[AOT] remount failed"
-    elif mkdir -p "$esp/CHIMERA" &&
-        dd if="$cache" of="$dest.tmp" bs=65536 conv=fsync &&
-        mv -f "$dest.tmp" "$dest"; then
-        sync
-        echo "[AOT] saved $bytes bytes to $dev"
-        ok=0
     else
-        echo "[AOT] write or rename failed"
+        # If there is not enough free space for two copies simultaneously, remove the
+        # superseded cache first (it is already staged in tmpfs / stale) before writing.
+        if [ "$free" -lt "$need_kb" ] && [ -f "$dest" ]; then
+            rm -f "$dest" "$dest.tmp"
+        fi
+        if mkdir -p "$esp/CHIMERA" &&
+            dd if="$cache" of="$dest.tmp" bs=65536 conv=fsync &&
+            mv -f "$dest.tmp" "$dest"; then
+            sync
+            echo "[AOT] saved $bytes bytes to $dev"
+            ok=0
+        else
+            echo "[AOT] write or rename failed"
+        fi
     fi
     esp_drop
     return "$ok"

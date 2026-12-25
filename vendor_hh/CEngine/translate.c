@@ -2457,8 +2457,9 @@ static u32 p0_claim_id(u32 slot) {
 // Use the same predicates for allocation and the pre-reset diagnostics.
 static unsigned p0_limit(u32 s) {
     u32 *base = cc_base + engine_p0_slot_word_base(s);
-    // Reserve 2 MiB (~43k lookup tails) per slot so cross-slot tr_lookup_tail never starves.
-    if (p0_cc_cursor[s] - base > engine_p0_words(s) - (2U << 18)) return 1;
+    // Reserve 2 MiB on kernel slot 0 and 1 MiB (~21k lookup tails) per user slot so cross-slot tr_lookup_tail never starves.
+    u32 reserve = s ? (1U << 18) : (2U << 18);
+    if (p0_cc_cursor[s] - base > engine_p0_words(s) - reserve) return 1;
     if (p0_block_count[s] >= engine_p0_capacity(s) - 32) return 2;
     if (p0_pcmap_used[s] + MAX_INSNS + 1024 >= engine_p0_map_base(s+1)) return 3;
     return 0;
@@ -10664,6 +10665,55 @@ void tr_hash_insert(int view, uint64_t rip, uint64_t arm) {
     }
 }
 
+static inline bool tr_hash_contains_rip(const u64 *t, u64 rip) {
+    u32 h = crc32c64(rip) & (HASH_ENTRIES - 1);
+    for (u32 n = 0; n < 64; n++, h = (h + 1) & (HASH_ENTRIES - 1)) {
+        u64 k = t[h * 2];
+        if (k == rip) return true;
+        if (k == 0) return false;
+    }
+    return false;
+}
+
+// Batch-seed a view's indirect-branch hash table with already-translated single-page
+// sibling blocks on the exact same shared (key, frame0, page) so newly started processes
+// avoid dozens of redundant HC_TRANSLATE cache-hit exits per DLL/kernel code page.
+void tr_hash_seed_frame_page(int view, int key, int cpl, bool compat, uint64_t rip, uint64_t frame0) {
+    if (view < 0 || view >= MAX_VIEWS || !(key & KEY_DOMAIN) ||
+        frame0 == ~0ULL || frame0 >= cfg.ram_size || !frame_head)
+        return;
+    if (hash_slots_used[view] >= HASH_ENTRIES / 4)
+        return;
+    u32 fr = (u32)(frame0 >> 12);
+    u64 page = rip & ~0xfffULL;
+    const u64 *t = hash_table(view);
+    u32 it = frame_head[fr];
+    u32 walked = 0, seeded = 0;
+    while (it && walked < 192U && seeded < 32U && hash_slots_used[view] < HASH_ENTRIES / 4) {
+        walked++;
+        u32 idx = it - 1U;
+        HostBlock *hb = &hblocks[idx];
+        u32 next = 0;
+        for (int f = 0; f < HB_MAX_FRAMES; f++) {
+            if (hb->frame[f] == frame0) { next = hb->next_on_frame[f]; break; }
+        }
+        it = next;
+        if (retired(idx) || hb->dead || !hb->registered)
+            continue;
+        if (hb->view != (u32)key || hb->cpl != (u8)cpl || hb->compat != (u8)compat)
+            continue;
+        if (hb->frame[0] != frame0 || hb->frame[1] != ~0ULL)
+            continue;
+        if ((hb->rip & ~0xfffULL) != page || hb->rip == rip)
+            continue;
+        if (tr_hash_contains_rip(t, hb->rip))
+            continue;
+        u64 arm = tr_cc_va(cc_base + hb->entry_word);
+        tr_hash_insert(view, hb->rip, arm);
+        seeded++;
+    }
+}
+
 static void hash_remove(int view, u64 rip) {
     u64 *t = hash_table(view);
     u32 h = crc32c64(rip) & (HASH_ENTRIES - 1);
@@ -11273,7 +11323,7 @@ static void evict_scratch_init(void) {
     evict_page_bmap = calloc(PAGE_HEADS / 64U, sizeof(u64));
 }
 
-static void prune_frame_chain(u32 fr, u32 v_blk_base, u32 v_blk_cnt, bool reset_p1) {
+static void prune_frame_chain(u32 fr, u32 v_blk_base, u32 v_blk_cnt, bool reset_p1, bool t2_locked) {
     u64 frame = (u64)fr << 12;
     u32 *pp = &frame_head[fr];
     while (*pp) {
@@ -11291,6 +11341,10 @@ static void prune_frame_chain(u32 fr, u32 v_blk_base, u32 v_blk_cnt, bool reset_
             continue;
         }
         pp = next_p;
+    }
+    if (!frame_head[fr] && cfg.priv) {
+        KillBatch dummy = {.publishing = t2_locked};
+        smc_publish_survivors(&dummy, fr, 0, 0, 0, 0);
     }
 }
 
@@ -11317,7 +11371,7 @@ static void prune_page_chain(u32 slot, u32 v_blk_base, u32 v_blk_cnt, bool reset
     }
 }
 
-static void evict_scan_block_slice(u32 blk_base, u32 blk_cnt, u32 v_blk_base, u32 v_blk_cnt, bool reset_p1) {
+static void evict_scan_block_slice(u32 blk_base, u32 blk_cnt, u32 v_blk_base, u32 v_blk_cnt, bool reset_p1, bool t2_locked) {
     for (u32 i = 0; i < blk_cnt; i++) {
         if (i + 16 < blk_cnt) {
             HostBlock *ahead = &hblocks[blk_base+i+16];
@@ -11341,7 +11395,7 @@ static void evict_scan_block_slice(u32 blk_base, u32 blk_cnt, u32 v_blk_base, u3
             u64 fbit = 1ULL << (fr & 63U);
             if (fw < evict_frame_bmap_words && !(evict_frame_bmap[fw] & fbit)) {
                 evict_frame_bmap[fw] |= fbit;
-                prune_frame_chain(fr, v_blk_base, v_blk_cnt, reset_p1);
+                prune_frame_chain(fr, v_blk_base, v_blk_cnt, reset_p1, t2_locked);
             }
         }
         for (u32 p = 0; p < HB_MAX_FRAMES; p++) {
@@ -11436,7 +11490,7 @@ static void preclean_hash(void) {
         // can run out of PC mappings before either of the other two.
         u32 map_base = engine_p0_map_base(cur);
         u32 maps = engine_p0_map_base(cur + 1) - map_base;
-        u32 usable = engine_p0_words(cur) - (2u << 18);
+        u32 usable = engine_p0_words(cur) - (cur ? (1u << 18) : (2u << 18));
         if (p0_cc_cursor[cur] - (cc_base + engine_p0_slot_word_base(cur)) < usable * 8/10 &&
              p0_block_count[cur] < engine_p0_capacity(cur) * 8/10 &&
              p0_pcmap_used[cur] - map_base < maps * 8/10) continue;
@@ -11505,7 +11559,7 @@ bool tr_reclaim_cooperative(const unsigned *waiters) {
         // Already reclaimed IDs may belong to the new kernel generation.
         // A newly visited chain must never prune those IDs.
         u32 pending = retired_base + retired_done;
-        evict_scan_block_slice(pending, n, pending, retired_count - retired_done, false);
+        evict_scan_block_slice(pending, n, pending, retired_count - retired_done, false, false);
         retired_done += n;
     } while (!busy && retired_done < retired_count && retired_base + retired_done - first < 64 &&
              (!waiters || !__atomic_load_n(waiters, __ATOMIC_RELAXED)) &&
@@ -11599,9 +11653,9 @@ void tr_flush_parked(bool everything) {
             retired_count = v_blk_cnt;
             evict_victim_lookups(v_word_base, false);
         } else if (can_targeted) {
-            evict_scan_block_slice(v_blk_base, v_blk_cnt, v_blk_base, v_blk_cnt, reset_p1);
+            evict_scan_block_slice(v_blk_base, v_blk_cnt, v_blk_base, v_blk_cnt, reset_p1, true);
             if (reset_p1 && hblock_count[1] > 0U)
-                evict_scan_block_slice(BLOCK_BASE(1), hblock_count[1], v_blk_base, v_blk_cnt, true);
+                evict_scan_block_slice(BLOCK_BASE(1), hblock_count[1], v_blk_base, v_blk_cnt, true, true);
             // Clear compact bitmaps directly instead of walking hundreds
             // of thousands of cold HostBlocks for a second time.
             memset(evict_page_bmap, 0, PAGE_HEADS / 8U);

@@ -609,7 +609,7 @@ typedef struct {
     u64 rtc_w_hits;       /* +0xD8 */
     u8  rtc_irq_flags;    /* +0xE0 */
     u8  rtc_last_c;       /* +0xE1 */
-    u8  rtc_pad[2];       /* +0xE2 */
+    u16 pm_tmr_port;      /* +0xE2: active ACPI PM_TMR I/O port (0x608 native, 0xB008 OVMF, 0=disabled) */
     u32 rtc_period_hz;    /* +0xE4 */
     u64 rtc_lock_fail;    /* +0xE8 */
 } BmFastIo;
@@ -6321,10 +6321,45 @@ static void handle_data_abort(bool lower) {
         u32 fr = (u32)(gpa >> 12);
         u64 writer_rip = rip_here(c->elr);
         bool retry = false;
-        if (!(pi & (PI_PT | PI_HOT_SMC | PI_DIRECT | PI_NOTE)) && is_ram(w.gpa) &&
+        bool can_emu = !(pi & (PI_PT | PI_HOT_SMC | PI_DIRECT | PI_NOTE)) && is_ram(w.gpa) &&
             !is_direct(w.gpa) && !c->hybrid && !c->stepping && !(c->rflags_sys & RF_TF) && !me->tf_stepping &&
-            !me->shadow_stepping && !pt_step_slot && !me->wrap_single_arm &&
+            !me->shadow_stepping && !pt_step_slot && !me->wrap_single_arm;
+        // Fast-clear stale PI_CODE when no translated code lines remain on this frame.
+        // Holding exclusive smc_gate excludes concurrent T1 publication and forces Dekker rejection on T2 watches.
+        if (can_emu && !__atomic_load_n(&smc_code_lines[fr], __ATOMIC_ACQUIRE) &&
+            smc_try_write(smc_gate)) {
+            if (!__atomic_load_n(&smc_code_lines[fr], __ATOMIC_ACQUIRE)) {
+                __atomic_fetch_and(&page_info[fr], (u8)~PI_CODE, __ATOMIC_RELEASE);
+                smc_hits[fr] = 0;
+                __atomic_store_n(smc_gate, 0u, __ATOMIC_SEQ_CST);
+                shadow_install(v, far, &w, true);
+                tlbi_va(view_asid(c->view), far);
+                mon_unlock();
+                return;
+            }
+            __atomic_store_n(smc_gate, 0u, __ATOMIC_SEQ_CST);
+        }
+        // Adaptive two-phase SMC policy on smc_hits[fr] (without PI_HOT_SMC, which fragments JIT blocks):
+        //   Phase 1 (bit 7 clear): after 8 emulated stores, release PI_CODE once via KILL_STORE
+        //     and set bit 7 (0x80). Pure reused data pages stop trapping permanently.
+        //   Phase 2 (bit 7 set, frame was re-executed after release):
+        //     - Kernel / 32-bit compat: stay in smc_emulate_store forever (no ping-pong).
+        //     - 64-bit user-mode RWX JIT pages (e.g. .NET CLR): allow 32 emulated stores, then
+        //       release PI_CODE via KILL_STORE so bulk JIT emission runs natively while executed
+        //       blocks still compile at full T1/T2 speed with zero inline CRC overhead.
+        u8 sh = smc_hits[fr];
+        bool allow_burst_user = (c->cpl == 3 && (!c->compat || is_legacy32())) &&
+            !(pi & (PI_PT | PI_HOT_SMC | PI_DIRECT | PI_NOTE)) && is_ram(w.gpa) && !is_direct(w.gpa);
+        bool probe_release = can_emu && !(sh & 0x80u) && (sh >= 8u);
+        bool burst_release = can_emu && allow_burst_user && (sh & 0x80u) && ((sh & 0x7fu) >= 32u);
+        if (can_emu && !probe_release && !burst_release &&
             smc_emulate_store(far, w.gpa, writer_rip, &retry)) {
+            if (!retry) {
+                if (!(sh & 0x80u) && sh < 0x7fu)
+                    smc_hits[fr] = (u8)(sh + 1u);
+                else if (allow_burst_user && (sh & 0x80u) && (sh & 0x7fu) < 0x7fu)
+                    smc_hits[fr] = (u8)(sh + 1u);
+            }
             mon_unlock();
             if (retry) {
                 fex_unspill_state();
@@ -6335,7 +6370,7 @@ static void handle_data_abort(bool lower) {
             return;
         }
         __atomic_fetch_add(&smc_stats[2],1,__ATOMIC_RELAXED);
-        smc_hits[fr] = 0;
+        smc_hits[fr] = (probe_release || burst_release) ? 0x80u : (u8)(sh & 0x80u);
         if (c->cpl == 0 && (pi & PI_HOT_SMC))
             __atomic_fetch_and(&page_info[fr], (u8)~PI_HOT_SMC, __ATOMIC_RELEASE);
         c->req_a[0] = gpa;
@@ -11665,7 +11700,8 @@ void mon_sync(void) {
                                 break;
                             }
                         }
-                        if (n == SVC_IN && port == 0x608u && (c->x[R_S1] == 4ULL || c->x[R_S1] == 2ULL || c->x[R_S1] == 1ULL)) {
+                        u16 pm_port = __atomic_load_n(&fio->pm_tmr_port, __ATOMIC_ACQUIRE);
+                        if (n == SVC_IN && pm_port != 0u && port == pm_port && (c->x[R_S1] == 4ULL || c->x[R_S1] == 2ULL || c->x[R_S1] == 1ULL)) {
                             u64 elapsed = RSR(cntvct_el0) - fio->tsc_base;
                             u64 freq = fio->freq;
                             u64 sec = elapsed / freq;
@@ -11684,12 +11720,15 @@ void mon_sync(void) {
                     break;
                 }
                 // The normal IOPL and string checks above still apply.
-                if (!c->hybrid && io_sz == 4 && (u32)(port - BM_SELECTOR_PORT) <= 8U) {
-                    u32 val = (u32)c->x[R_S2];
-                    if (bm_selector_io(PRIV(OFF_MON_DATA + BM_SELECTOR_OFF), cpu_index(),
-                                       port - BM_SELECTOR_PORT, n == SVC_OUT, &val)) {
-                        if (n == SVC_IN) c->x[R_S0] = val;
-                        break;
+                if (!c->hybrid && io_sz == 4) {
+                    BmSvgaSelector *sel = (BmSvgaSelector *)PRIV(OFF_MON_DATA + BM_SELECTOR_OFF);
+                    u32 sel_port = __atomic_load_n(&sel->svga_port, __ATOMIC_ACQUIRE);
+                    if (sel_port && (u32)(port - sel_port) <= 8U) {
+                        u32 val = (u32)c->x[R_S2];
+                        if (bm_selector_io(sel, cpu_index(), port - sel_port, n == SVC_OUT, &val)) {
+                            if (n == SVC_IN) c->x[R_S0] = val;
+                            break;
+                        }
                     }
                 }
                 c->req_a[0] = c->x[R_S0];

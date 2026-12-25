@@ -591,9 +591,12 @@ static bool fast_call(struct chimera_dev *d, struct chimera_irq_fast *q,
         // Preserve the BSP's pending device poll on a port exit.
         if (!cpu && q && smp_load_acquire(&q->force_el0)) return false;
         if (!a[2] && bm_uhci_fast_read(s, key, a[1], &r[0])) return true;
-        if (key != BM_SELECTOR_PORT + 1 || a[1] != 4 ||
-            cpu >= BM_SELECTOR_CPUS || smp_load_acquire(&s->enabled) != BM_SELECTOR_MAGIC ||
-            !READ_ONCE(s->slot[cpu].pending)) return false;
+        {
+            u32 svga_port = smp_load_acquire(&s->svga_port);
+            if (!svga_port || key != svga_port + 1 || a[1] != 4 ||
+                cpu >= BM_SELECTOR_CPUS || smp_load_acquire(&s->enabled) != BM_SELECTOR_MAGIC ||
+                !READ_ONCE(s->slot[cpu].pending)) return false;
+        }
         idx = READ_ONCE(s->slot[cpu].index);
         if (a[2]) return bm_svga_shadow_write(s, cpu, idx, (u32)a[3]);
         // SVGA3 uses direct MMIO offsets. Never issue a physical INDEX

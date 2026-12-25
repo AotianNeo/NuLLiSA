@@ -575,7 +575,9 @@ static void check_aml(const uint8_t *dsdt, const BmAcpiConfig *cfg)
     named_integer(&pci, "_ADR", 0);
     Cursor crs = resources(&pci);
     address_range(&crs, 2, 0, 0xff);
-    address_range(&crs, 1, 0, 0xcf7);
+    address_range(&crs, 1, 0, 0x5f);
+    address_range(&crs, 1, 0x61, 0x63);
+    address_range(&crs, 1, 0x65, 0xcf7);
     address_range(&crs, 1, 0xd00, 0xffff);
     address_range(&crs, 0, 0xa0000, 0xbffff);
     uint32_t hole = ((cfg->low_ram_bytes + 0xfffff) >> 20) << 20;
@@ -607,6 +609,7 @@ static void check_aml(const uint8_t *dsdt, const BmAcpiConfig *cfg)
     done(prt);
     done(pci);
     Cursor kbd = aml_device(&sb, "KBD0", 0x0303d041);
+    named_integer(&kbd, "_STA", 0x0f);
     crs = resources(&kbd);
     for (unsigned port = 0x60; port <= 0x64; port += 4) {
         assert(byte(&crs) == 0x47 && byte(&crs) == 1);
@@ -617,6 +620,7 @@ static void check_aml(const uint8_t *dsdt, const BmAcpiConfig *cfg)
     done(crs);
     done(kbd);
     Cursor mou = aml_device(&sb, "MOU0", 0x130fd041);
+    named_integer(&mou, "_STA", 0x0f);
     crs = resources(&mou);
     assert(byte(&crs) == 0x22 && u16(take(&crs, 2)) == 0x1000);
     done(crs);

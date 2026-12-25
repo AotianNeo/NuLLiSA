@@ -141,6 +141,7 @@ int main(void) {
     bm_uhci_pci_write(4, 2, 5);
     bm_uhci_pci_write(0x20, 4, 0xc100);
     assert(!bm_uhci_fast_read(&box, b+6, 2, &v));
+    assert(bm_uhci_fast_read(&box, 0xc100+2, 2, &v) && v == 32);
     bm_uhci_pci_write(0x20, 4, b);
     assert(!bm_uhci_fast_read(&box, b+2, 4, &v));
     assert(!bm_uhci_fast_read(&box, b+4, 2, &v));

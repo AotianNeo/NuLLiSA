@@ -31,16 +31,16 @@ for reply in 'exit 1' 'echo 0x1234567890abcdeg'; do
 done
 unset CHIMERA_AOT_MAX_MB
 aot_budget
-[[ $mb == 64 ]]
+[[ $mb == 104 ]]
 for i in {1..256}; do
     CHIMERA_AOT_MAX_MB=$i aot_budget
     [[ $mb == "$i" ]]
 done
 for i in '' 0 00 01 257 999 1000 1m -1 +2 ' 5' '5 ' '2*2'; do
     CHIMERA_AOT_MAX_MB=$i aot_budget
-    [[ $mb == 64 ]]
+    [[ $mb == 104 ]]
 done
-echo 'PASS legacy/malformed stamp fallback, default 64 MiB, 1..256 and invalid overrides'
+echo 'PASS legacy/malformed stamp fallback, default 104 MiB, 1..256 and invalid overrides'
 
 clang -O2 -march=armv8.5-a+crc -ffixed-x18 -pthread -D_GNU_SOURCE \
     -Ivmm/linux_compat -Ivendor_hh/CEngine/include -Ivendor_hh/CEngine \

@@ -2,7 +2,7 @@
 #include <assert.h>
 #include "../vendor_hh/CEngine/tier2.c"
 
-static T2LoopDesc desc[5][4];
+static T2LoopDesc desc[T2_BUCKETS][4];
 
 int main(void) {
     EngineCtx cpu = {.p0_ring_active = 1};
@@ -25,10 +25,10 @@ int main(void) {
         }
     }
     t2_recount_pending_ic_locked();
-    assert(t2_pending_prio_cnt==5 && t2_pending_ic_cnt==5);
+    assert(t2_pending_prio_cnt==T2_BUCKETS && t2_pending_ic_cnt==T2_BUCKETS);
     t2_on_flush(false,2,true,2,1);
     assert(t2_pending_prio_cnt==1 && t2_pending_ic_cnt==1);
-    assert(!t2_bucket_cnt[2] && t2_bucket_cnt[4]==4);
+    assert(!t2_bucket_cnt[2] && t2_bucket_cnt[P0_SLOTS]==4);
     pthread_mutex_lock(&t2_meta_lock);
     assert(!t2_t1_map_find(engine_p0_first(2)));
     assert(!t2_t1_map_find(3) && !t2_t1_map_find(engine_p0_first(1)+3));
