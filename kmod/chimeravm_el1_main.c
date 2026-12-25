@@ -593,7 +593,8 @@ static bool fast_call(struct chimera_dev *d, struct chimera_irq_fast *q,
         if (!a[2] && bm_uhci_fast_read(s, key, a[1], &r[0])) return true;
         {
             u32 svga_port = smp_load_acquire(&s->svga_port);
-            if (!svga_port || key != svga_port + 1 || a[1] != 4 ||
+            if (!svga_port) svga_port = BM_SELECTOR_PORT;
+            if (key != svga_port + 1 || a[1] != 4 ||
                 cpu >= BM_SELECTOR_CPUS || smp_load_acquire(&s->enabled) != BM_SELECTOR_MAGIC ||
                 !READ_ONCE(s->slot[cpu].pending)) return false;
         }
