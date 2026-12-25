@@ -1412,6 +1412,7 @@ static void stats_stop(void) {
 static uint64_t g_bochs_direct_gpa = 0;
 static void sync_bochs_direct_lfb(void);
 static void sync_ovmf_rom_direct(void);
+static void sync_ovmf_vars_direct(void);
 
 static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
     if (g_irq_fast && cpu >= 0 && cpu < CHIMERA_MAX_VCPUS &&
@@ -1664,7 +1665,15 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
                 bm_pflash_mmio_hit(gpa)) {
                 if (is_write) {
                     bm_pflash_write(gpa, sz, val);
-                    if (gpa >= 0xffc84000ULL) sync_ovmf_rom_direct();
+                    if (gpa >= 0xffc84000ULL) {
+                        sync_ovmf_rom_direct();
+                    } else if (bm_pflash_is_ovmf() && g_priv) {
+                        uint64_t sec_gpa = gpa & ~0xFFFULL;
+                        uint64_t sec_off = sec_gpa - BM_PFLASH_BASE;
+                        if (sec_off + 4096ULL <= 0x84000ULL)
+                            bm_pflash_vars_copy_sector(sec_gpa, g_priv + OFF_FW_ROM + sec_off);
+                        sync_ovmf_vars_direct();
+                    }
                 } else {
                     c->req_r[0] = bm_pflash_read(gpa, sz);
                 }
@@ -2173,6 +2182,7 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
 }
 
 static bool g_ovmf_rom_direct = false;
+static bool g_ovmf_vars_direct = false;
 
 static void sync_ovmf_rom_direct(void) {
     if (!bm_pflash_is_ovmf() || !g_priv) return;
@@ -2186,24 +2196,47 @@ static void sync_ovmf_rom_direct(void) {
     g_ovmf_rom_direct = want;
 }
 
+static void sync_ovmf_vars_direct(void) {
+    if (!bm_pflash_is_ovmf() || !g_priv) return;
+    const uint64_t lo = BM_PFLASH_BASE;
+    const size_t pages = 0x84000U >> 12;
+    bool want = bm_pflash_vars_is_array();
+    if (want == g_ovmf_vars_direct) return;
+    uint8_t flags = want ? (PI_CODE | PI_DIRECT) : 0;
+    memset(g_priv + OFF_PAGEINFO + (lo >> 12), flags, pages);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    g_ovmf_vars_direct = want;
+}
+
 static bool bind_reset_rom(void) {
     const uint64_t lo = bm_pflash_is_ovmf() ? 0xffc84000ULL : 0xfffc0000ULL;
     size_t len = 0;
     const uint8_t *p = bm_pflash_code_ptr(lo, &len);
     if (!p || len != (1ULL << 32) - lo) return false;
     volatile uint64_t *bm_env = (volatile uint64_t *)(g_priv + OFF_MON_DATA + 0x82000ULL);
-    if (bm_pflash_is_ovmf() && len <= FW_ROM_MAX_BYTES && g_info.priv_pa) {
-        memcpy(g_priv + OFF_FW_ROM, p, len);
-        bm_env[12] = lo;                         /* rom_gpa */
+    if (bm_pflash_is_ovmf() && BM_PFLASH_SIZE <= FW_ROM_MAX_BYTES && g_info.priv_pa) {
+        size_t vars_len = 0;
+        const uint8_t *vp = bm_pflash_vars_data(&vars_len);
+        if (vp && vars_len == 0x84000U)
+            memcpy(g_priv + OFF_FW_ROM, vp, vars_len);
+        else
+            memset(g_priv + OFF_FW_ROM, 0xff, 0x84000U);
+        memcpy(g_priv + OFF_FW_ROM + 0x84000U, p, len);
+        bm_env[12] = BM_PFLASH_BASE;             /* rom_gpa (0xFFC00000, 4 MiB VARS+CODE) */
         bm_env[13] = g_info.priv_pa + OFF_FW_ROM; /* rom_pa */
-        bm_env[14] = len;                        /* rom_size */
+        bm_env[14] = BM_PFLASH_SIZE;             /* rom_size (4 MiB) */
+        bm_env[15] = (!g_fw_debug && !g_explicit_fw) ? 1ULL : 0ULL; /* debugcon_silent */
         __atomic_thread_fence(__ATOMIC_RELEASE);
         g_ovmf_rom_direct = false;
+        g_ovmf_vars_direct = false;
         sync_ovmf_rom_direct();
+        sync_ovmf_vars_direct();
     } else {
         bm_env[14] = 0;
+        bm_env[15] = 0;
         __atomic_thread_fence(__ATOMIC_RELEASE);
         g_ovmf_rom_direct = false;
+        g_ovmf_vars_direct = false;
         memset(g_priv + OFF_PAGEINFO + (lo >> 12), PI_CODE, len >> 12);
     }
     tr_bind_xip(p, lo);

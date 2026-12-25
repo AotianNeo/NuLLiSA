@@ -17,6 +17,8 @@ bool     bm_pflash_active(void);
 bool     bm_pflash_is_ovmf(void);
 bool     bm_pflash_is_seabios(void);
 bool     bm_pflash_code_is_array(void);
+bool     bm_pflash_vars_is_array(void);
+bool     bm_pflash_vars_copy_sector(uint64_t gpa, void *dst_4k);
 bool     bm_pflash_mmio_hit(uint64_t gpa);
 bool     bm_pflash_array_read(uint64_t gpa, void *dst, size_t n);
 uint64_t bm_pflash_read(uint64_t gpa, int size);

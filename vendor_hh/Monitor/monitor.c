@@ -577,8 +577,10 @@ typedef struct {
     u64 rom_gpa;
     u64 rom_pa;
     u64 rom_size;
+    u64 debugcon_silent;
 } BmEnv;
 _Static_assert(__builtin_offsetof(BmEnv, rom_gpa) == 0x60, "BmEnv rom_gpa offset mismatch");
+_Static_assert(__builtin_offsetof(BmEnv, debugcon_silent) == 0x78, "BmEnv debugcon_silent offset mismatch");
 #define BM_ENV_VA (PRIV_VA + OFF_MON_DATA + 0x82000ULL)
 #define BM_ENV ((const BmEnv *)BM_ENV_VA)
 
@@ -2374,6 +2376,8 @@ static inline u32 view_mode(void) {
         m |= 32u;
     if (c->cr0 & 0xCULL)
         m |= 64u;
+    if (c->cpl != 3 && !(c->cr0 & (1ULL << 16)))
+        m |= 128u; /* supervisor CR0.WP=0: separate shadow view so WP toggles never flush shadow/code cache */
     return m;
 }
 
@@ -5704,6 +5708,39 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
     return true;
 }
 
+static void shadow_unmap_rom_region(u64 far, u64 gpa) {
+    LOCK_REQUIRED();
+    const BmEnv *e = BM_ENV;
+    /* Fast path for 1:1 identity-mapped 4 MiB flash window (0xFFC00000..0xFFFFFFFF) during PEI/DXE/BDS:
+     * clear PTE_VALID on the affected sub-range only (preserving PTE_X_MARK and all RAM/code cache). */
+    if (e->rom_gpa == 0xFFC00000ULL && e->rom_size == 0x00400000ULL && (far & ~0xFFFULL) == (gpa & ~0xFFFULL)) {
+        bool is_vars = gpa < 0xFFC84000ULL;
+        for (u32 vi = 0; vi < view_count; vi++) {
+            if (views[vi].valid != 1) continue;
+            u64 *l3 = (u64 *)views[vi].root0;
+            if (!is_table_desc(l3[0])) continue;
+            u64 *l2 = (u64 *)IPA_TO_VA(l3[0] & PTE_ADDR);
+            if (!is_table_desc(l2[3])) continue;
+            u64 *l1 = (u64 *)IPA_TO_VA(l2[3] & PTE_ADDR);
+            if (is_table_desc(l1[510])) {
+                u64 *l0 = (u64 *)IPA_TO_VA(l1[510] & PTE_ADDR);
+                u32 k0 = is_vars ? 0u : 132u;
+                u32 k1 = is_vars ? 132u : 512u;
+                for (u32 k = k0; k < k1; k++)
+                    if (l0[k] & 1u) l0[k] &= PTE_X_MARK;
+            }
+            if (!is_vars && is_table_desc(l1[511])) {
+                u64 *l0 = (u64 *)IPA_TO_VA(l1[511] & PTE_ADDR);
+                for (u32 k = 0; k < 512u; k++)
+                    if (l0[k] & 1u) l0[k] &= PTE_X_MARK;
+            }
+        }
+        tlbi_all();
+        return;
+    }
+    shadow_drop_all();
+}
+
 // Only a negative lookup proves disjointness. No writer bit is required:
 // a remote writer need not have any code on the target frame. Unbounded
 // blocks and dynamic watches publish all ones. Never index fine above 12 GiB.
@@ -6230,7 +6267,7 @@ static void handle_data_abort(bool lower) {
         }
         if (write && is_ro_direct(w.gpa) && !is_direct(w.gpa)) {
             mon_lock();
-            shadow_drop_all();
+            shadow_unmap_rom_region(far, w.gpa);
             mon_unlock();
         }
         arm_finish(&a, r);
@@ -8290,17 +8327,10 @@ static void do_mov_cr_write(void) {
             if ((v & 0x80000001ULL) != 0x80000001ULL)
                 stop(STOP_UNSUPPORTED, here, 10, v, 0); // paging or protection off
             u64 old_cr0 = c->cr0;
-            if ((old_cr0 ^ v) & (1ULL << 16)) {
-                c->cr0 = v;
-                mon_lock();
-                shadow_drop_all();
-                mon_unlock();
-            } else {
-                c->cr0 = v;
-            }
+            c->cr0 = v;
             fp_trap_sync();
             mon_sync_fp_mode();
-            if ((old_cr0 ^ v) & 0xCULL) {
+            if ((old_cr0 ^ v) & (0xCULL | (1ULL << 16))) {
                 view_switch(cr3_key(c->cr3), view_mode());
                 u64 next = next_rip_lit();
                 if (c->hybrid && dr_state_needs_tcg(c->dr))
@@ -11579,6 +11609,10 @@ void mon_sync(void) {
                             break;
                         }
                     }
+                }
+                if (!c->hybrid && port == 0x402u && BM_ENV->debugcon_silent) {
+                    if (n == SVC_IN) c->x[R_S0] = 0xFFULL;
+                    break;
                 }
                 // The normal IOPL and string checks above still apply.
                 if (!c->hybrid && io_sz == 4 && (u32)(port - BM_SELECTOR_PORT) <= 8U) {

@@ -136,6 +136,31 @@ bool bm_pflash_code_is_array(void) {
     return arr;
 }
 
+bool bm_pflash_vars_is_array(void) {
+    bm_spin_lock(&lock);
+    bool arr = flash.type == OVMF && flash.vars.len > 0 && flash.vars.mode == ARRAY;
+    bm_spin_unlock(&lock);
+    return arr;
+}
+
+static Chip *high_chip(uint64_t gpa, size_t *offset);
+
+bool bm_pflash_vars_copy_sector(uint64_t gpa, void *dst_4k) {
+    bm_spin_lock(&lock);
+    size_t off = 0;
+    Chip *chip = high_chip(gpa, &off);
+    bool ok = false;
+    if (flash.type == OVMF && chip == &flash.vars) {
+        size_t sec = off & ~(size_t)(SECTOR - 1);
+        if (sec + SECTOR <= chip->len) {
+            memcpy(dst_4k, chip->data + sec, SECTOR);
+            ok = true;
+        }
+    }
+    bm_spin_unlock(&lock);
+    return ok;
+}
+
 static bool low_window(uint64_t gpa) {
     return gpa >= BM_PFLASH_LOW_BASE && gpa < LOW_TOP;
 }
