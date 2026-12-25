@@ -159,6 +159,8 @@ static inline bool smc_try_write(uint32_t *gate) {
 #define NOTE_SUMMARY_WORDS ((16ULL << 20) >> (NOTE_SUMMARY_SHIFT + 6U)) // 4096 u64 words = 32 KiB (covers 64 GiB RAM)
 #define OFF_NOTE_RING (1000ULL << 20)
 #define OFF_NOTE_SUMMARY (OFF_NOTE_RING + (64ULL << 10))
+#define OFF_FW_ROM (1008ULL << 20) // 4 MiB RO direct-mapped firmware ROM backing (1008..1012 MiB < OFF_HASH)
+#define FW_ROM_MAX_BYTES (4ULL << 20)
 #define T2_SAMPLE_RING 64U
 #define T2_MAX_STK_SLOTS 2U
 #define T2_MAX_STK_SLOTS_32 8U
@@ -248,7 +250,8 @@ _Static_assert(OFF_PCMAP_T2 + 2ULL * T2_PCMAP_ENTRIES * 4ULL <= OFF_SMC_MAX, "OF
 _Static_assert(OFF_SMC_HITS + (16ULL << 20) <= OFF_NOTE_RING, "OFF_SMC_HITS runs past OFF_NOTE_RING");
 _Static_assert((NOTE_RING_CAP & NOTE_RING_MASK) == 0, "NOTE_RING_CAP must be a power of two");
 _Static_assert(OFF_NOTE_RING + (uint64_t)NOTE_RING_CAP * sizeof(uint32_t) <= OFF_NOTE_SUMMARY, "OFF_NOTE_RING runs past OFF_NOTE_SUMMARY");
-_Static_assert(OFF_NOTE_SUMMARY + (uint64_t)NOTE_SUMMARY_WORDS * sizeof(uint64_t) <= OFF_HASH, "OFF_NOTE_SUMMARY runs past OFF_HASH");
+_Static_assert(OFF_NOTE_SUMMARY + (uint64_t)NOTE_SUMMARY_WORDS * sizeof(uint64_t) <= OFF_FW_ROM, "OFF_NOTE_SUMMARY runs past OFF_FW_ROM");
+_Static_assert(OFF_FW_ROM + FW_ROM_MAX_BYTES <= OFF_HASH, "OFF_FW_ROM runs past OFF_HASH");
 _Static_assert(OFF_CTX + MAX_VCPUS * CTX_SLOT <= OFF_PIC_TABLE, "vCPU contexts overlap OFF_PIC_TABLE");
 _Static_assert(OFF_PIC_TABLE + PIC_TABLE_BYTES <= OFF_CTX_END, "OFF_PIC_TABLE exceeds OFF_CTX_END");
 _Static_assert(OFF_FEX_L1 - OFF_CTX == (4ULL << 20), "OFF_FEX_L1 must remain exactly 4 MiB past OFF_CTX for vectors.s and L1 inline probes");

@@ -1411,6 +1411,7 @@ static void stats_stop(void) {
 
 static uint64_t g_bochs_direct_gpa = 0;
 static void sync_bochs_direct_lfb(void);
+static void sync_ovmf_rom_direct(void);
 
 static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
     if (g_irq_fast && cpu >= 0 && cpu < CHIMERA_MAX_VCPUS &&
@@ -1661,8 +1662,12 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
             uint64_t usz = (uint64_t)sz;
             if (gpa >= BM_PFLASH_BASE && gpa <= (1ULL << 32) - usz &&
                 bm_pflash_mmio_hit(gpa)) {
-                if (is_write) bm_pflash_write(gpa, sz, val);
-                else c->req_r[0] = bm_pflash_read(gpa, sz);
+                if (is_write) {
+                    bm_pflash_write(gpa, sz, val);
+                    if (gpa >= 0xffc84000ULL) sync_ovmf_rom_direct();
+                } else {
+                    c->req_r[0] = bm_pflash_read(gpa, sz);
+                }
                 return;
             }
             if (bm_bochs_vga_mmio_hit(gpa)) {
@@ -2167,12 +2172,40 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
     }
 }
 
+static bool g_ovmf_rom_direct = false;
+
+static void sync_ovmf_rom_direct(void) {
+    if (!bm_pflash_is_ovmf() || !g_priv) return;
+    const uint64_t lo = 0xffc84000ULL;
+    const size_t pages = (size_t)(((1ULL << 32) - lo) >> 12);
+    bool want = bm_pflash_code_is_array();
+    if (want == g_ovmf_rom_direct) return;
+    uint8_t flags = want ? (PI_CODE | PI_DIRECT) : PI_CODE;
+    memset(g_priv + OFF_PAGEINFO + (lo >> 12), flags, pages);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    g_ovmf_rom_direct = want;
+}
+
 static bool bind_reset_rom(void) {
     const uint64_t lo = bm_pflash_is_ovmf() ? 0xffc84000ULL : 0xfffc0000ULL;
     size_t len = 0;
     const uint8_t *p = bm_pflash_code_ptr(lo, &len);
     if (!p || len != (1ULL << 32) - lo) return false;
-    memset(g_priv + OFF_PAGEINFO + (lo >> 12), PI_CODE, len >> 12);
+    volatile uint64_t *bm_env = (volatile uint64_t *)(g_priv + OFF_MON_DATA + 0x82000ULL);
+    if (bm_pflash_is_ovmf() && len <= FW_ROM_MAX_BYTES && g_info.priv_pa) {
+        memcpy(g_priv + OFF_FW_ROM, p, len);
+        bm_env[12] = lo;                         /* rom_gpa */
+        bm_env[13] = g_info.priv_pa + OFF_FW_ROM; /* rom_pa */
+        bm_env[14] = len;                        /* rom_size */
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        g_ovmf_rom_direct = false;
+        sync_ovmf_rom_direct();
+    } else {
+        bm_env[14] = 0;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        g_ovmf_rom_direct = false;
+        memset(g_priv + OFF_PAGEINFO + (lo >> 12), PI_CODE, len >> 12);
+    }
     tr_bind_xip(p, lo);
     return true;
 }
@@ -2739,8 +2772,8 @@ static uint8_t *build_ovmf_vars_template(size_t vars_len) {
         static const uint8_t ftw_hdr[0x20] = {
             /* Signature = gEdkiiWorkingBlockSignatureGuid */
             0x2b,0x29,0x58,0x9e,0x68,0x7c,0x7d,0x49,0xa0,0xce,0x65,0x00,0xfd,0x9f,0x1b,0x95,
-            /* Crc=0x77681b86, State=0xfe (Valid), Reserved=0xffffff, WriteQueueSize=0x0fe0 */
-            0x86,0x1b,0x68,0x77,0xfe,0xff,0xff,0xff,0xe0,0x0f,0x00,0x00,0x00,0x00,0x00,0x00,
+            /* Crc=0x642caf2c (EDK2 CRC32 with Crc=0xffffffff, State=0xff), State=0xfe (Valid), Reserved=0xffffff, WriteQueueSize=0x0fe0 */
+            0x2c,0xaf,0x2c,0x64,0xfe,0xff,0xff,0xff,0xe0,0x0f,0x00,0x00,0x00,0x00,0x00,0x00,
         };
         static const uint8_t global_guid[16] = {
             0x61,0xdf,0xe4,0x8b,0xca,0x93,0xd2,0x11,0xaa,0x0d,0x00,0xe0,0x98,0x03,0x2b,0x8c
@@ -2961,6 +2994,7 @@ static bool start_firmware(EngineCtx *bsp) {
     fprintf(stderr, "[%s] reset FFFFFFF0\n", name);
     BmBiosCpu state;
     BmFwExecStats st;
+    bm_pc_set_firmware_pic(true);
     bm_pc_reset_phase(true);
     int rc = bm_fw_exec_run_stats(packed_ram, g_ram_size, &ops, bsp, &state,
                                   5000000000ULL, &st);

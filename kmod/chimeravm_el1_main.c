@@ -138,7 +138,10 @@ struct ch_env {
     u64 mon_mair;
     u64 mon_sctlr;
     u64 has_entso;
-    u64 rsvd[20]; /* aligns cpu[0] at +0x100 */
+    u64 rom_gpa;
+    u64 rom_pa;
+    u64 rom_size;
+    u64 rsvd[17]; /* aligns cpu[0] at +0x100 */
     struct ch_cpu_save cpu[CHIMERA_MAX_VCPUS];
 };
 static_assert(sizeof(struct ch_env) == 0x1100, "ch_env must end at 0x83100");

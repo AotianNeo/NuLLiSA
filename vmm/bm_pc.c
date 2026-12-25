@@ -64,7 +64,7 @@ void bm_pc_set_pci_addr(uint32_t val) {
 
 /* 8259A PIC */
 static uint8_t master_base = 8, master_init, slave_base = 0x70, slave_init;
-static bool firmware_pic;
+static bool firmware_pic, reset_phase;
 static uint8_t g_pic_imr[2] = {0xFF, 0xFF};
 static uint8_t g_elcr[2] = {0, 0};
 
@@ -579,6 +579,7 @@ void bm_pc_init(void) {
     master_base = 8;
     master_init = 0;
     firmware_pic = false;
+    reset_phase = false;
     slave_base = 0x70;
     slave_init = 0;
     g_pic_imr[0] = g_pic_imr[1] = 0xff;
@@ -625,7 +626,15 @@ void bm_pc_init(void) {
     g_mtrr_def = 0x00000C06ULL;
 }
 
-void bm_pc_reset_phase(bool enabled) { firmware_pic = enabled; }
+void bm_pc_reset_phase(bool enabled) {
+    reset_phase = enabled;
+    if (enabled) firmware_pic = true;
+}
+
+void bm_pc_set_firmware_pic(bool enabled) {
+    firmware_pic = enabled;
+    if (!enabled) reset_phase = false;
+}
 
 static void fw_cmos_byte(unsigned reg, uint8_t value) {
     g_cmos[reg] = value;
@@ -1405,12 +1414,14 @@ static uint32_t ps2_irq_vector(int irq, uint64_t *route_out) {
     if (irq == 1) {
         if (g_pic_imr[0] & 0x02U) return 0;
         uint32_t vec = (uint32_t)master_base + 1U;
+        if (!reset_phase && vec < 0x10U) return 0;
         if (route_out) *route_out = vec;
         return vec;
     }
     if (irq == 12) {
         if ((g_pic_imr[0] & 0x04U) || (g_pic_imr[1] & 0x10U)) return 0;
         uint32_t vec = (uint32_t)slave_base + 4U;
+        if (!reset_phase && vec < 0x10U) return 0;
         if (route_out) *route_out = vec;
         return vec;
     }
@@ -1560,12 +1571,14 @@ uint32_t bm_pc_poll_irq_devs(bool if_open, uint32_t dev_irq_mask, uint64_t *redi
             }
         }
     }
-    if (firmware_pic && (g_ioapic_redir[2] & 0x10000ULL) && !(g_pic_imr[0] & 1)) {
+    if (firmware_pic && (g_ioapic_redir[2] & 0x10000ULL) && !(g_pic_imr[0] & 1) &&
+        (reset_phase || master_base >= 0x10U)) {
         uint64_t tick = pit_ticks_now();
         uint64_t reload = g_pit_reload[0] ? g_pit_reload[0] : 65536ULL;
         if (tick - g_pit_last_irq_tick >= reload) {
             g_pit_last_irq_tick = tick;
             g_irq_inj_cnt++;
+            if (redir_out) *redir_out = master_base;
             return master_base;
         }
     }
@@ -1674,8 +1687,20 @@ uint32_t bm_pc_next_timer_us_devs(uint32_t dev_irq_mask) {
         }
     }
 
-    /* PIT ch0 (IRQ2) */
-    if (g_pit_reload[0] != 0 && !(g_ioapic_redir[2] & 0x10000ULL) && (g_ioapic_redir[2] & 0xFFULL) >= 0x10) {
+    /* PIT ch0 (IRQ2 / legacy PIC IRQ0) */
+    if (firmware_pic && (g_ioapic_redir[2] & 0x10000ULL) && !(g_pic_imr[0] & 1) &&
+        (reset_phase || master_base >= 0x10U)) {
+        uint64_t pnow = pit_ticks_now();
+        uint64_t reload = g_pit_reload[0] ? g_pit_reload[0] : 65536ULL;
+        uint64_t pel = pnow - g_pit_last_irq_tick;
+        if (pel >= reload) {
+            best_us = 0;
+        } else {
+            uint64_t d = ((uint64_t)(reload - pel) * 1000000ULL) / 1193182ULL;
+            if (d == 0) d = 1ULL;
+            if (d < best_us) best_us = d;
+        }
+    } else if (g_pit_reload[0] != 0 && !(g_ioapic_redir[2] & 0x10000ULL) && (g_ioapic_redir[2] & 0xFFULL) >= 0x10) {
         uint64_t pnow = pit_ticks_now();
         uint64_t pel = pnow - g_pit_last_irq_tick;
         if (pel >= g_pit_reload[0]) {

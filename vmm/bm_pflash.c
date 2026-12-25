@@ -129,6 +129,13 @@ bool bm_pflash_is_seabios(void) {
     return seabios;
 }
 
+bool bm_pflash_code_is_array(void) {
+    bm_spin_lock(&lock);
+    bool arr = flash.type == OVMF && flash.code.mode == ARRAY;
+    bm_spin_unlock(&lock);
+    return arr;
+}
+
 static bool low_window(uint64_t gpa) {
     return gpa >= BM_PFLASH_LOW_BASE && gpa < LOW_TOP;
 }

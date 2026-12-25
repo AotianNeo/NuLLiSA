@@ -573,7 +573,12 @@ typedef struct {
     u64 fb_gpa;
     u64 fb_pa;
     u64 fb_size;
+    u64 _kern_rsvd[6]; /* host_ttbr0..has_entso in struct ch_env */
+    u64 rom_gpa;
+    u64 rom_pa;
+    u64 rom_size;
 } BmEnv;
+_Static_assert(__builtin_offsetof(BmEnv, rom_gpa) == 0x60, "BmEnv rom_gpa offset mismatch");
 #define BM_ENV_VA (PRIV_VA + OFF_MON_DATA + 0x82000ULL)
 #define BM_ENV ((const BmEnv *)BM_ENV_VA)
 
@@ -663,11 +668,17 @@ static inline void bm_fio_rtc_update_regc_locked(volatile BmFastIo *fio, u64 now
     fio->rtc_irq_flags = (u8)irq_flags;
     fio->rtc_irq_pending = irq_pend;
 }
+static inline bool is_ro_direct(u64 gpa) {
+    const BmEnv *e = BM_ENV;
+    return e->rom_size && gpa >= e->rom_gpa && gpa < e->rom_gpa + e->rom_size;
+}
 static inline u64 bm_gpa_to_pa(u64 gpa) {
     u64 page = gpa & ~0xFFFULL;
     const BmEnv *e = BM_ENV;
     if (e->fb_size && page >= e->fb_gpa && page < e->fb_gpa + e->fb_size)
         return e->fb_pa + (page - e->fb_gpa);
+    if (e->rom_size && page >= e->rom_gpa && page < e->rom_gpa + e->rom_size)
+        return e->rom_pa + (page - e->rom_gpa);
     return bm_dma(page, e->ram_pa, c->ram_size);
 }
 static inline u64 bm_pa_to_gpa(u64 pa) {
@@ -675,6 +686,8 @@ static inline u64 bm_pa_to_gpa(u64 pa) {
     const BmEnv *e = BM_ENV;
     if (e->fb_size && page >= e->fb_pa && page < e->fb_pa + e->fb_size)
         return e->fb_gpa + (page - e->fb_pa);
+    if (e->rom_size && page >= e->rom_pa && page < e->rom_pa + e->rom_size)
+        return e->rom_gpa + (page - e->rom_pa);
     if (page < e->ram_pa) return ~0ULL;
     u64 off = page - e->ram_pa;
     return off < BM_LOW_RAM_LIMIT ? off : off + BM_RAM_GAP;
@@ -2825,7 +2838,7 @@ static u64 *shadow_install(View *v, u64 va, const Walk *w, bool want_write) {
         return slot;
     u64 pte = bm_gpa_to_pa(gpa) | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (old & PTE_X_MARK);
     bool writable = w->write && w->dirty;
-    if (writable && (pi & (PI_CODE | PI_PT)))
+    if (writable && ((pi & (PI_CODE | PI_PT)) || is_ro_direct(gpa)))
         writable = false;
     pte |= writable ? AP_RW : AP_RO;
     if ((old & 1) && (old & AP_RO) == AP_RW && (bm_pa_to_gpa(old & PTE_ADDR)) != gpa)
@@ -4685,12 +4698,13 @@ static void hybrid_apic_eoi_fast(bool *did_fast) {
 }
 
 static void shadow_prefetch_l0(const Walk *w, u64 far, u64 *installed, u8 pi) {
-    if (is_block_desc(*installed) || (pi & PI_DIRECT) || (w->leaf_level != 0 && w->leaf_level != 1))
+    bool ro_rom = is_ro_direct(w->gpa);
+    if (is_block_desc(*installed) || ((pi & PI_DIRECT) && !ro_rom) || (w->leaf_level != 0 && w->leaf_level != 1))
         return;
     u64 *shadow_l0 = (u64 *)((u64)installed & ~0xfffULL);
     u32 idx = (u32)((far >> 12) & 0x1ffu);
     u32 win_start = idx & ~31u, win_end = win_start + 32u;
-    if (w->walk_mode != 2 && !(c->hugepages_disabled & 2u)) {
+    if (!ro_rom && w->walk_mode != 2 && !(c->hugepages_disabled & 2u)) {
         // Also try coalescing the sibling 64 KiB half of this 128 KiB window into PTE_CONT before 4 KiB prefetch.
         u32 other = (idx & ~15u) ^ 16u;
         if (!shadow_l0[other]) {
@@ -4749,12 +4763,13 @@ static void shadow_prefetch_l0(const Walk *w, u64 far, u64 *installed, u8 pi) {
             if (c->cpl == 3 && !(ge & X_US))
                 continue;
             u64 ngpa = ge & X_ADDR;
-            if (ngpa >= c->ram_size)
+            bool nrom = is_ro_direct(ngpa);
+            if (!nrom && ngpa >= c->ram_size)
                 continue;
-            u8 npi = page_info[ngpa >> 12];
-            if (!(npi & PI_RAM))
+            u8 npi = ngpa < PRIV_IPA ? page_info[ngpa >> 12] : 0;
+            if (nrom ? !(npi & PI_DIRECT) : !(npi & PI_RAM))
                 continue;
-            bool nwritable = upper_write && (ge & X_RW) && (ge & X_D) && !(npi & (PI_CODE | PI_PT));
+            bool nwritable = !nrom && upper_write && (ge & X_RW) && (ge & X_D) && !(npi & (PI_CODE | PI_PT));
             u32 pnode = 0;
             if (nwritable && !(npi & PI_DIRECT)) {
                 pnode = rmap_node_alloc_try();
@@ -4772,12 +4787,13 @@ static void shadow_prefetch_l0(const Walk *w, u64 far, u64 *installed, u8 pi) {
             if (j == idx || shadow_l0[j])
                 continue;
             u64 ngpa = base_gpa + ((u64)j << 12);
-            if (ngpa >= c->ram_size)
+            bool nrom = is_ro_direct(ngpa);
+            if (!nrom && ngpa >= c->ram_size)
                 continue;
-            u8 npi = page_info[ngpa >> 12];
-            if (!(npi & PI_RAM))
+            u8 npi = ngpa < PRIV_IPA ? page_info[ngpa >> 12] : 0;
+            if (nrom ? !(npi & PI_DIRECT) : !(npi & PI_RAM))
                 continue;
-            bool nwritable = lw && !(npi & (PI_CODE | PI_PT));
+            bool nwritable = !nrom && lw && !(npi & (PI_CODE | PI_PT));
             u32 pnode = 0;
             if (nwritable && !(npi & PI_DIRECT)) {
                 pnode = rmap_node_alloc_try();
@@ -4984,7 +5000,7 @@ static bool handle_data_abort_fill_concurrent(View *v, u64 far, const Walk *w_in
         __atomic_store_n(&d0->writes, 0u, __ATOMIC_RELAXED);
     u64 *slot = &shadow_l0[(far >> 12) & 0x1ffu];
     u64 old = *slot;
-    bool writable = wp->write && wp->dirty && !(pi & (PI_CODE | PI_PT));
+    bool writable = wp->write && wp->dirty && !(pi & (PI_CODE | PI_PT)) && !is_ro_direct(gpa);
     bool need_rmap = writable && gpa < c->ram_size && !(pi & PI_DIRECT);
     u32 rnode = 0;
 
@@ -6026,7 +6042,7 @@ static void handle_data_abort(bool lower) {
         raise_pf(far, w.fault_err, rip_here(c->elr));
         return;
     }
-    if (!is_ram(w.gpa) && !is_direct(w.gpa)) { // device hole: emulate the ARM access itself, so all x86 forms of a move or RMW work
+    if ((!is_ram(w.gpa) && !is_direct(w.gpa)) || (write && is_ro_direct(w.gpa))) { // device hole or write to RO direct ROM: emulate via MMIO
         if (in_rep_stub(c->elr)) { // string instruction on a device: back to the plain per-element loop
             c->elr = c->x[R_LR];
             return;
@@ -6211,6 +6227,11 @@ static void handle_data_abort(bool lower) {
                 me->hybrid_apic_ver_val = (u32)r;
                 me->hybrid_apic_ver_cached = 1;
             }
+        }
+        if (write && is_ro_direct(w.gpa) && !is_direct(w.gpa)) {
+            mon_lock();
+            shadow_drop_all();
+            mon_unlock();
         }
         arm_finish(&a, r);
         return;
