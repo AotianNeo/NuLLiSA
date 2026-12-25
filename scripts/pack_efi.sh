@@ -115,8 +115,9 @@ for tok in $(cat /proc/cmdline 2>/dev/null); do
   case "$tok" in
     CHIMERA_AOT=*|CHIMERA_AOT_MAX_MB=*) export "$tok" ;;
     CHIMERA_BATT_MOCK=*) export CHIMERA_BATT_MOCK="${tok#*=}" ;;
-    chimeravm_fw=native|chimeravm_fw=ovmf|chimeravm_fw=seabios) set -- "$@" "--fw=${tok#*=}" ;;
+    chimeravm_fw=native|chimeravm_fw=ovmf|chimeravm_fw=ovmf-shell|chimeravm_fw=seabios) set -- "$@" "--fw=${tok#*=}" ;;
     chimeravm_fw=*) echo "Invalid firmware selection $tok" >&2; exit 2 ;;
+    chimeravm_fw_debug=*) export CHIMERA_FW_DEBUG="${tok#*=}" ;;
     chimeravm_cpus=*) set -- "$@" --cpus "${tok#chimeravm_cpus=}" ;;
     chimeravm_avx2=0) set -- "$@" --no-avx2 ;;
     chimeravm_avx2=1) set -- "$@" --avx2 ;;

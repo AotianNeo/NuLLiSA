@@ -576,9 +576,11 @@ static bool pop_uefi_key(uint16_t *sc_out, uint16_t *un_out) {
 #include "uefi_nvram.inc"
 static FirmwareMode picker_choice;
 static bool picker_optical;
+static bool picker_efi_shell;
 static bool picker_force_native;
 FirmwareMode bm_picker_firmware(void) { return picker_choice; }
 bool bm_picker_boot_optical(void) { return picker_optical; }
+bool bm_picker_efi_shell(void) { return picker_efi_shell; }
 void bm_uefi_x64_set_force_native(bool force) { picker_force_native = force; }
 #include "uefi_options.inc"
 #include "uefi_input.inc"
@@ -934,6 +936,10 @@ static int run_uefi_boot_menu(bool force) {
         }
         int a = action(&m, key, uefi_now_ns());
         if (a == SHELL) {
+            if (!picker_force_native && fw_image_available("ovmf_code.fd")) {
+                bmenu_close_io(&m);
+                return SELECTION_EDK2_SHELL;
+            }
             if (edk2_shell_load_cached()) {
                 fprintf(stderr, "[UEFI-BOOT] launching full EDK2 UEFI Shell (shellx64.efi)\n");
                 bmenu_close_io(&m);
@@ -1537,6 +1543,7 @@ bool bm_uefi_x64_init(uint8_t *guest_ram, uint64_t guest_ram_size,
                       uint64_t *entry_rip_out, uint64_t *img_handle_out, uint64_t *sys_table_out) {
     picker_choice = FW_NATIVE;
     picker_optical = false;
+    picker_efi_shell = false;
     g_ram = guest_ram;
     g_ram_size = guest_ram_size;
     g_fb_gpa = fb_gpa;
@@ -1645,6 +1652,13 @@ bool bm_uefi_x64_init(uint8_t *guest_ram, uint64_t guest_ram_size,
     if (selection < 0) selection = run_uefi_boot_menu(force_menu);
     if (selection == SELECTION_DIRECT_OVMF || selection == SELECTION_DIRECT_SEABIOS) {
         picker_choice = (selection == SELECTION_DIRECT_OVMF) ? FW_OVMF : FW_SEABIOS;
+        return true;
+    }
+    if (selection == SELECTION_EDK2_SHELL && !picker_force_native && fw_image_available("ovmf_code.fd")) {
+        picker_choice = FW_OVMF;
+        picker_efi_shell = true;
+        picker_optical = false;
+        fprintf(stderr, "[UEFI-BOOT] routing EFI Shell -> EDK2 OVMF Internal Shell\n");
         return true;
     }
     bool edk2_shell_boot = (selection == SELECTION_EDK2_SHELL && g_edk2_shell_buf && g_edk2_shell_sz >= 0x100);

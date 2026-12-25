@@ -126,9 +126,12 @@ static LinuxCpuTopology g_topology;
 static FirmwareMode fw = FW_NATIVE;
 static bool g_explicit_fw = false;
 static bool g_picker_optical = false;
+static bool g_picker_efi_shell = false;
+static bool g_fw_debug = false;
 static FirmwareMode parse_firmware(const char *s) {
     if (s && !strcmp(s, "native")) return FW_NATIVE;
     if (s && !strcmp(s, "ovmf")) return FW_OVMF;
+    if (s && !strcmp(s, "ovmf-shell")) { g_picker_efi_shell = true; return FW_OVMF; }
     if (s && !strcmp(s, "seabios")) return FW_SEABIOS;
     fprintf(stderr, "invalid --fw value %s\n", s ? s : "(missing)");
     exit(2);
@@ -588,8 +591,12 @@ static bool publish_firmware_tables(uint8_t *packed) {
 #undef ADD
     bm_acpi_blobs_free(&b);
     if (!ok) return false;
+    uint16_t menu_wait = 0;
+    if (!bm_fwcfg_add_file("etc/boot-menu-wait", &menu_wait, sizeof(menu_wait))) return false;
     if (fw == FW_OVMF) {
-        const char *bo = g_picker_optical
+        const char *bo = g_picker_efi_shell
+            ? "HALT\n"
+            : g_picker_optical
             ? "/pci@i0cf8/pci8086,2922@2/drive@2/disk@0\n/pci@i0cf8/pci8086,2922@2/drive@1/disk@0\n"
             : "/pci@i0cf8/pci8086,2922@2/drive@1/disk@0\n/pci@i0cf8/pci8086,2922@2/drive@2/disk@0\n";
         if (!bm_fwcfg_add_file("bootorder", bo, (uint32_t)strlen(bo))) return false;
@@ -1793,8 +1800,18 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
             if (bm_vmware_bd_handle(c, port, sz, is_write)) return;
         }
         if (fw != FW_NATIVE && (port == 0x402 || port == 0xe9 || port == 0xf4)) {
-            if (is_write && port != 0xf4) fputc((int)(val & 255U), stderr);
-            if (!is_write) c->req_r[0] = port == 0x402 ? 0xe9 : 0xff;
+            bool debugcon_on = (fw == FW_SEABIOS) || g_fw_debug || g_explicit_fw;
+            if (is_write && port != 0xf4 && (port != 0x402 || debugcon_on)) {
+                static char dbg_buf[256];
+                static size_t dbg_len = 0;
+                char ch = (char)(val & 255U);
+                dbg_buf[dbg_len++] = ch;
+                if (ch == '\n' || dbg_len >= sizeof(dbg_buf)) {
+                    fwrite(dbg_buf, 1, dbg_len, stderr);
+                    dbg_len = 0;
+                }
+            }
+            if (!is_write) c->req_r[0] = (port == 0x402 && debugcon_on) ? 0xe9 : 0xff;
             return;
         }
         if (is_write) {
@@ -2551,6 +2568,8 @@ static void parse_cmdline_flags(int argc, char **argv, const char **disk_out, co
             if (strstr(buf, "chimeravm_t2=0")) g_enable_t2 = false;
             if (strstr(buf, "chimeravm_svga3=1")) g_enable_svga3_pt = true;
             if (strstr(buf, "chimeravm_svga3=0")) g_enable_svga3_pt = false;
+            if (strstr(buf, "chimeravm_fw_debug=1")) g_fw_debug = true;
+            if (strstr(buf, "chimeravm_fw_debug=0")) g_fw_debug = false;
             if ((p = strstr(buf, "chimeravm_pt=")) != NULL) {
                 char ptbuf[256];
                 size_t k = 0;
@@ -2666,10 +2685,36 @@ static uint8_t *read_fd_image(const char *name, size_t len) {
     if (!ok) { free(buf); fprintf(stderr, "[FW] bad length %s\n", path); return NULL; }
     return buf;
 }
+static void ovmf_vars_append(uint8_t *nv, size_t *pos, const char *name,
+                             const uint8_t guid[16], uint32_t attrs,
+                             const void *data, size_t data_len) {
+    size_t nchars = strlen(name) + 1U;
+    size_t name_sz = nchars * 2U;
+    size_t hdr_sz = 0x3CU;
+    size_t end = (*pos + hdr_sz + name_sz + data_len + 3U) & ~3U;
+    if (end > 0x40000U) return;
+    uint8_t *p = nv + *pos;
+    memset(p, 0, hdr_sz);
+    p[0] = 0xAA; p[1] = 0x55; /* VARIABLE_DATA */
+    p[2] = 0x3F;              /* VAR_ADDED */
+    memcpy(p + 0x04, &attrs, 4);
+    uint32_t ns32 = (uint32_t)name_sz, ds32 = (uint32_t)data_len;
+    memcpy(p + 0x24, &ns32, 4);
+    memcpy(p + 0x28, &ds32, 4);
+    memcpy(p + 0x2C, guid, 16);
+    uint8_t *np = p + hdr_sz;
+    for (size_t i = 0; i < nchars; i++) {
+        np[i * 2U] = (uint8_t)name[i];
+        np[i * 2U + 1U] = 0;
+    }
+    if (data_len) memcpy(np + name_sz, data, data_len);
+    *pos = end;
+}
 static uint8_t *build_ovmf_vars_template(size_t vars_len) {
-    /* Standard EDK2 OVMF 4M blank NVRAM layout (528 KiB = 0x84000):
-     *   0x00000..0x3ffff: NV_VARIABLE_STORE (FV header 0x48 + VariableStoreHeader 0x1c)
-     *   0x40000..0x41fff: NV_FTW_WORKING (32B working block header, WriteQueueSize=0x1fe0)
+    /* Standard EDK2 OVMF 4M NVRAM layout (528 KiB = 0x84000):
+     *   0x00000..0x3ffff: NV_VARIABLE_STORE (FV header 0x48 + VariableStoreHeader 0x1c + vars)
+     *   0x40000..0x40fff: EventLog (4 KiB, all 0xff)
+     *   0x41000..0x41fff: NV_FTW_WORKING (32B working block header, WriteQueueSize=0x0fe0)
      *   0x42000..0x83fff: NV_FTW_SPARE (all 0xff) */
     uint8_t *nv = malloc(vars_len);
     if (!nv) return NULL;
@@ -2694,11 +2739,46 @@ static uint8_t *build_ovmf_vars_template(size_t vars_len) {
         static const uint8_t ftw_hdr[0x20] = {
             /* Signature = gEdkiiWorkingBlockSignatureGuid */
             0x2b,0x29,0x58,0x9e,0x68,0x7c,0x7d,0x49,0xa0,0xce,0x65,0x00,0xfd,0x9f,0x1b,0x95,
-            /* Crc=0x03f233e2, State=0xfe (Valid), Reserved=0xffffff, WriteQueueSize=0x1fe0 */
-            0xe2,0x33,0xf2,0x03,0xfe,0xff,0xff,0xff,0xe0,0x1f,0x00,0x00,0x00,0x00,0x00,0x00,
+            /* Crc=0x77681b86, State=0xfe (Valid), Reserved=0xffffff, WriteQueueSize=0x0fe0 */
+            0x86,0x1b,0x68,0x77,0xfe,0xff,0xff,0xff,0xe0,0x0f,0x00,0x00,0x00,0x00,0x00,0x00,
+        };
+        static const uint8_t global_guid[16] = {
+            0x61,0xdf,0xe4,0x8b,0xca,0x93,0xd2,0x11,0xaa,0x0d,0x00,0xe0,0x98,0x03,0x2b,0x8c
         };
         memcpy(nv, fv_and_var_hdr, sizeof(fv_and_var_hdr));
-        memcpy(nv + 0x40000U, ftw_hdr, sizeof(ftw_hdr));
+        memcpy(nv + 0x41000U, ftw_hdr, sizeof(ftw_hdr));
+        size_t pos = sizeof(fv_and_var_hdr);
+        uint16_t timeout = 0;
+        ovmf_vars_append(nv, &pos, "Timeout", global_guid, 0x00000007U, &timeout, sizeof(timeout));
+        if (g_picker_efi_shell) {
+            /* Boot0080 -> OVMF built-in EFI Internal Shell inside DXEFV */
+            static const char desc[] = "EFI Internal Shell";
+            uint8_t opt[6 + sizeof(desc) * 2U + 44U];
+            uint32_t opt_attr = 0x00000001U; /* LOAD_OPTION_ACTIVE */
+            uint16_t dp_len = 44U;
+            memcpy(opt, &opt_attr, 4);
+            memcpy(opt + 4, &dp_len, 2);
+            size_t off = 6U;
+            for (size_t i = 0; i < sizeof(desc); i++) {
+                opt[off++] = (uint8_t)desc[i];
+                opt[off++] = 0;
+            }
+            static const uint8_t shell_dp[44] = {
+                /* MEDIA_PIWG_FW_VOL_DP: DXEFV 7CB8BDC9-F8EB-4F34-AAEA-3EE4AF6516A1 */
+                0x04,0x07,0x14,0x00,
+                0xc9,0xbd,0xb8,0x7c,0xeb,0xf8,0x34,0x4f,0xaa,0xea,0x3e,0xe4,0xaf,0x65,0x16,0xa1,
+                /* MEDIA_PIWG_FW_FILE_DP: Shell 7C04A583-9E3E-4F1C-AD65-E05268D0B4D1 */
+                0x04,0x06,0x14,0x00,
+                0x83,0xa5,0x04,0x7c,0x3e,0x9e,0x1c,0x4f,0xad,0x65,0xe0,0x52,0x68,0xd0,0xb4,0xd1,
+                /* END_ENTIRE_DEVICE_PATH */
+                0x7f,0xff,0x04,0x00,
+            };
+            memcpy(opt + off, shell_dp, sizeof(shell_dp));
+            off += sizeof(shell_dp);
+            ovmf_vars_append(nv, &pos, "Boot0080", global_guid, 0x00000007U, opt, off);
+            uint16_t boot_next = 0x0080U;
+            ovmf_vars_append(nv, &pos, "BootNext", global_guid, 0x00000007U, &boot_next, sizeof(boot_next));
+        }
     }
     return nv;
 }
@@ -2842,6 +2922,7 @@ static void reset_cpuid(void *ctx, uint32_t leaf, uint32_t sub, uint32_t out[4])
 static int reset_irq(void *ctx, bool halted) {
     (void)ctx;
     (void)halted;
+    bm_uhci_poll();
     pthread_mutex_lock(&g_dev_lock);
     uint32_t vec = bm_pc_poll_irq(true);
     pthread_mutex_unlock(&g_dev_lock);
@@ -3171,6 +3252,10 @@ int main(int argc, char **argv) {
         sigaction(SIGILL, &sa, NULL);
         sigaction(SIGABRT, &sa, NULL);
     }
+    {
+        const char *fwdbg = getenv("CHIMERA_FW_DEBUG");
+        if (fwdbg && !strcmp(fwdbg, "1")) g_fw_debug = true;
+    }
     parse_cmdline_flags(argc, argv, &disk_arg, &net_arg);
     if (fw != FW_NATIVE) {
         g_enable_ahci_pt = g_enable_nvme_pt = g_enable_xhci_pt = false;
@@ -3294,6 +3379,7 @@ int main(int argc, char **argv) {
         if (fw == FW_NATIVE && bm_picker_firmware() != FW_NATIVE) {
             FirmwareMode target_fw = bm_picker_firmware();
             g_picker_optical = bm_picker_boot_optical();
+            g_picker_efi_shell = bm_picker_efi_shell();
             bg_prep_wait();
             if (!g_bg_prep_ok) {
                 fb_console_show_error_screen("VMM INIT FAILED",

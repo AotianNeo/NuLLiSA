@@ -1384,9 +1384,10 @@ static void step(Engine *e) {
         int irq = e->bus->poll_irq ? e->bus->poll_irq(e->opaque, true) : -1;
         if (stopped(e) || !(F & 512) || !e->bus->poll_irq)
             longjmp(e->exit, BM_FW_STOPPED);
-        // A platform can advance time on each halted poll. Bound idle
-        // waits even if it never supplies a wakeup or requests a stop.
-        for (int retry = 0; irq < 0 && retry < 100; retry++) {
+        // A platform can advance time on each halted poll. If should_stop is
+        // provided (interactive VMM), wait until an IRQ arrives or stop is
+        // requested; otherwise bound headless unit-test waits.
+        for (int retry = 0; irq < 0 && (e->bus->should_stop || retry < 100); retry++) {
             nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
             irq = e->bus->poll_irq(e->opaque, true);
             if (stopped(e))

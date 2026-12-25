@@ -329,11 +329,20 @@ bool bm_fwcfg_blit_ramfb(uint32_t *dst, uint32_t w, uint32_t h, uint32_t pitch) 
     if (fb.configured) {
         unsigned bytes = pixel_size(fb.fourcc);
         const uint8_t *base = guest_ptr(fb.addr, 1); /* full span checked on configuration */
-        for (uint32_t y = 0; y < h; ++y) {
-            const uint8_t *row = base + ((uint64_t)y * fb.height / h) * fb.stride;
-            uint32_t *out = dst + (size_t)y * pitch;
-            for (uint32_t x = 0; x < w; ++x)
-                out[x] = ramfb_pixel(row + ((uint64_t)x * fb.width / w) * bytes, fb.fourcc);
+        if (fb.width == w && fb.height == h && (fb.fourcc == XR24 || fb.fourcc == AR24)) {
+            if (fb.stride == (uint64_t)pitch * 4U) {
+                memcpy(dst, base, (size_t)h * fb.stride);
+            } else {
+                for (uint32_t y = 0; y < h; ++y)
+                    memcpy(dst + (size_t)y * pitch, base + (size_t)y * fb.stride, (size_t)w * 4U);
+            }
+        } else {
+            for (uint32_t y = 0; y < h; ++y) {
+                const uint8_t *row = base + ((uint64_t)y * fb.height / h) * fb.stride;
+                uint32_t *out = dst + (size_t)y * pitch;
+                for (uint32_t x = 0; x < w; ++x)
+                    out[x] = ramfb_pixel(row + ((uint64_t)x * fb.width / w) * bytes, fb.fourcc);
+            }
         }
     }
     bm_spin_unlock(&lock);

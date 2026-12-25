@@ -6,6 +6,7 @@
 typedef enum { FW_NATIVE, FW_OVMF, FW_SEABIOS } FirmwareMode;
 FirmwareMode bm_picker_firmware(void);
 bool bm_picker_boot_optical(void);
+bool bm_picker_efi_shell(void);
 void bm_uefi_x64_set_force_native(bool force);
 
 void bm_uefi_retry_selection(void);

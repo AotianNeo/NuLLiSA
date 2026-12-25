@@ -583,6 +583,20 @@ void bm_pc_init(void) {
     slave_init = 0;
     g_pic_imr[0] = g_pic_imr[1] = 0xff;
     g_pci_addr = g_ioapic_sel = g_ioapic_id = 0;
+    g_ps2_cmd_h = g_ps2_cmd_t = 0;
+    g_kbd_h = g_kbd_t = 0;
+    g_aux_h = g_aux_t = 0;
+    g_kbd_data = 0;
+    g_kbd_stat = 0x14;
+    g_ps2_ctrl = 0x45;
+    g_kbd_cmd_pending = g_kbd_dev_pending = g_aux_dev_pending = 0;
+    g_kbd_scancode_set = 2;
+    g_mouse_id = 0;
+    g_mouse_rate = 100;
+    g_mouse_stream = 0;
+    g_mouse_magic[0] = g_mouse_magic[1] = g_mouse_magic[2] = 0;
+    g_obf_irq_pending = 0;
+    g_ps2_last_irq_tick = 0;
     memset(g_pit_reload, 0, sizeof g_pit_reload);
     memset(g_pit_latched, 0, sizeof g_pit_latched);
     memset(g_pit_rw_hi, 0, sizeof g_pit_rw_hi);
@@ -1377,6 +1391,32 @@ uint32_t bm_pc_poll_irq_ex(bool if_open, uint64_t *redir_out) {
     return bm_pc_poll_irq_devs(true, sample_legacy_dev_irq_mask(), redir_out);
 }
 
+static uint32_t ps2_irq_vector(int irq, uint64_t *route_out) {
+    uint64_t redir = g_ioapic_redir[irq];
+    if (!(redir & 0x10000ULL)) {
+        uint32_t vec = (uint32_t)(redir & 0xFFULL);
+        if (vec >= 0x10U) {
+            if (route_out) *route_out = redir;
+            return vec;
+        }
+        return 0;
+    }
+    if (!firmware_pic) return 0;
+    if (irq == 1) {
+        if (g_pic_imr[0] & 0x02U) return 0;
+        uint32_t vec = (uint32_t)master_base + 1U;
+        if (route_out) *route_out = vec;
+        return vec;
+    }
+    if (irq == 12) {
+        if ((g_pic_imr[0] & 0x04U) || (g_pic_imr[1] & 0x10U)) return 0;
+        uint32_t vec = (uint32_t)slave_base + 4U;
+        if (route_out) *route_out = vec;
+        return vec;
+    }
+    return 0;
+}
+
 uint32_t bm_pc_poll_irq_devs(bool if_open, uint32_t dev_irq_mask, uint64_t *redir_out) {
     if (redir_out) *redir_out = 0;
     if (!if_open) return 0;
@@ -1391,28 +1431,30 @@ uint32_t bm_pc_poll_irq_devs(bool if_open, uint32_t dev_irq_mask, uint64_t *redi
     if (!(g_kbd_stat & 1)) ps2_pump(true);
     if ((g_kbd_stat & 1) && g_obf_irq_pending == 0 && (now - g_ps2_last_irq_tick >= (g_freq / 200ULL))) {
         bool is_aux = (g_kbd_stat & 0x20U) != 0;
-        if (!is_aux && (g_ps2_ctrl & 0x01U) && !(g_ioapic_redir[1] & 0x10000ULL))
+        if (!is_aux && (g_ps2_ctrl & 0x01U) && ps2_irq_vector(1, NULL) != 0)
             g_obf_irq_pending = 1;
-        else if (is_aux && (g_ps2_ctrl & 0x02U) && !(g_ioapic_redir[12] & 0x10000ULL))
+        else if (is_aux && (g_ps2_ctrl & 0x02U) && ps2_irq_vector(12, NULL) != 0)
             g_obf_irq_pending = 12;
     }
-    if (g_obf_irq_pending == 1 && (g_ps2_ctrl & 0x01U) && !(g_ioapic_redir[1] & 0x10000ULL)) {
-        uint32_t vec = (uint32_t)(g_ioapic_redir[1] & 0xFFULL);
-        if (vec >= 0x10 && (now - g_ps2_last_irq_tick >= (g_freq / 2000ULL))) {
+    if (g_obf_irq_pending == 1 && (g_ps2_ctrl & 0x01U)) {
+        uint64_t route = 0;
+        uint32_t vec = ps2_irq_vector(1, &route);
+        if (vec != 0 && (now - g_ps2_last_irq_tick >= (g_freq / 2000ULL))) {
             g_ps2_last_irq_tick = now;
             g_obf_irq_pending = 0;
             g_irq_inj_cnt++;
-            if (redir_out) *redir_out = g_ioapic_redir[1];
+            if (redir_out) *redir_out = route;
             return vec;
         }
     }
-    if (g_obf_irq_pending == 12 && (g_ps2_ctrl & 0x02U) && !(g_ioapic_redir[12] & 0x10000ULL)) {
-        uint32_t vec = (uint32_t)(g_ioapic_redir[12] & 0xFFULL);
-        if (vec >= 0x10 && (now - g_ps2_last_irq_tick >= (g_freq / 2000ULL))) {
+    if (g_obf_irq_pending == 12 && (g_ps2_ctrl & 0x02U)) {
+        uint64_t route = 0;
+        uint32_t vec = ps2_irq_vector(12, &route);
+        if (vec != 0 && (now - g_ps2_last_irq_tick >= (g_freq / 2000ULL))) {
             g_ps2_last_irq_tick = now;
             g_obf_irq_pending = 0;
             g_irq_inj_cnt++;
-            if (redir_out) *redir_out = g_ioapic_redir[12];
+            if (redir_out) *redir_out = route;
             return vec;
         }
     }
@@ -1552,20 +1594,16 @@ uint32_t bm_pc_next_timer_us_devs(uint32_t dev_irq_mask) {
     uint64_t best_us = UINT32_MAX;
 
     /* Pending/throttled PS/2 IRQ1/IRQ12 */
-    if ((g_obf_irq_pending == 1 && (g_ps2_ctrl & 0x01U) && !(g_ioapic_redir[1] & 0x10000ULL) &&
-         (g_ioapic_redir[1] & 0xFFULL) >= 0x10) ||
-        (g_obf_irq_pending == 12 && (g_ps2_ctrl & 0x02U) && !(g_ioapic_redir[12] & 0x10000ULL) &&
-         (g_ioapic_redir[12] & 0xFFULL) >= 0x10)) {
+    if ((g_obf_irq_pending == 1 && (g_ps2_ctrl & 0x01U) && ps2_irq_vector(1, NULL) != 0) ||
+        (g_obf_irq_pending == 12 && (g_ps2_ctrl & 0x02U) && ps2_irq_vector(12, NULL) != 0)) {
         uint64_t due = g_ps2_last_irq_tick + (g_freq / 2000ULL);
         uint64_t d = (now >= due) ? 0ULL : (((due - now) * 1000000ULL) / g_freq);
         if (d == 0 && now < due) d = 1ULL;
         if (d < best_us) best_us = d;
     } else if (g_kbd_stat & 1U) {
         bool is_aux = (g_kbd_stat & 0x20U) != 0;
-        if ((!is_aux && (g_ps2_ctrl & 0x01U) && !(g_ioapic_redir[1] & 0x10000ULL) &&
-             (g_ioapic_redir[1] & 0xFFULL) >= 0x10) ||
-            (is_aux && (g_ps2_ctrl & 0x02U) && !(g_ioapic_redir[12] & 0x10000ULL) &&
-             (g_ioapic_redir[12] & 0xFFULL) >= 0x10)) {
+        if ((!is_aux && (g_ps2_ctrl & 0x01U) && ps2_irq_vector(1, NULL) != 0) ||
+            (is_aux && (g_ps2_ctrl & 0x02U) && ps2_irq_vector(12, NULL) != 0)) {
             uint64_t due = g_ps2_last_irq_tick + (g_freq / 200ULL);
             uint64_t d = (now >= due) ? 0ULL : (((due - now) * 1000000ULL) / g_freq);
             if (d == 0 && now < due) d = 1ULL;
