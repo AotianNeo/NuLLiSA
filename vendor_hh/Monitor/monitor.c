@@ -5741,6 +5741,8 @@ static void shadow_unmap_rom_region(u64 far, u64 gpa) {
     shadow_drop_all();
 }
 
+static bool handle_unaligned_lse_atomic(u64 far, u64 gva, u32 arm_insn);
+
 // Only a negative lookup proves disjointness. No writer bit is required:
 // a remote writer need not have any code on the target frame. Unbounded
 // blocks and dynamic watches publish all ones. Never index fine above 12 GiB.
@@ -5925,104 +5927,10 @@ static void handle_data_abort(bool lower) {
     bool write = esr & (1 << 6);
     View *v = view_current();
     if ((dfsc & 0x3c) == 0x20 || dfsc == 0x21) {
-        if (dfsc == 0x21 && (far & 0xfffULL) <= 0xff8ULL && (far & 7ULL) != 0) {
+        if (dfsc == 0x21 && (far & 0xfffULL) <= 0xffeULL && (far & 7ULL) != 0) {
             u64 gva = is_legacy32() ? (u32)far : far;
-            u32 arm_insn = *(u32 *)c->elr;
-            if (canonical(gva) && (arm_insn & 0xFFE0FC00u) == 0xC8E0FC00u) {
-                u32 rs = (arm_insn >> 16) & 31u;
-                u32 rt = arm_insn & 31u;
-                if (rs < 31u && rt < 31u && (!(c->mon_fp_mode & MON_FP_RES_X87) || (rs != 8u && rs != 9u && rt != 8u && rt != 9u))) {
-                    u32 access = 2u | (c->cpl == 3 ? 4u : 0u);
-                    Walk w = x86_walk(c->cr3, gva, access, true);
-                    if (!w.ok) {
-                        raise_pf(gva, w.fault_err, rip_here(c->elr));
-                        return;
-                    }
-                    if (is_ram(w.gpa) && !is_direct(w.gpa) &&
-                        !(__atomic_load_n(&page_info[w.gpa >> 12], __ATOMIC_ACQUIRE) & (PI_PT | PI_CODE))) {
-                        u64 expect = c->x[rs], desired = c->x[rt], cur = 0;
-                        u8 *p = (u8 *)RAM(w.gpa);
-                        while (__atomic_exchange_n(&split_cas_lock, 1u, __ATOMIC_ACQUIRE))
-                            __asm__ volatile("yield");
-                        memcpy(&cur, p, 8);
-                        if (cur == expect) {
-                            memcpy(p, &desired, 8);
-                            __asm__ volatile("dmb ish" ::: "memory");
-                        }
-                        __atomic_store_n(&split_cas_lock, 0u, __ATOMIC_RELEASE);
-                        c->x[rs] = cur;
-                        c->elr += 4;
-                        return;
-                    }
-                }
-            }
-            /* Handle unaligned within-page LSE atomics (LDADD/LDCLR/LDEOR/LDSET/SWP, 16/32/64-bit)
-             * and 16/32-bit CASAL emitted for x86 LOCK BTS/BTR/BTC/OR/AND/XOR/ADD/XCHG/CMPXCHG. */
-            if (canonical(gva) && (arm_insn & 0x3F200C00u) == 0x38200000u) {
-                u32 sz = 1u << (arm_insn >> 30);
-                u32 opc = (arm_insn >> 12) & 0xFu;
-                u32 rs = (arm_insn >> 16) & 31u;
-                u32 rt = arm_insn & 31u;
-                if (sz >= 2u && (far & 0xfffULL) + sz <= 0x1000ULL &&
-                    (opc <= 3u || opc == 8u)) {
-                    u32 access = 2u | (c->cpl == 3 ? 4u : 0u);
-                    Walk w = x86_walk(c->cr3, gva, access, true);
-                    if (!w.ok) {
-                        raise_pf(gva, w.fault_err, rip_here(c->elr));
-                        return;
-                    }
-                    if (is_ram(w.gpa) && !is_direct(w.gpa) &&
-                        !(__atomic_load_n(&page_info[w.gpa >> 12], __ATOMIC_ACQUIRE) & (PI_PT | PI_CODE))) {
-                        u64 val = (rs < 31u) ? c->x[rs] : 0ULL;
-                        u64 old = 0ULL, nw = 0ULL;
-                        u8 *p = (u8 *)RAM(w.gpa);
-                        while (__atomic_exchange_n(&split_cas_lock, 1u, __ATOMIC_ACQUIRE))
-                            __asm__ volatile("yield");
-                        memcpy(&old, p, sz);
-                        if (opc == 0u) nw = old + val;       /* LDADD */
-                        else if (opc == 1u) nw = old & ~val; /* LDCLR */
-                        else if (opc == 2u) nw = old ^ val;  /* LDEOR */
-                        else if (opc == 3u) nw = old | val;  /* LDSET */
-                        else nw = val;                       /* SWP   */
-                        memcpy(p, &nw, sz);
-                        __asm__ volatile("dmb ish" ::: "memory");
-                        __atomic_store_n(&split_cas_lock, 0u, __ATOMIC_RELEASE);
-                        if (rt < 31u) c->x[rt] = old;
-                        c->elr += 4;
-                        return;
-                    }
-                }
-            }
-            if (canonical(gva) && (arm_insn & 0x3FE0FC00u) == 0x08E0FC00u) {
-                u32 sz = 1u << (arm_insn >> 30);
-                u32 rs = (arm_insn >> 16) & 31u;
-                u32 rt = arm_insn & 31u;
-                u64 mask = (sz == 8u) ? ~0ULL : ((1ULL << (sz * 8u)) - 1ULL);
-                if (sz >= 2u && (far & 0xfffULL) + sz <= 0x1000ULL && rs < 31u && rt < 31u) {
-                    u32 access = 2u | (c->cpl == 3 ? 4u : 0u);
-                    Walk w = x86_walk(c->cr3, gva, access, true);
-                    if (!w.ok) {
-                        raise_pf(gva, w.fault_err, rip_here(c->elr));
-                        return;
-                    }
-                    if (is_ram(w.gpa) && !is_direct(w.gpa) &&
-                        !(__atomic_load_n(&page_info[w.gpa >> 12], __ATOMIC_ACQUIRE) & (PI_PT | PI_CODE))) {
-                        u64 expect = c->x[rs] & mask, desired = c->x[rt] & mask, cur = 0ULL;
-                        u8 *p = (u8 *)RAM(w.gpa);
-                        while (__atomic_exchange_n(&split_cas_lock, 1u, __ATOMIC_ACQUIRE))
-                            __asm__ volatile("yield");
-                        memcpy(&cur, p, sz);
-                        if (cur == expect) {
-                            memcpy(p, &desired, sz);
-                            __asm__ volatile("dmb ish" ::: "memory");
-                        }
-                        __atomic_store_n(&split_cas_lock, 0u, __ATOMIC_RELEASE);
-                        c->x[rs] = cur;
-                        c->elr += 4;
-                        return;
-                    }
-                }
-            }
+            if (canonical(gva) && handle_unaligned_lse_atomic(far, gva, *(u32 *)c->elr))
+                return;
         }
         {
             u64 here = rip_here(c->elr);
@@ -6726,6 +6634,167 @@ static void handle_data_abort(bool lower) {
         __asm__ volatile("dsb ishst");
     }
     mon_unlock();
+}
+
+/* Handle unaligned within-page LSE atomics (16/32/64-bit CAS/CASA/CASL/CASAL and
+ * LDADD/LDCLR/LDEOR/LDSET/SWP), including frames that still carry stale or
+ * active PI_CODE / PI_PT flags (e.g. Windows ntoskrnl lock bts on RAM pages
+ * reclaimed from EDK2 OVMF Boot Services). */
+static bool handle_unaligned_lse_atomic(u64 far, u64 gva, u32 arm_insn) {
+    enum { ULA_NONE = 0, ULA_CAS = 1, ULA_RMW = 2 } kind = ULA_NONE;
+    u32 sz = 0, opc = 0, rs = 0, rt = 0;
+    if ((arm_insn & 0x3FA07C00u) == 0x08A07C00u) {
+        sz = 1u << (arm_insn >> 30);
+        rs = (arm_insn >> 16) & 31u;
+        rt = arm_insn & 31u;
+        if (sz < 2u || rs >= 31u || rt >= 31u)
+            return false;
+        if (sz == 8u && (c->mon_fp_mode & MON_FP_RES_X87) &&
+            (rs == 8u || rs == 9u || rt == 8u || rt == 9u))
+            return false;
+        kind = ULA_CAS;
+    } else if ((arm_insn & 0x3F200C00u) == 0x38200000u) {
+        sz = 1u << (arm_insn >> 30);
+        opc = (arm_insn >> 12) & 0xFu;
+        rs = (arm_insn >> 16) & 31u;
+        rt = arm_insn & 31u;
+        if (sz < 2u || !(opc <= 3u || opc == 8u))
+            return false;
+        kind = ULA_RMW;
+    } else {
+        return false;
+    }
+    if ((far & 0xfffULL) + sz > 0x1000ULL)
+        return false;
+
+    u32 access = 2u | (c->cpl == 3 ? 4u : 0u);
+    Walk w = x86_walk(c->cr3, gva, access, true);
+    if (!w.ok) {
+        raise_pf(gva, w.fault_err, rip_here(c->elr));
+        return true;
+    }
+    if (!is_ram(w.gpa) || is_direct(w.gpa))
+        return false;
+
+    u64 gpa = w.gpa & ~0xfffULL;
+    u32 fr = (u32)(gpa >> 12);
+    u8 pi = __atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE);
+    bool locked_mon = false;
+    bool notify_pt = false;
+    bool same_code_page = false;
+
+    if (pi & (PI_PT | PI_CODE)) {
+        mon_lock();
+        me->lock_site = 4;
+        if (smp && !walk_still_valid(&w)) {
+            w = x86_walk(c->cr3, gva, access, true);
+            if (!w.ok || !is_ram(w.gpa) || is_direct(w.gpa)) {
+                mon_unlock();
+                return true;
+            }
+            gpa = w.gpa & ~0xfffULL;
+            fr = (u32)(gpa >> 12);
+        }
+        pi = __atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE);
+        if (pi & PI_CODE) {
+            u64 writer_rip = rip_here(c->elr);
+            Walk writer = x86_walk(c->cr3, writer_rip, 16u | (c->cpl == 3 ? 4u : 0u), false);
+            same_code_page = writer.ok && is_ram(writer.gpa) && ((writer.gpa >> 12) == fr);
+            if (!same_code_page) {
+                __atomic_fetch_add(&smc_stats[2], 1, __ATOMIC_RELAXED);
+                smc_hits[fr] = 0;
+                if (c->cpl == 0 && (pi & PI_HOT_SMC))
+                    __atomic_fetch_and(&page_info[fr], (u8)~PI_HOT_SMC, __ATOMIC_RELEASE);
+                c->req_a[0] = gpa;
+                c->req_a[1] = KILL_STORE;
+                c->req_a[2] = 4096u;
+                c->req_a[3] = ~0u;
+                c->stat_smc++;
+                __atomic_fetch_and(&page_info[fr], (u8)~PI_CODE, __ATOMIC_RELEASE);
+                t2_sync_on_trap();
+                u64 before = smc_kills();
+                hostcall(HC_SMC);
+                fex_unspill_state();
+                if (smc_kills() != before)
+                    reset_all_return_stacks();
+                if (smp)
+                    __atomic_store_n(&me->smc_held, gpa + 1, __ATOMIC_RELEASE);
+                mon_unlock();
+                c->elr = translate_here(writer_rip, 0, 0, true);
+                return true;
+            }
+        }
+        if ((pi & PI_PT) && !mirror_head[fr]) {
+            pi &= ~PI_PT;
+            __atomic_fetch_and(&page_info[fr], (u8)~PI_PT, __ATOMIC_RELEASE);
+            c->stat_pt_stale++;
+        }
+        notify_pt = (pi & PI_PT) != 0;
+        locked_mon = true;
+    }
+
+    u8 *p = (u8 *)RAM(w.gpa);
+    u64 mask = (sz == 8u) ? ~0ULL : ((1ULL << (sz * 8u)) - 1ULL);
+    u64 out_val = 0ULL;
+    while (__atomic_exchange_n(&split_cas_lock, 1u, __ATOMIC_ACQUIRE))
+        __asm__ volatile("yield");
+    if (kind == ULA_CAS) {
+        u64 expect = c->x[rs] & mask, desired = c->x[rt] & mask, cur = 0ULL;
+        memcpy(&cur, p, sz);
+        if (cur == expect) {
+            memcpy(p, &desired, sz);
+            __asm__ volatile("dmb ish" ::: "memory");
+        }
+        out_val = cur;
+    } else {
+        u64 val = (rs < 31u) ? c->x[rs] : 0ULL;
+        u64 old = 0ULL, nw = 0ULL;
+        memcpy(&old, p, sz);
+        if (opc == 0u) nw = old + val;       /* LDADD */
+        else if (opc == 1u) nw = old & ~val; /* LDCLR */
+        else if (opc == 2u) nw = old ^ val;  /* LDEOR */
+        else if (opc == 3u) nw = old | val;  /* LDSET */
+        else nw = val;                       /* SWP   */
+        memcpy(p, &nw, sz);
+        __asm__ volatile("dmb ish" ::: "memory");
+        out_val = old;
+    }
+    __atomic_store_n(&split_cas_lock, 0u, __ATOMIC_RELEASE);
+
+    if (same_code_page) {
+        __atomic_fetch_add(&smc_stats[2], 1, __ATOMIC_RELAXED);
+        smc_hits[fr] = 0;
+        if (c->cpl == 0 && (pi & PI_HOT_SMC))
+            __atomic_fetch_and(&page_info[fr], (u8)~PI_HOT_SMC, __ATOMIC_RELEASE);
+        c->req_a[0] = gpa;
+        c->req_a[1] = KILL_STORE;
+        c->req_a[2] = 4096u;
+        c->req_a[3] = ~0u;
+        c->stat_smc++;
+        __atomic_fetch_and(&page_info[fr], (u8)~PI_CODE, __ATOMIC_RELEASE);
+        t2_sync_on_trap();
+        u64 before = smc_kills();
+        hostcall(HC_SMC);
+        fex_unspill_state();
+        if (smc_kills() != before)
+            reset_all_return_stacks();
+    }
+    if (notify_pt) {
+        me->lock_site = 5;
+        c->stat_pt_writes++;
+        pt_slot_changed(w.gpa & ~7ULL);
+        if (((w.gpa & 7ULL) + sz) > 8ULL)
+            pt_slot_changed((w.gpa & ~7ULL) + 8ULL);
+    }
+    if (locked_mon)
+        mon_unlock();
+
+    if (kind == ULA_CAS)
+        c->x[rs] = out_val;
+    else if (rt < 31u)
+        c->x[rt] = out_val;
+    c->elr += 4;
+    return true;
 }
 
 static void shadow_write_finish(void) {
