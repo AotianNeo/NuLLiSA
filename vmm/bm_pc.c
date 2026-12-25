@@ -40,13 +40,17 @@ static bool g_arch_caps_enabled = true;
 /* Synthetic guest profile. IBRS_ALL describes enhanced IBRS semantics,
  * not Spectre-v2 immunity. Leave RSBA and the unsupported TSX_CTRL clear. */
 static const uint64_t arch_caps =
-    (1ULL << 0) | /* RDCL_NO */
-    (1ULL << 1) | /* IBRS_ALL */
-    (1ULL << 3) | /* SKIP_L1DFL_VMENTRY */
-    (1ULL << 4) | /* SSB_NO */
-    (1ULL << 5) | /* MDS_NO */
-    (1ULL << 6) | /* IF_PSCHANGE_MC_NO */
-    (1ULL << 8);  /* TAA_NO */
+    (1ULL << 0)  | /* RDCL_NO */
+    (1ULL << 1)  | /* IBRS_ALL */
+    (1ULL << 3)  | /* SKIP_L1DFL_VMENTRY */
+    (1ULL << 4)  | /* SSB_NO */
+    (1ULL << 5)  | /* MDS_NO */
+    (1ULL << 6)  | /* IF_PSCHANGE_MC_NO */
+    (1ULL << 8)  | /* TAA_NO */
+    (1ULL << 20) | /* BHI_NO: synthetic ARM64 DBT CPU has no x86 BHI -> skip SW BHB clear loop on syscall */
+    (1ULL << 24) | /* PBRSB_NO */
+    (1ULL << 27) | /* RFDS_NO */
+    (1ULL << 62);  /* ITS_NO: skip Indirect Target Selection return thunks */
 static uint64_t g_sysenter_cs = 0, g_sysenter_esp = 0, g_sysenter_eip = 0;
 static uint64_t g_mtrr_var[16];
 static uint64_t g_mtrr_fix[11];
@@ -688,7 +692,9 @@ void bm_pc_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]) {
     case 0x1:
         out[0] = 0x000906EA; /* Intel Coffee Lake-like */
         out[1] = ((uint32_t)g_ncpus << 16) | 0x0800U; /* N logical CPUs, CLFLUSH=8 (EBX[31:24]=APIC ID set per-core) */
-        out[2] = 0x829A220BU;
+        /* SSE3(0), PCLMUL(1), SSSE3(9), CX16(13), PCID(17), SSE4.1(19), SSE4.2(20), POPCNT(23), AES(25), HV(31).
+         * Intentionally omit MONITOR/MWAIT (bit 3) so Linux guests use clean HLT instead of 100us MWAIT polling. */
+        out[2] = 0x829A2203U;
         if (isa_extensions) out[2] |= 1u << 22; /* MOVBE */
         if (isa_extensions)
             out[2] |= (1u<<12)|(1u<<26)|(1u<<28)|(1u<<29);
@@ -703,31 +709,39 @@ void bm_pc_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]) {
     case 0x4: {
         uint32_t c_m1 = (uint32_t)(g_ncpus - 1);
         if (subleaf == 0) {
-            out[0] = 0x00004121U | (c_m1 << 26); out[1] = 0x01C0003FU; out[2] = 63; out[3] = 0;
+            /* L1 Data: 64 KiB per core (8-way, 64B line, 128 sets) */
+            out[0] = 0x00000121U | (c_m1 << 26); out[1] = 0x01C0003FU; out[2] = 127; out[3] = 0;
         } else if (subleaf == 1) {
-            out[0] = 0x00004122U | (c_m1 << 26); out[1] = 0x01C0003FU; out[2] = 63; out[3] = 0;
+            /* L1 Instruction: 64 KiB per core (8-way, 64B line, 128 sets) */
+            out[0] = 0x00000122U | (c_m1 << 26); out[1] = 0x01C0003FU; out[2] = 127; out[3] = 0;
         } else if (subleaf == 2) {
-            out[0] = 0x00004143U | (c_m1 << 26); out[1] = 0x00C0003FU; out[2] = 1023; out[3] = 0;
+            /* L2 Unified: 1 MiB per core (8-way, 64B line, 2048 sets) */
+            out[0] = 0x00000143U | (c_m1 << 26); out[1] = 0x01C0003FU; out[2] = 2047; out[3] = 0;
+        } else if (subleaf == 3) {
+            /* L3 Unified: 16 MiB shared across all cores (16-way, 64B line, 16384 sets) */
+            out[0] = 0x00000163U | (c_m1 << 14) | (c_m1 << 26); out[1] = 0x03C0003FU; out[2] = 16383; out[3] = 2;
         }
         return;
     }
     case 0x5:
-        out[0] = out[1] = 64;
-        out[2] = 3;
-        out[3] = 0x120;
+        /* MONITOR/MWAIT not advertised (CPUID.01H:ECX[3]=0) */
         return;
     case 0x6:
         out[0] = 0x00000004U; /* ARAT (always-running APIC timer) */
         return;
     case 0x7:
         if (subleaf == 0) {
-            out[0] = 0;
-            out[1] = (1U << 0) | (1U << 9);
-            if (isa_extensions) out[1] |= (1u<<3)|(1u<<8); /* BMI1 and BMI2 */
-            if (isa_extensions) out[1] |= 1u<<5;
-            out[2] = 0;
+            out[0] = g_arch_caps_enabled ? 2U : (isa_extensions ? 1U : 0U); /* max subleaf (1: AVX-VNNI, 2: BHI_NO) */
+            out[1] = (1U << 0) | (1U << 9);    /* FSGSBASE, ERMS */
+            if (isa_extensions)
+                out[1] |= (1u << 3) | (1u << 5) | (1u << 8) | (1u << 19) | (1u << 29); /* BMI1, AVX2, BMI2, ADX, SHA */
+            out[2] = isa_extensions ? ((1u << 9) | (1u << 10)) : 0U; /* VAES, VPCLMULQDQ */
             /* Do not advertise IBRS/IBPB, STIBP or SSBD control writes. */
             if (g_arch_caps_enabled) out[3] = 1u << 29; /* ARCH_CAPABILITIES */
+        } else if (subleaf == 1 && isa_extensions) {
+            out[0] = 1U << 4; /* AVX-VNNI */
+        } else if (subleaf == 2 && g_arch_caps_enabled) {
+            out[3] = 1U << 4; /* BHI_NO: synthetic ARM64 DBT CPU has no x86 BHI */
         }
         return;
     case 0xA:

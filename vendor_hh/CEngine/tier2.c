@@ -40,7 +40,7 @@ extern bool tr_walk_is_legacy32(void);
 #define T2_WINDOW_MS 2000ULL
 #define T2_FAST_WINDOW_MS 200ULL
 #define T2_OLD_WINDOW_MS 400ULL
-#define T2_POLL_US 2000U
+#define T2_POLL_US 1000U
 #define T2_OLD_POLL_US 15000U
 
 enum { T2_IDLE = 0, T2_COMPILING = 1, T2_PROMOTED = 2, T2_REJECTED = 3, T2_DEAD = 4 };
@@ -5809,7 +5809,7 @@ static void *t2_worker_main(void *arg) {
     (void)arg;
     pthread_set_qos_class_self_np(t2_old_promo ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED, 0);
     const u32 base_us = t2_old_promo ? T2_OLD_POLL_US : T2_POLL_US;
-    const u32 max_us = t2_old_promo ? 1000000U : 500000U;
+    const u32 max_us = t2_old_promo ? 1000000U : 20000U;
     u32 poll_us = __atomic_load_n(&t2_pending_ic_cnt, __ATOMIC_ACQUIRE) ? 200U : base_us;
     const int batch_max = t2_old_promo ? 4 : 32;
     u32 last_wake_gen = 0;
@@ -5931,8 +5931,10 @@ static void *t2_worker_main(void *arg) {
 
         for (int i = 0; i < batch_n; i++) {
 #ifdef __linux__
-            struct sched_param param = {0};
-            compiling_idle = !sched_setscheduler(0, SCHED_IDLE, &param);
+            if (!linux_reserve_cpu0_requested()) {
+                struct sched_param param = {0};
+                compiling_idle = !sched_setscheduler(0, SCHED_IDLE, &param);
+            }
 #endif
             int res = t2_compile_and_publish(&batch[i]);
 #ifdef __linux__
@@ -6139,7 +6141,7 @@ void t2_register_loop_mp(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 
     if (!t2_is_enabled || !t2_t1_map || !rp || rp->n_pages == 0 || rp->n_pages > T2_MAX_PAGES)
         return;
     u32 b = t2_bucket_of(part, p0_slot);
-    if (pthread_mutex_trylock(&t2_meta_lock)) return; // Optional promotion must not block T1.
+    pthread_mutex_lock(&t2_meta_lock);
     if (t2_kill_hist_count_locked(key, head_rip) >= 3U) {
         pthread_mutex_unlock(&t2_meta_lock);
         return;
@@ -6148,8 +6150,24 @@ void t2_register_loop_mp(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 
         T2LoopDesc *arr = t2_buckets[b];
         u32 cnt = t2_bucket_cnt[b];
         u32 ins = cnt;
-        // Reused or out-of-order T1 entries remain valid at tier one.
-        if (!cnt || arr[cnt - 1].entry_word < entry_word) {
+        bool dup = false;
+        if (cnt > 0 && arr[cnt - 1].entry_word >= entry_word) {
+            u32 lo = 0, hi = cnt;
+            while (lo < hi) {
+                u32 mid = lo + (hi - lo) / 2;
+                if (arr[mid].entry_word < entry_word)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            if (lo < cnt && arr[lo].entry_word == entry_word)
+                dup = true;
+            else
+                ins = lo;
+        }
+        if (!dup) {
+            if (ins < cnt)
+                memmove(&arr[ins + 1], &arr[ins], (size_t)(cnt - ins) * sizeof(T2LoopDesc));
             T2LoopDesc *ld = &arr[ins];
             memset(ld, 0, sizeof *ld);
             ld->t1_idx = t1_idx;
@@ -6174,7 +6192,9 @@ void t2_register_loop_mp(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 
             ld->avx_cap = tr_avx_cap;
             ld->state = T2_IDLE;
             t2_bucket_cnt[b] = cnt + 1U;
-            t2_t1_map_insert(t1_idx, b, ins);
+            for (u32 k = ins; k <= cnt; k++)
+                if (arr[k].state != T2_DEAD)
+                    t2_t1_map_insert(arr[k].t1_idx, b, k);
             t2_stat_registered++;
             if (ld->prio_tier >= 1)
                 aot_priority_note_page_matched();

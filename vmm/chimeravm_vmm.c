@@ -648,7 +648,7 @@ static void reset_platform(void) {
     __atomic_store_n(&hlt->magic, CHIMERA_HLT_FAST_MAGIC, __ATOMIC_RELEASE);
     g_irq_fast = (volatile struct chimera_irq_fast *)(g_priv + OFF_MON_DATA + CHIMERA_IRQ_FAST_OFF);
     memset((void *)g_irq_fast, 0, sizeof(*g_irq_fast));
-    g_irq_fast->poll_interval_ticks = bm_pc_cntfrq() / 500ULL; /* fast 2ms during boot/UHCI enum; drops to 10Hz once UHCI configured + PT NIC active */
+    g_irq_fast->poll_interval_ticks = bm_pc_cntfrq() / 10ULL; /* 10Hz quiescent default; dynamically 500Hz only during active UHCI enum or SW NIC */
     g_irq_fast->max_retries = 64U;
     __atomic_store_n(&g_irq_fast->magic, CHIMERA_IRQ_FAST_MAGIC, __ATOMIC_RELEASE);
     __atomic_store_n(&g_irq_fast->enabled, 1U, __ATOMIC_RELEASE);
@@ -936,6 +936,15 @@ static int post_message(uint32_t vec,uint64_t route) {
     return inject_irq_vector(-1,vec,route);
 }
 
+static inline void update_poll_interval(void) {
+    if (!g_irq_fast) return;
+    bool need_fast = (!bm_xhci.active && bm_uhci_enumerating()) ||
+                     (!bm_vmxnet3.active && !bm_e1000_pt_active() && bm_host_net_ready());
+    uint64_t want = need_fast ? (bm_pc_cntfrq() / 500ULL) : (bm_pc_cntfrq() / 10ULL);
+    if (__atomic_load_n(&g_irq_fast->poll_interval_ticks, __ATOMIC_RELAXED) != want)
+        __atomic_store_n(&g_irq_fast->poll_interval_ticks, want, __ATOMIC_RELEASE);
+}
+
 static uint32_t poll_and_sample_dev_irqs(void) {
     /* Every high-rate PCI device is self-synchronized (E1000, UHCI, HDA, SVGA3) or
      * exposes lockless acquire irq_pending() (AHCI); zero locks nested with g_dev_lock. */
@@ -956,13 +965,7 @@ static uint32_t poll_and_sample_dev_irqs(void) {
         bm_uhci_poll();
         if (bm_uhci_irq_pending()) mask |= BM_PC_IRQ_UHCI;
     }
-    if (g_irq_fast && (bm_e1000_pt_active() || bm_vmxnet3.active)) {
-        uint64_t want = (bm_xhci.active || bm_uhci_configured())
-                            ? (bm_pc_cntfrq() / 10ULL)
-                            : (bm_pc_cntfrq() / 500ULL);
-        if (__atomic_load_n(&g_irq_fast->poll_interval_ticks, __ATOMIC_RELAXED) != want)
-            __atomic_store_n(&g_irq_fast->poll_interval_ticks, want, __ATOMIC_RELEASE);
-    }
+    update_poll_interval();
 
     if (!bm_hda_pt_active() || !bm_msi_enabled(4)) bm_hda_poll();
     if (!bm_msi_enabled(4) && (bm_hda_irq_pending())) mask |= BM_PC_IRQ_HDA;
@@ -2011,8 +2014,12 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
         }
         if (bm_uhci_io_hit(port)) {
             /* Dispatched without g_dev_lock (UHCI locks internally via g_uhci_mu) */
-            if (is_write) bm_uhci_io_write(port, sz, val);
-            else c->req_r[0] = bm_uhci_io_read(port, sz);
+            if (is_write) {
+                bm_uhci_io_write(port, sz, val);
+                update_poll_interval();
+            } else {
+                c->req_r[0] = bm_uhci_io_read(port, sz);
+            }
             if (is_write && bm_uhci_irq_pending()) {
                 if (cpu == 0) deliver_irqs(0, sample_dev_irqs_only());
                 else irq_fast_notify();
@@ -3218,7 +3225,8 @@ static void *bg_prep_thread(void *arg) {
         ci->ram_size = g_ram_size;
         ci->hybrid = 0;
         ci->model_kernel = 1;
-        ci->hugepages_disabled = hugepage ? 14 : 15;
+        ci->share_user = 1;
+        ci->hugepages_disabled = hugepage ? 0 : 15;
         ci->tsc_den = 1;
         ci->resume_mxcsr = 0x1F80;
         ci->fcw = 0x37F;
@@ -3696,6 +3704,9 @@ int main(int argc, char **argv) {
             else fprintf(stderr, " HC%d=%llu", i, (unsigned long long)d);
         }
         fprintf(stderr, "\n");
+        fprintf(stderr, "[TAIL] hits=%lu patch=%lu invalid=%lu last=%#lx\n",
+                atomic_load(&tail_hits), atomic_load(&tail_patch),
+                atomic_load(&tail_invalid), atomic_load(&tail_last));
         char pc[4096];
         fb_stats_capture(pc, sizeof pc);
         bm_pc_dump_stats();

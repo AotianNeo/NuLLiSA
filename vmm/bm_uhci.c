@@ -249,6 +249,11 @@ bool bm_uhci_configured(void) {
     return __atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) &&
            __atomic_load_n(&g_dev_cfg, __ATOMIC_ACQUIRE) != 0;
 }
+bool bm_uhci_enumerating(void) {
+    return __atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) &&
+           (__atomic_load_n(&g_usbcmd, __ATOMIC_ACQUIRE) & 1U) != 0 &&
+           __atomic_load_n(&g_dev_cfg, __ATOMIC_ACQUIRE) == 0;
+}
 
 uint32_t bm_uhci_pci_read(uint32_t reg, int size) {
     uint32_t off = reg & ~3U;
@@ -363,7 +368,7 @@ void bm_uhci_io_write(uint16_t port, int size, uint32_t val) {
         if (val & 0x0004U) { /* GRESET */
             usb_dev_reset();
         }
-        g_usbcmd = (uint16_t)(val & 0x00FFU);
+        __atomic_store_n(&g_usbcmd, (uint16_t)(val & 0x00FFU), __ATOMIC_RELEASE);
         if (g_usbcmd & 1U) g_usbsts &= (uint16_t)~0x0020U; /* clear HCHalted */
         else g_usbsts |= 0x0020U;
     } else if (off == 0x02) {

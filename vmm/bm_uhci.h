@@ -9,6 +9,7 @@
 void bm_uhci_init(uint8_t *ram, uint64_t ram_size);
 bool bm_uhci_ready(void);
 bool bm_uhci_configured(void);
+bool bm_uhci_enumerating(void);
 
 uint32_t bm_uhci_pci_read(uint32_t reg, int size);
 void bm_uhci_pci_write(uint32_t reg, int size, uint32_t val);

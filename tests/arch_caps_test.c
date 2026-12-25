@@ -7,16 +7,22 @@ static void check_cpuid(bool enabled, bool avx2) {
     bm_pc_set_avx2(avx2);
     bm_pc_cpuid(1, 0, regs);
     assert(regs[0] == 0x000906EA);
+    assert(!(regs[2] & (1u << 3)));  /* no MONITOR/MWAIT */
+    assert(regs[2] & (1u << 20));    /* SSE4.2 */
     assert(!!(regs[2] & (1u << 28)) == avx2);
 
     bm_pc_cpuid(7, 0, regs);
-    assert(regs[0] == 0 && regs[2] == 0);
-    assert(regs[1] == (avx2 ? 0x329u : 0x201u)); /* FSGSBASE, ERMS, optional BMI1/2 + AVX2 */
+    assert(regs[0] == (enabled ? 2u : (avx2 ? 1u : 0u)));
+    assert(regs[1] == (avx2 ? (0x329u | (1u << 19) | (1u << 29)) : 0x201u));
+    assert(regs[2] == (avx2 ? ((1u << 9) | (1u << 10)) : 0u));
     assert(regs[3] == (enabled ? 1u << 29 : 0));
     assert(!(regs[3] & ((1u << 26) | (1u << 27) | (1u << 31))));
 
     bm_pc_cpuid(7, 1, regs);
-    assert(!(regs[0] | regs[1] | regs[2] | regs[3]));
+    assert(regs[0] == (avx2 ? (1u << 4) : 0u) && !(regs[1] | regs[2] | regs[3]));
+
+    bm_pc_cpuid(7, 2, regs);
+    assert(regs[3] == (enabled ? (1u << 4) : 0u) && !(regs[0] | regs[1] | regs[2]));
 }
 
 int main(int argc, char **argv) {
@@ -26,7 +32,7 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     bool enabled = strcmp(argv[1], "on") == 0;
     assert(enabled || strcmp(argv[1], "off") == 0);
-    const uint64_t expected = enabled ? 0x17BULL : 0;
+    const uint64_t expected = enabled ? 0x400000000910017BULL : 0;
 
     bm_pc_init();
     check_cpuid(enabled, false);
