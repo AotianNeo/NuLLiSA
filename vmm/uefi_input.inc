@@ -1,4 +1,10 @@
 #include <termios.h>
+#include <time.h>
+static uint64_t evdev_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
 typedef struct {
     struct input_absinfo axis[2];
     bool abs, rel, esc, left;
@@ -12,6 +18,9 @@ typedef struct {
     uint32_t fb_w, fb_h, fb_pitch_px;
     struct pollfd pfds[33];
     InputState dev[32];
+    int ev_num[32];
+    uint32_t ev_mask;
+    uint64_t ev_rescan_ns;
     struct termios original;
     int nfd, sel, dock, hover, last_card, mx, my;
     bool shell, have_stdin, ctrl, menu;
@@ -35,6 +44,47 @@ static int held(InputState *d, uint8_t *bits) {
             return i;
     return 0;
 }
+static void rescan_evdev(BootMenuCtx *m, bool initial) {
+    int ev_end = m->have_stdin ? m->nfd - 1 : m->nfd;
+    for (int i = 0; i < 32 && ev_end < 32; i++) {
+        if (m->ev_mask & (1U << i))
+            continue;
+        char path[64];
+        snprintf(path, sizeof path, "/dev/input/event%d", i);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        int grabbed = (ioctl(fd, EVIOCGRAB, 1) == 0) ? 1 : 0;
+        char name[64] = "?";
+        (void)ioctl(fd, EVIOCGNAME(sizeof name), name);
+        uint8_t bits[(KEY_CNT + 7) / 8] = {0}, caps[8] = {0};
+        if (m->have_stdin)
+            m->pfds[ev_end + 1] = m->pfds[ev_end];
+        InputState *d = &m->dev[ev_end];
+        memset(d, 0, sizeof *d);
+        ioctl(fd, EVIOCGBIT(0, sizeof caps), caps);
+        d->rel = pressed(caps, EV_REL);
+        d->abs = pressed(caps, EV_ABS) && !ioctl(fd, EVIOCGABS(ABS_X), d->axis) &&
+                 !ioctl(fd, EVIOCGABS(ABS_Y), d->axis + 1);
+        if (ioctl(fd, EVIOCGKEY(sizeof bits), bits) >= 0) {
+            int k = held(d, bits);
+            m->ctrl |= !!d->ctrl;
+            if (initial && k) {
+                m->menu = true;
+                fprintf(stderr,
+                        "[UEFI-BOOT] boot hotkey held at startup (code=%u) -> opening Boot Picker\n", k);
+            }
+        }
+        m->pfds[ev_end] = (struct pollfd){fd, POLLIN, 0};
+        m->ev_num[ev_end] = i;
+        m->ev_mask |= (1U << i);
+        ev_end++;
+        m->nfd++;
+        fprintf(stderr, "[UEFI-INPUT] %s %s: '%s' grab=%d\n",
+                initial ? "opened" : "hot-added", path, name, grabbed);
+    }
+    m->ev_rescan_ns = evdev_now_ns() + 100000000ULL;
+}
 static void open_devices(BootMenuCtx *m) {
     m->mx = m->w / 2;
     m->my = m->h / 2;
@@ -50,30 +100,7 @@ static void open_devices(BootMenuCtx *m) {
             for (unsigned i = 0; i < m->h; i++)
                 memcpy(m->saved + i * m->w, m->vfb + i * m->pitch_px, m->w * 4);
     }
-    for (int i = 0; i < 32; i++) {
-        char path[64];
-        snprintf(path, sizeof path, "/dev/input/event%d", i);
-        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0)
-            continue;
-        ioctl(fd, EVIOCGRAB, 1);
-        uint8_t bits[(KEY_CNT + 7) / 8] = {0}, caps[8] = {0};
-        InputState *d = &m->dev[m->nfd];
-        ioctl(fd, EVIOCGBIT(0, sizeof caps), caps);
-        d->rel = pressed(caps, EV_REL);
-        d->abs = pressed(caps, EV_ABS) && !ioctl(fd, EVIOCGABS(ABS_X), d->axis) &&
-                 !ioctl(fd, EVIOCGABS(ABS_Y), d->axis + 1);
-        if (ioctl(fd, EVIOCGKEY(sizeof bits), bits) >= 0) {
-            int k = held(d, bits);
-            m->ctrl |= !!d->ctrl;
-            if (k) {
-                m->menu = true;
-                fprintf(stderr,
-                        "[UEFI-BOOT] boot hotkey held at startup (code=%u) -> opening Boot Picker\n", k);
-            }
-        }
-        m->pfds[m->nfd++] = (struct pollfd){fd, POLLIN, 0};
-    }
+    rescan_evdev(m, true);
     if (!tcgetattr(0, &m->original)) {
         struct termios t = m->original;
         t.c_lflag &= ~(ICANON | ECHO | ISIG | IEXTEN);
@@ -155,12 +182,31 @@ static int serial_key(bool shell) {
     return c == 'A' ? KEY_UP : c == 'B' ? KEY_DOWN : c == 'C' ? KEY_RIGHT : c == 'D' ? KEY_LEFT : 0;
 }
 static int bmenu_poll_event(BootMenuCtx *m) {
+    if (evdev_now_ns() >= m->ev_rescan_ns)
+        rescan_evdev(m, false);
     if (poll(m->pfds, m->nfd, 8) <= 0)
         return 0;
     for (int i = 0; i < m->nfd; i++) {
+        bool is_stdin = m->have_stdin && i == m->nfd - 1;
+        if (!is_stdin && (m->pfds[i].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            close(m->pfds[i].fd);
+            m->ev_mask &= ~(1U << m->ev_num[i]);
+            int ev_end = m->have_stdin ? m->nfd - 1 : m->nfd;
+            for (int j = i; j + 1 < ev_end; j++) {
+                m->pfds[j] = m->pfds[j + 1];
+                m->dev[j] = m->dev[j + 1];
+                m->ev_num[j] = m->ev_num[j + 1];
+            }
+            if (m->have_stdin)
+                m->pfds[ev_end - 1] = m->pfds[ev_end];
+            m->nfd--;
+            i--;
+            m->ev_rescan_ns = 0;
+            continue;
+        }
         if (!(m->pfds[i].revents & POLLIN))
             continue;
-        if (m->have_stdin && i == m->nfd - 1)
+        if (is_stdin)
             return serial_key(m->shell);
         struct input_event e;
         while (read(m->pfds[i].fd, &e, sizeof e) == sizeof e) {

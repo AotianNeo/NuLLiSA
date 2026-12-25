@@ -2180,13 +2180,12 @@ static uint16_t tablet_axis(int value, int min, int max) {
     return ((int64_t)value - min) * 32767 / ((int64_t)max - min);
 }
 
-static void *input_thread(void *arg) {
-    (void)arg;
-    struct pollfd pfds[17];
-    struct evdev_slot slots[16];
-    memset(slots, 0, sizeof(slots));
-    int nfd = 0;
-    for (int i = 0; i < 16 && nfd < 16; i++) {
+static int input_rescan_evdev(struct pollfd *pfds, struct evdev_slot *slots, int *slot_ev,
+                              uint32_t *opened_mask, int *nfd_p, bool *abs_seeded,
+                              uint16_t *g_abs_x, uint16_t *g_abs_y, bool initial) {
+    int added = 0;
+    for (int i = 0; i < 32 && *nfd_p < 32; i++) {
+        if (*opened_mask & (1U << i)) continue;
         char path[32];
         snprintf(path, sizeof(path), "/dev/input/event%d", i);
         int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -2197,51 +2196,82 @@ static void *input_thread(void *arg) {
         struct input_absinfo ax, ay;
         bool is_abs = (ioctl(fd, EVIOCGABS(ABS_X), &ax) == 0 && ioctl(fd, EVIOCGABS(ABS_Y), &ay) == 0 &&
                        ax.maximum > ax.minimum && ay.maximum > ay.minimum);
-        pfds[nfd].fd = fd;
-        pfds[nfd].events = POLLIN;
-        snprintf(slots[nfd].name, sizeof(slots[nfd].name), "%s", name);
+        int idx = *nfd_p;
+        memset(&slots[idx], 0, sizeof(slots[idx]));
+        pfds[idx + 1].fd = fd;
+        pfds[idx + 1].events = POLLIN;
+        pfds[idx + 1].revents = 0;
+        slot_ev[idx] = i;
+        *opened_mask |= (1U << i);
+        snprintf(slots[idx].name, sizeof(slots[idx].name), "%s", name);
         if (is_abs) {
-            slots[nfd].has_abs = true;
-            slots[nfd].abs_min_x = ax.minimum; slots[nfd].abs_max_x = ax.maximum;
-            slots[nfd].abs_min_y = ay.minimum; slots[nfd].abs_max_y = ay.maximum;
-            slots[nfd].cur_x = ax.value; slots[nfd].cur_y = ay.value;
-            fprintf(stderr, "[INPUT] %s: '%s' grab=%d ABS x=[%d..%d] y=[%d..%d]\n",
-                    path, slots[nfd].name, grabbed, ax.minimum, ax.maximum, ay.minimum, ay.maximum);
+            slots[idx].has_abs = true;
+            slots[idx].abs_min_x = ax.minimum; slots[idx].abs_max_x = ax.maximum;
+            slots[idx].abs_min_y = ay.minimum; slots[idx].abs_max_y = ay.maximum;
+            slots[idx].cur_x = ax.value; slots[idx].cur_y = ay.value;
+            if (!*abs_seeded) {
+                *g_abs_x = tablet_axis(ax.value, ax.minimum, ax.maximum);
+                *g_abs_y = tablet_axis(ay.value, ay.minimum, ay.maximum);
+                bm_uhci_seed_abs(*g_abs_x, *g_abs_y);
+                *abs_seeded = true;
+            }
+            fprintf(stderr, "[INPUT] %s%s: '%s' grab=%d ABS x=[%d..%d] y=[%d..%d]\n",
+                    initial ? "" : "hot-added ", path, slots[idx].name, grabbed,
+                    ax.minimum, ax.maximum, ay.minimum, ay.maximum);
         } else {
-            fprintf(stderr, "[INPUT] %s: '%s' grab=%d\n", path, slots[nfd].name, grabbed);
+            fprintf(stderr, "[INPUT] %s%s: '%s' grab=%d\n",
+                    initial ? "" : "hot-added ", path, slots[idx].name, grabbed);
         }
-        nfd++;
+        (*nfd_p)++;
+        added++;
     }
-    fprintf(stderr, "[INPUT] opened %d evdev device(s)\n", nfd);
+    return added;
+}
+
+static void *input_thread(void *arg) {
+    (void)arg;
+    struct pollfd pfds[33];
+    struct evdev_slot slots[32];
+    int slot_ev[32];
+    uint32_t opened_mask = 0;
+    memset(slots, 0, sizeof(slots));
+    int nfd = 0;
     uint8_t btns = 0, mod_ctrl = 0, mod_alt = 0;
     uint16_t g_abs_x = 16384, g_abs_y = 16384;
-    // Seed the tablet from EVIOCGABS before any motion event arrives.
-    for (int i = 0; i < nfd; ++i) {
-        const struct evdev_slot *sl = &slots[i];
-        if (!sl->has_abs) continue;
-        g_abs_x = tablet_axis(sl->cur_x, sl->abs_min_x, sl->abs_max_x);
-        g_abs_y = tablet_axis(sl->cur_y, sl->abs_min_y, sl->abs_max_y);
-        bm_uhci_seed_abs(g_abs_x, g_abs_y);
-        break;
-    }
+    bool abs_seeded = false;
+    pfds[0] = (struct pollfd){ .fd = input_event_fd, .events = POLLIN };
+    input_rescan_evdev(pfds, slots, slot_ev, &opened_mask, &nfd, &abs_seeded, &g_abs_x, &g_abs_y, true);
+    fprintf(stderr, "[INPUT] opened %d evdev device(s)\n", nfd);
     bool shift_down = false;
     int dbg_ev = 0, dbg_btn = 0, dbg_cad = 0;
-    pfds[nfd] = (struct pollfd){ .fd = input_event_fd, .events = POLLIN };
-    while (!g_stop && nfd > 0) {
-        int r = poll(pfds, (nfds_t)nfd + 1, -1);
-        if (g_stop || (r > 0 && pfds[nfd].revents)) break;
-        if (r <= 0) continue;
+    while (!g_stop) {
+        int r = poll(pfds, (nfds_t)nfd + 1, 250);
+        if (g_stop || (r > 0 && pfds[0].revents)) break;
+        if (r == 0) {
+            input_rescan_evdev(pfds, slots, slot_ev, &opened_mask, &nfd, &abs_seeded, &g_abs_x, &g_abs_y, false);
+            continue;
+        }
+        if (r < 0) continue;
+        bool need_rescan = false;
         for (int i = 0; i < nfd; i++) {
-            if (pfds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                close(pfds[i].fd);
-                pfds[i].fd = -1;
+            if (pfds[i + 1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                close(pfds[i + 1].fd);
+                opened_mask &= ~(1U << slot_ev[i]);
+                for (int j = i; j + 1 < nfd; j++) {
+                    pfds[j + 1] = pfds[j + 2];
+                    slots[j] = slots[j + 1];
+                    slot_ev[j] = slot_ev[j + 1];
+                }
+                nfd--;
+                i--;
+                need_rescan = true;
                 continue;
             }
-            if (!(pfds[i].revents & POLLIN)) continue;
+            if (!(pfds[i + 1].revents & POLLIN)) continue;
             struct evdev_slot *sl = &slots[i];
             bool pending = false;
             struct input_event ev;
-            while (!g_stop && read(pfds[i].fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+            while (!g_stop && read(pfds[i + 1].fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
                 bool button = ev.type == EV_KEY && ev.code >= BTN_LEFT && ev.code <= BTN_MIDDLE;
                 bool wheel = ev.type == EV_REL && ev.code == REL_WHEEL;
                 if ((button || wheel) && bm_uhci_configured()) {
@@ -2361,8 +2391,13 @@ static void *input_thread(void *arg) {
             }
             if (pending) tablet_push(btns, g_abs_x, g_abs_y, 0);
         }
+        if (need_rescan)
+            input_rescan_evdev(pfds, slots, slot_ev, &opened_mask, &nfd, &abs_seeded, &g_abs_x, &g_abs_y, false);
     }
-    for (int i = 0; i < nfd; i++) close(pfds[i].fd);
+    for (int i = 0; i < nfd; i++) {
+        (void)ioctl(pfds[i + 1].fd, EVIOCGRAB, 0);
+        close(pfds[i + 1].fd);
+    }
     return NULL;
 }
 
