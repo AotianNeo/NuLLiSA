@@ -66,7 +66,9 @@ bool shadow_start(Shadow *s, ShadowArgs a, unsigned slot, bool (*match)(const st
         struct chimera_pci_dev *d = &list.devs[j];
         if (!match(d))
             continue;
+#ifndef BM_SVGA3_QEMU_EL1
         bm_pci_pt_exclude_bdf(d->domain, d->bus, d->dev, d->fn);
+#endif
         if (d->bar[0].len < (nic || xhci ? 4096u : 8192u) || (nic && d->bar[1].len < 4096u))
             continue;
         s->slot = slot;
@@ -130,7 +132,9 @@ bool shadow_start(Shadow *s, ShadowArgs a, unsigned slot, bool (*match)(const st
             release(s);
             return false;
         }
+#ifndef BM_SVGA3_QEMU_EL1
         bm_msi_init_n(slot, 0, x, nic ? 8 : xhci ? 1 : 16, a.post);
+#endif
         fprintf(stderr, "[%s] %04x:%04x %02x:%02x.%u -> 0:%u.0 host_msi=%u\n", label(s), d->vendor,
                 d->device, d->bus, d->dev, d->fn, slot, s->irq.pad);
         return true;
@@ -140,8 +144,10 @@ bool shadow_start(Shadow *s, ShadowArgs a, unsigned slot, bool (*match)(const st
 uint32_t shadow_cfg(Shadow *s, unsigned o, unsigned n, bool wr, uint32_t v) {
     if (o >= 256 || !n || n > 4 || (o & (n - 1)))
         return ~0u;
+#ifndef BM_SVGA3_QEMU_EL1
     if (bm_msi_cfg(s->slot, o, n, wr, &v))
         return v;
+#endif
     pthread_mutex_lock(&s->lock);
     unsigned i = o / 4, k = (o & 3) * 8, m = ~0u >> (32 - 8 * n);
     unsigned mask = i == 1 ? 0x407 : i == 15 ? 255 : i >= 4 && i < 10 ? s->mask[i - 4] : 0;
@@ -167,7 +173,9 @@ bool shadow_mmio(Shadow *s, uint64_t g, unsigned n, bool wr, uint64_t *v) {
             for (unsigned j = 0; j < n; j += 4) {
                 unsigned o = (g & ~m) + j, w = *v >> (8 * j);
                 if (i >= 2) {
+#ifndef BM_SVGA3_QEMU_EL1
                     if (!bm_msix_mmio(s->slot, o, n > 4 ? 4 : n, wr, &w))
+#endif
                         w = 0;
                 } else if (n < 4) {
                     unsigned align = o & ~3u, sh = (o & 3u) * 8u;

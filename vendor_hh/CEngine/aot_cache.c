@@ -1,9 +1,15 @@
 // Persistent Content-Addressed, ASLR-Relocatable AOT Code Cache for HVDBT CEngine.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "aot_cache.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -348,6 +354,7 @@ struct AotCache {
     uint64_t recent_miss[AOT_RECENT_SLOTS];
     uint64_t hot[AOT_RECENT_SLOTS];
     bool user_t1_only;
+    bool user_only;
     char    *path;
     uint64_t abi_hash;
     uint64_t max_bytes;
@@ -360,6 +367,13 @@ struct AotCache {
     uint32_t disk_t2_count;
     uint32_t disk_pinned_count;
     uint64_t disk_payload_off;
+
+    pthread_mutex_t verify_lock;
+    pthread_t       verify_tid;
+    bool            verify_joinable;
+    uint8_t        *pending_map;
+    size_t          pending_size;
+    AotFileHeader   pending_hdr;
 
     pthread_mutex_t lock;
     AotArenaChunk  *arena_head;
@@ -550,7 +564,8 @@ static const AotDiskRecordHeader *aot_stage_find_lockfree(const AotCache *c, con
 }
 
 static bool aot_disk_find(const AotCache *c, const AotKey *key, uint64_t kh, AotBlockView *out_view) {
-    if (!c->disk_map || !c->disk_index || c->disk_buckets == 0)
+    uint8_t *dmap = __atomic_load_n(&c->disk_map, __ATOMIC_ACQUIRE);
+    if (!dmap || !c->disk_index || c->disk_buckets == 0)
         return false;
     uint32_t mask = c->disk_buckets - 1U;
     for (uint32_t h = (uint32_t)kh & mask, n = 0; n < c->disk_buckets; n++, h = (h + 1U) & mask) {
@@ -560,7 +575,7 @@ static bool aot_disk_find(const AotCache *c, const AotKey *key, uint64_t kh, Aot
         if (s->key_hash != kh)
             continue;
         AotBlockView v;
-        if (aot_unpack_record(c->disk_map, c->disk_size, s->rec_off, false, &v) &&
+        if (aot_unpack_record(dmap, c->disk_size, s->rec_off, false, &v) &&
             aot_key_eq(&v.key, key)) {
             if (out_view)
                 *out_view = v;
@@ -571,6 +586,65 @@ static bool aot_disk_find(const AotCache *c, const AotKey *key, uint64_t kh, Aot
 }
 
 // ---- Lifecycle: Open / Close ----
+
+static void *aot_verify_disk_worker(void *arg) {
+    AotCache *c = (AotCache *)arg;
+#ifdef __linux__
+    /* Unpin from CPU 0 (QEMU main thread) so 800+ MiB XXH64 runs on a spare core
+     * in parallel with OVMF + Boot Picker without delaying first-frame display. */
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu > 1) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (long i = 1; i < ncpu && i < CPU_SETSIZE; i++)
+            CPU_SET((int)i, &set);
+        (void)sched_setaffinity(0, sizeof(set), &set);
+    }
+#endif
+    uint8_t *m = c->pending_map;
+    size_t fsz = c->pending_size;
+    AotFileHeader hdr = c->pending_hdr;
+    if (!m)
+        return NULL;
+
+    uint64_t calc = aot_xxh64(m + hdr.header_bytes, fsz - hdr.header_bytes, AOT_XXH_FILE_SEED);
+    if (calc != hdr.payload_xxh64) {
+        __atomic_fetch_add(&c->stats.corrupt_files_ignored, 1ULL, __ATOMIC_RELAXED);
+        munmap(m, fsz);
+        c->pending_map = NULL;
+        return NULL;
+    }
+
+    c->disk_size = fsz;
+    c->disk_index = (const AotIndexSlot *)(m + hdr.index_offset);
+    c->disk_buckets = hdr.index_buckets;
+    c->disk_entry_count = hdr.entry_count;
+    c->disk_t2_count = hdr.t2_entry_count;
+    c->disk_pinned_count = hdr.pinned_entry_count;
+    c->disk_payload_off = hdr.payload_offset;
+    __atomic_store_n(&c->stats.loaded_from_disk, hdr.entry_count, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->stats.loaded_t2_from_disk, hdr.t2_entry_count, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->stats.loaded_pinned_from_disk, hdr.pinned_entry_count, __ATOMIC_RELAXED);
+    c->pending_map = NULL;
+    __atomic_store_n(&c->disk_map, m, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void aot_wait_disk_verify(AotCache *c) {
+    if (!c)
+        return;
+    pthread_mutex_lock(&c->verify_lock);
+    bool joinable = c->verify_joinable;
+    pthread_t tid = c->verify_tid;
+    c->verify_joinable = false;
+    pthread_mutex_unlock(&c->verify_lock);
+    if (joinable)
+        pthread_join(tid, NULL);
+}
+
+void aot_wait_ready(AotCache *c) {
+    aot_wait_disk_verify(c);
+}
 
 static void aot_try_mmap_disk(AotCache *c) {
     int fd = open(c->path, O_RDONLY);
@@ -618,24 +692,22 @@ static void aot_try_mmap_disk(AotCache *c) {
         munmap(m, fsz);
         return;
     }
-    uint64_t calc = aot_xxh64(base + hdr->header_bytes, fsz - hdr->header_bytes, AOT_XXH_FILE_SEED);
-    if (calc != hdr->payload_xxh64) {
-        c->stats.corrupt_files_ignored++;
-        munmap(m, fsz);
-        return;
-    }
 
-    c->disk_map = (uint8_t *)m;
-    c->disk_size = fsz;
-    c->disk_index = (const AotIndexSlot *)(base + hdr->index_offset);
-    c->disk_buckets = hdr->index_buckets;
-    c->disk_entry_count = hdr->entry_count;
-    c->disk_t2_count = hdr->t2_entry_count;
-    c->disk_pinned_count = hdr->pinned_entry_count;
-    c->disk_payload_off = hdr->payload_offset;
-    c->stats.loaded_from_disk = hdr->entry_count;
-    c->stats.loaded_t2_from_disk = hdr->t2_entry_count;
-    c->stats.loaded_pinned_from_disk = hdr->pinned_entry_count;
+    /* Verify multi-megabyte payload asynchronously so OVMF + Boot Picker launch with 0ms stall.
+     * Small files (<= 4 MiB, e.g. unit tests) verify inline. */
+    c->pending_map = (uint8_t *)m;
+    c->pending_size = fsz;
+    c->pending_hdr = *hdr;
+    if (fsz > (4U << 20)) {
+        pthread_mutex_lock(&c->verify_lock);
+        if (pthread_create(&c->verify_tid, NULL, aot_verify_disk_worker, c) == 0) {
+            c->verify_joinable = true;
+            pthread_mutex_unlock(&c->verify_lock);
+            return;
+        }
+        pthread_mutex_unlock(&c->verify_lock);
+    }
+    aot_verify_disk_worker(c);
 }
 
 AotCache *aot_open(const char *path, uint64_t abi_hash, uint64_t max_bytes) {
@@ -652,10 +724,13 @@ AotCache *aot_open(const char *path, uint64_t abi_hash, uint64_t max_bytes) {
     c->abi_hash = abi_hash;
     const char *policy = getenv("LC_HVDBT_AOT_USER_T1");
     c->user_t1_only = policy && !strcmp(policy, "1");
+    const char *user_only = getenv("LC_HVDBT_AOT_USER_ONLY");
+    c->user_only = user_only && !strcmp(user_only, "1");
     c->max_bytes = max_bytes ? max_bytes : AOT_DEFAULT_MAX_BYTES;
     pthread_mutex_init(&c->lock, NULL);
     pthread_mutex_init(&c->save_lock, NULL);
     pthread_mutex_init(&c->frame_lock, NULL);
+    pthread_mutex_init(&c->verify_lock, NULL);
     // The optional hot-SMC path can append beyond the last translated
     // instruction without a host invalidation. Hash the actual page in
     // that mode. The persistent code cache itself remains enabled.
@@ -687,6 +762,7 @@ void aot_close(AotCache *c, bool save_dirty) {
     pthread_mutex_unlock(&c->save_lock);
     if (joinable)
         pthread_join(tid, NULL);
+    aot_wait_disk_verify(c);
 
     if (save_dirty) {
         pthread_mutex_lock(&c->lock);
@@ -712,6 +788,7 @@ void aot_close(AotCache *c, bool save_dirty) {
     }
     free(c->frame_cache);
     free(c->path);
+    pthread_mutex_destroy(&c->verify_lock);
     pthread_mutex_destroy(&c->frame_lock);
     pthread_mutex_destroy(&c->save_lock);
     pthread_mutex_destroy(&c->lock);
@@ -811,6 +888,8 @@ void aot_clear_frame_hashes(AotCache *c) {
 /* Fusion cold-to-warm replay stalled before the Windows storage driver
  * started. Keep early boot and privileged blocks on the translator path. */
 static bool aot_allowed(const AotCache *c, const AotKey *key) {
+    if (c->user_only && (key->mode_bits & AOT_MODE_CPL_MASK) != 3)
+        return false;
     return !c->user_t1_only ||
            (key->mode_bits & (AOT_MODE_CPL_MASK | AOT_MODE_IS_T2)) == 3;
 }
@@ -1297,6 +1376,7 @@ bool aot_save(AotCache *c) {
         return false;
 
     pthread_mutex_lock(&c->save_lock);
+    aot_wait_disk_verify(c);
 
     pthread_mutex_lock(&c->lock);
     uint32_t cap = c->stage_count + c->disk_entry_count + 16U;
@@ -1347,6 +1427,8 @@ bool aot_save(AotCache *c) {
             if (!aot_unpack_record(c->disk_map, c->disk_size, off, false, &dv))
                 continue;
             uint64_t kh = c->disk_index[i].key_hash;
+            if (aot_stage_find_lockfree(c, &dv.key, kh) != NULL)
+                continue;
             size_t rsz = aot_record_disk_size(dv.code_words, dv.pcm_count, dv.reloc_count, dv.has_t2_meta ? 1U : 0U);
             AotEmitItem it = { c->disk_map + off, rsz, kh, dv.priority };
             if (dv.priority >= AOT_PRIO_PINNED)

@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   build-and-verify:
-    name: Build EFI/ISO & Unit Suites (ARM64)
+    name: Build QEMU-EL1 EFI/ISO & Unit Suites (ARM64)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
 
@@ -29,11 +29,15 @@ jobs:
         id: meta
         run: |
           VER="$(tr -d '[:space:]' < kernel/VERSION)"
+          QBASE="$(tr -d '[:space:]' < qemu/BASE_COMMIT)"
           echo "kernel_ver=${VER}" >> "$GITHUB_OUTPUT"
+          echo "qemu_base=${QBASE:0:12}" >> "$GITHUB_OUTPUT"
           echo "Runner arch: $(uname -m), CPUs: $(nproc)"
           mkdir -p \
             "$HOME/.cache/nullisa/kernel-tarball" \
             "$HOME/.cache/nullisa/kbuild" \
+            "$HOME/.cache/nullisa/qemu-base" \
+            "$HOME/.cache/nullisa/qemu-src" \
             "$HOME/.cache/nullisa/ccache" \
             "$PWD/build"
 
@@ -47,8 +51,8 @@ jobs:
           file: scripts/Dockerfile.builder
           tags: chimeravm-builder:arm64
           load: true
-          cache-from: type=gha,scope=chimeravm-builder-arm64
-          cache-to: type=gha,mode=max,scope=chimeravm-builder-arm64
+          cache-from: type=gha,scope=chimeravm-builder-arm64-v2
+          cache-to: type=gha,mode=max,scope=chimeravm-builder-arm64-v2
 
       - name: Cache Linux kernel tarball
         id: cache-tarball
@@ -62,20 +66,31 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/nullisa/kbuild
-          key: nullisa-kbuild-arm64-v1-${{ steps.meta.outputs.kernel_ver }}-${{ hashFiles('kernel/**', 'kmod/**', 'scripts/Dockerfile.builder', 'scripts/prepare_kernel.sh') }}
+          key: nullisa-kbuild-arm64-v2-${{ steps.meta.outputs.kernel_ver }}-${{ hashFiles('kernel/**', 'kmod/**', 'scripts/Dockerfile.builder', 'scripts/prepare_kernel.sh') }}
           restore-keys: |
-            nullisa-kbuild-arm64-v1-${{ steps.meta.outputs.kernel_ver }}-
+            nullisa-kbuild-arm64-v2-${{ steps.meta.outputs.kernel_ver }}-
 
-      - name: Cache ccache (CEngine, Zydis, VMM, Monitor, Kernel)
+      - name: Cache QEMU-EL1 base & patched source tree
+        id: cache-qemu
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/nullisa/qemu-base
+            ~/.cache/nullisa/qemu-src
+          key: nullisa-qemu-src-v1-${{ steps.meta.outputs.qemu_base }}-${{ hashFiles('qemu/**') }}
+          restore-keys: |
+            nullisa-qemu-src-v1-${{ steps.meta.outputs.qemu_base }}-
+
+      - name: Cache ccache (CEngine, Zydis, QEMU-EL1, Monitor, Kernel)
         id: cache-ccache
         uses: actions/cache@v4
         with:
           path: ~/.cache/nullisa/ccache
-          key: nullisa-ccache-arm64-v1-${{ steps.meta.outputs.kernel_ver }}-${{ hashFiles('vendor_hh/**', 'vmm/**', 'kmod/**', 'kernel/**', 'scripts/Dockerfile.builder') }}
+          key: nullisa-ccache-arm64-v2-${{ steps.meta.outputs.kernel_ver }}-${{ hashFiles('vendor_hh/**', 'el1_engine/**', 'vmm/**', 'kmod/**', 'kernel/**', 'qemu/**', 'scripts/Dockerfile.builder') }}
           restore-keys: |
-            nullisa-ccache-arm64-v1-${{ steps.meta.outputs.kernel_ver }}-
+            nullisa-ccache-arm64-v2-${{ steps.meta.outputs.kernel_ver }}-
 
-      - name: Build Monitor, VMM, BOOTAA64.EFI, Hybrid ISO & Run Unit Suites
+      - name: Build Monitor, QEMU-EL1, NullisaPicker.efi, BOOTAA64.EFI, Hybrid ISO & Unit Suites
         run: |
           set -euo pipefail
           docker run --rm --privileged \
@@ -89,7 +104,9 @@ jobs:
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
             -v "$HOME/.cache/nullisa/kernel-tarball:/cache/kernel" \
+            -v "$HOME/.cache/nullisa/qemu-base:/cache/qemu" \
             -v "$HOME/.cache/nullisa/kbuild:/src" \
+            -v "$HOME/.cache/nullisa/qemu-src:/ws_qemu" \
             -v "$HOME/.cache/nullisa/ccache:/ccache" \
             -v "$PWD:/ws" \
             -v "$PWD/build:/out" \
@@ -99,13 +116,14 @@ jobs:
         if: always()
         run: |
           {
-            echo "## NuLLiSA ARM64 Cached Build & Verification"
+            echo "## NuLLiSA QEMU-EL1 ARM64 Build & Verification"
             echo ""
             echo "### Cache Status"
             echo "| Layer | Exact Hit |"
             echo "| --- | --- |"
             echo "| Kernel Tarball (\`${{ steps.meta.outputs.kernel_ver }}\`) | \`${{ steps.cache-tarball.outputs.cache-hit || 'false' }}\` |"
             echo "| Kernel Build Tree | \`${{ steps.cache-kbuild.outputs.cache-hit || 'false' }}\` |"
+            echo "| QEMU-EL1 Source (\`${{ steps.meta.outputs.qemu_base }}\`) | \`${{ steps.cache-qemu.outputs.cache-hit || 'false' }}\` |"
             echo "| Compiler ccache | \`${{ steps.cache-ccache.outputs.cache-hit || 'false' }}\` |"
             echo ""
             if [ -f build/timings.tsv ]; then
@@ -118,7 +136,7 @@ jobs:
               echo ""
             fi
             if [ -f build/SHA256SUMS.txt ]; then
-              echo "### Artifacts (< 10 MiB Budget)"
+              echo "### Artifacts (< 24 MiB Budget)"
               echo "| Artifact | Size | SHA-256 |"
               echo "| --- | --- | --- |"
               while read -r sha name; do
@@ -152,7 +170,7 @@ jobs:
           retention-days: 14
           path: |
             build/BOOTAA64.EFI
-            build/BOOTAA64.nosvga3.EFI
+            build/NullisaPicker.efi
             build/ChimeraVM-Linux-arm64.iso
             build/SHA256SUMS.txt
             build/test_results.tsv
@@ -187,19 +205,17 @@ jobs:
           ISO_NAME="NuLLiSA-${TAG}-arm64.iso"
           cp "dist-raw/ChimeraVM-Linux-arm64.iso" "release-assets/${ISO_NAME}"
           cp "dist-raw/BOOTAA64.EFI" "release-assets/BOOTAA64.EFI"
-          cp "dist-raw/BOOTAA64.nosvga3.EFI" "release-assets/BOOTAA64.nosvga3.EFI"
 
           (
             cd release-assets
-            sha256sum "${ISO_NAME}" BOOTAA64.EFI BOOTAA64.nosvga3.EFI > SHA256SUMS.txt
+            sha256sum "${ISO_NAME}" BOOTAA64.EFI > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
           )
 
-          # Enforce < 10 MiB budget on every binary asset
-          for f in "release-assets/${ISO_NAME}" release-assets/BOOTAA64.EFI release-assets/BOOTAA64.nosvga3.EFI; do
+          for f in "release-assets/${ISO_NAME}" release-assets/BOOTAA64.EFI; do
             sz="$(stat -c%s "$f")"
-            if [ "$sz" -le 0 ] || [ "$sz" -ge 10485760 ]; then
-              echo "Asset size out of < 10 MiB budget: $f ($sz bytes)" >&2
+            if [ "$sz" -le 0 ] || [ "$sz" -ge 25165824 ]; then
+              echo "Asset size out of < 24 MiB budget: $f ($sz bytes)" >&2
               exit 1
             fi
           done
@@ -215,9 +231,9 @@ jobs:
           {
             echo "## NuLLiSA ${TAG}"
             echo ""
-            echo "Sub-10 MiB bare-metal ARM64 UEFI appliance for native-grade x86_64 UEFI and experimental Legacy BIOS virtualization (Linux \`${KERNEL_VER}\` + EL1 monitor + two-tier \`CEngine\` DBT + standalone VMM)."
+            echo "Self-contained ARM64 UEFI appliance running slimmed **QEMU-EL1** (Q35 + OVMF/SeaBIOS single-process dual-firmware hot-switch + EL1 monitor + two-tier \`CEngine\` DBT + 4-way direct PCI passthrough) on Linux \`${KERNEL_VER}\`."
             echo ""
-            echo "> **Status**: Early technical preview. Built natively on ARM64 GitHub Actions with **${PASS_COUNT}/${SUITE_COUNT}** unit & regression suites passing."
+            echo "> **Status**: Built natively on ARM64 GitHub Actions with **${PASS_COUNT}/${SUITE_COUNT}** unit & regression suites passing."
             echo ""
             echo "### Release Assets"
             echo ""
@@ -228,44 +244,24 @@ jobs:
               mib="$(awk -v s="$sz" 'BEGIN{printf "%.2f MiB", s/1048576}')"
               case "$name" in
                 *.iso) desc="Universal hybrid ARM64 UEFI ISO (CD-ROM & raw USB \`dd\`)" ;;
-                BOOTAA64.EFI) desc="Standalone ARM64 UEFI payload (auto SVGA3 passthrough + DRM fallback)" ;;
-                BOOTAA64.nosvga3.EFI) desc="Standalone ARM64 UEFI payload (forced DRM \`/dev/fb0\` mode)" ;;
+                BOOTAA64.EFI) desc="Standalone ARM64 UEFI payload (QEMU-EL1 + 4-way PCI PT + DRM fallback)" ;;
                 *) desc="Release artifact" ;;
               esac
               echo "| \`${name}\` | ${desc} | ${sz} B (${mib}) | \`${sha}\` |"
             done < release-assets/SHA256SUMS.txt
             echo ""
-            echo "### Quick Start"
-            echo ""
-            echo "1. **Verify checksums**:"
-            echo '   ```bash'
-            echo "   shasum -a 256 -c SHA256SUMS.txt   # macOS"
-            echo "   sha256sum -c SHA256SUMS.txt       # Linux"
-            echo '   ```'
-            echo "2. **VMware Fusion / Parallels (Apple Silicon)**: Create an ARM64 UEFI VM (\`>= 12 GiB\` RAM, 8–16 vCPUs), attach \`${ISO_NAME}\` as CD/DVD, attach your x86_64 disk or installer ISO, and boot."
-            echo "3. **Bare-Metal ARM64 UEFI (USB)**:"
-            echo '   ```bash'
-            echo "   sudo dd if=${ISO_NAME} of=/dev/rdiskN bs=4m status=progress && sync"
-            echo '   ```'
-            echo ""
             echo "### Highlights"
             echo ""
-            echo "- **Sub-10 MiB Hybrid ISO / UEFI Payload**: Single-copy ISO9660 + El Torito (\`0xEF\`) + Hybrid MBR (\`0xEF\`) + FAT16 ESP."
-            echo "- **EL1 Two-Tier SMP JIT**: Multi-vCPU x86_64→ARM64 dynamic binary translation with AVX2/BMI2/SSSE3/x87 emission, dedicated kernel code cache + rotating user arenas, precise byte-range SMC invalidation, and AOT cache."
-            echo "- **Direct PCI Shadow-DMA Passthrough**: VMware SVGA3 (\`15ad:0406\`, EL1 SVGA2 port fast-path, unmodified guest D3D11 / 120 Hz VSync), Intel HDA (\`15ad:1977\` with ALSA fallback), Intel 82574L NIC, and AHCI (plus experimental NVMe / VMXNET3 PT)."
-            echo "- **Graphical Boot Picker, Built-in EFI Shell & BIOS CSM**: Mouse/keyboard volume picker with auto-boot countdown, live media rescan, persistent guest NVRAM, \`Shell>\`, and experimental Legacy BIOS CSM."
-            echo "- **VMware Backdoor Bridge**: Unmodified WHQL VMware Tools support (dynamic HiDPI resize, clipboard, HGFS, DnD)."
+            echo "- **QEMU-EL1 Backend + Q35**: Slimmed \`qemu-system-x86_64\` accelerated by ARM64 EL1 monitor (\`kmod/\`) and two-tier \`CEngine\` DBT (\`el1_engine/\`, \`vendor_hh/\`) with zero-TLBI ASID split and asynchronous AOT disk verification."
+            echo "- **4-Way Direct PCI Shadow-DMA Passthrough**: VMware SVGA3 (\`15ad:0406\`), Intel HDA (\`15ad:1977\`), VMXNET3 10 Gbps NIC (\`15ad:07b0`), and AHCI SATA with automatic software fallback."
+            echo "- **In-Guest UEFI Boot Picker & Single-Process Dual-Firmware Hot-Switch**: \`NullisaPicker.efi\` launches directly inside OVMF (~7s from power-on), supports full USB HID Tablet mouse & keyboard navigation, and hot-switches between OVMF (UEFI) and SeaBIOS (Legacy MBR) without restarting QEMU."
+            echo "- **VMware Backdoor Bridge**: Transparent \`0x5658\`/\`0x5659\` forwarding for unmodified WHQL VMware Tools (HiDPI resize, clipboard, HGFS, DnD) while blocking \`vmmouse\` hijacking of USB HID Tablet."
             echo ""
             echo "### Verification"
             echo ""
             echo "- Commit: \`${GITHUB_SHA}\`"
             echo "- Workflow Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
             echo "- Native ARM64 Suites: **${PASS_COUNT}/${SUITE_COUNT} PASS**"
-            echo ""
-            echo "### Known Limitations"
-            echo ""
-            echo "- Direct PCI DMA passthrough operates without IOMMU isolation and is intended for trusted guest workloads."
-            echo "- Real-time audio DPC latency under continuous high-refresh window dragging, A/V sync tuning, and NVMe/xHCI passthrough remain under active development."
           } > release-notes.md
 
       - name: Create or Update GitHub Release

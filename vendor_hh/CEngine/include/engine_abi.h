@@ -91,12 +91,17 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define PCMAP_BYTES_PRIV (128ULL << 20)
 #define CC_PART2_WORD ((OFF_CC2 - OFF_CC) / 4)
 
-// Kernel code occupies the low half up to the T2 island. Seven
-// rotating user slots share the high half (6/7 live simultaneously = ~99 MiB peak).
-// All targets stay within branch reach of the T2 island and their nearest stub bank.
+// Kernel code occupies [0..48 MiB) (slot 0); two low rotating user slots occupy
+// [48..120 MiB) (slots 1..2, 36 MiB each) before the T2 island [120..124 MiB),
+// and five high rotating user slots occupy [124..248 MiB) (slots 3..7, 24.5-26 MiB
+// each), giving 196 MiB total user space (~168-172 MiB across 6 live slots).
+// Every word stays within ±128 MiB of the T2 island and its nearest stub bank.
 #define P0_SLOTS 8U
-#define P0_USER_WORDS ((17U << 18) + (1U << 17))
-#define P0_USER_BLOCKS (110U << 10)
+#define P0_KERNEL_WORDS (12U << 20)
+#define P0_USER_LO_SLOTS 2U
+#define P0_USER_LO_WORDS (9U << 20)
+#define P0_USER_HI_WORDS ((24U << 18) + (1U << 17))
+#define P0_USER_BLOCKS (135U << 10)
 #define P0_KERNEL_BLOCKS ((uint32_t)BLOCKS_MAX - (P0_SLOTS - 1U) * P0_USER_BLOCKS)
 #define CC_T2_OFF (120ULL << 20)
 #define CC_T2_SIZE (4ULL << 20)
@@ -108,6 +113,22 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define OFF_META_T2 (953ULL << 20) // 1 MiB in unused 953..954 MiB (EL1 rw): 8192 T2TrapMeta (64B) per partition
 #define OFF_PCMAP_T2 (954ULL << 20) // 8 MiB in unused 952..1024 MiB (EL1 rw): 1M PcMaps per partition
 #define T2_PCMAP_ENTRIES (1U << 20)
+// 64 MiB EL1-accessible 4-way set-associative global shared block cache (704..768 MiB in unused 664..768 MiB below OFF_PAGEINFO).
+// Eliminates cross-process EL1->EL0 tr_cached() exits for already-translated single-page shared DLL/kernel blocks.
+#define OFF_SHARED_HASH (704ULL << 20)
+#define SHARED_HASH_SETS (1ULL << 19) // 524,288 sets * 4 ways * 32B = 64 MiB (2,097,152 entries)
+#define SHARED_HASH_WAYS 4U
+#define SHARED_HASH_BYTES (SHARED_HASH_SETS * SHARED_HASH_WAYS * 32ULL)
+typedef struct {
+    uint64_t rip;  // x86 RIP (0 = empty)
+    uint64_t tag;  // frame0_gpa[63:12] | cpl[1:0] | compat[2] | fp_trap[3] | is_uframe[4] | avx_cap[5]
+    uint64_t arm;  // ARM64 code cache entry VA
+    uint64_t meta; // low32 = seqlock (even=stable, odd=writing); high32 = exact BlockEntry key
+} SharedHashSlot;
+_Static_assert(sizeof(SharedHashSlot) == 32, "SharedHashSlot must be 32B");
+_Static_assert(OFF_SHARED_HASH >= OFF_SHADOW_META + (160ULL << 20) &&
+               OFF_SHARED_HASH + SHARED_HASH_BYTES <= OFF_PAGEINFO,
+               "OFF_SHARED_HASH must sit cleanly between shadow meta and OFF_PAGEINFO");
 // EL1-only gap after PCMAP2, below the SVGA DMA arena at 1920 MiB.
 #define OFF_SMC_LINES (1824ULL << 20)
 #define OFF_SMC_GATE (1856ULL << 20)
@@ -209,17 +230,25 @@ typedef struct {
 _Static_assert(sizeof(T2TrapMeta) == 64, "T2TrapMeta must be 64 bytes");
 
 static inline uint32_t engine_p0_slot_word_base(uint32_t slot) {
-    if (slot == P0_SLOTS) return CC_SIZE / 4;
-    return slot ? CC_T2_WORD0 + CC_T2_WORDS + (slot - 1U) * P0_USER_WORDS : 0;
+    if (slot == 0) return 0;
+    if (slot <= P0_USER_LO_SLOTS)
+        return P0_KERNEL_WORDS + (slot - 1U) * P0_USER_LO_WORDS;
+    if (slot >= P0_SLOTS) return CC_SIZE / 4;
+    return CC_T2_WORD0 + CC_T2_WORDS + (slot - 1U - P0_USER_LO_SLOTS) * P0_USER_HI_WORDS;
 }
 static inline uint32_t engine_p0_words(uint32_t slot) {
-    return slot ? engine_p0_slot_word_base(slot+1) - engine_p0_slot_word_base(slot) : CC_T2_WORD0;
+    if (slot == 0) return P0_KERNEL_WORDS;
+    if (slot <= P0_USER_LO_SLOTS) return P0_USER_LO_WORDS;
+    if (slot + 1U < P0_SLOTS) return P0_USER_HI_WORDS;
+    return (CC_SIZE / 4) - engine_p0_slot_word_base(slot);
 }
 static inline int engine_p0_slot_of_word(uint32_t word) {
-    if (word < CC_T2_WORD0) return 0;
+    if (word < P0_KERNEL_WORDS) return 0;
+    if (word < CC_T2_WORD0)
+        return (int)(1U + (word - P0_KERNEL_WORDS) / P0_USER_LO_WORDS);
     uint32_t u0 = CC_T2_WORD0 + CC_T2_WORDS;
     if (word < u0 || word >= CC_SIZE / 4) return -1;
-    uint32_t s = 1U + (word - u0) / P0_USER_WORDS;
+    uint32_t s = 1U + P0_USER_LO_SLOTS + (word - u0) / P0_USER_HI_WORDS;
     return (int)(s >= P0_SLOTS ? P0_SLOTS - 1U : s);
 }
 static inline uint32_t engine_p0_first(uint32_t slot) {
@@ -243,7 +272,8 @@ _Static_assert(CC_SIZE == (248ULL << 20) && OFF_CC - OFF_STUBS == (2ULL << 20) &
 _Static_assert(OFF_FEX_L1_END <= OFF_BLOCKS && OFF_BLOCKS + BLOCKS_MAX * 32ULL <= OFF_PCMAP,
                "part 0 block table overlaps L1 or PcMap");
 _Static_assert(OFF_PCMAP + PCMAP_BYTES <= OFF_BLOCKS_T2, "part 0 PcMap overlaps T2");
-_Static_assert(CC_T2_OFF + CC_T2_SIZE + (P0_SLOTS - 1ULL) * P0_USER_WORDS * 4 <= CC_SIZE, "P0 slots exceed CC_SIZE");
+_Static_assert(P0_KERNEL_WORDS + P0_USER_LO_SLOTS * P0_USER_LO_WORDS == CC_T2_WORD0, "low P0 slots must abut CC_T2");
+_Static_assert(CC_T2_OFF + CC_T2_SIZE + (P0_SLOTS - 1ULL - P0_USER_LO_SLOTS) * P0_USER_HI_WORDS * 4 <= CC_SIZE, "P0 slots exceed CC_SIZE");
 _Static_assert((PCMAP_BYTES / sizeof(uint32_t)) % BLOCKS_MAX == 0, "P0 map partition");
 _Static_assert(OFF_BLOCKS_T2 + 2ULL * T2_BLOCKS_MAX * 32ULL <= OFF_META_T2, "OFF_BLOCKS_T2 runs past OFF_META_T2");
 _Static_assert(OFF_META_T2 + 2ULL * T2_BLOCKS_MAX * sizeof(T2TrapMeta) <= OFF_PCMAP_T2, "OFF_META_T2 runs past OFF_PCMAP_T2");

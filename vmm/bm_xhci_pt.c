@@ -202,7 +202,7 @@ static bool prepare_scratchpads(void) {
         uint64_t pg = g_arr[i] & ~4095ULL;
         if (!pg || !guest(&S, pg, XHCI_PAGE))
             return false;
-        s_arr[i] = bm_dma(pg, S.pa, S.top);
+        s_arr[i] = shadow_dma(&S, pg);
     }
     uint64_t *s_dcbaa = (uint64_t *)xptr(OFF_DCBAA);
     s_dcbaa[0] = xphys(OFF_SCRATCH);
@@ -533,7 +533,7 @@ static void submit_tr_ring_locked(unsigned slot, unsigned target) {
                             slot, dci, (unsigned long long)buf, len);
                     break;
                 }
-                uint64_t hpa = bm_dma(buf, S.pa, S.top);
+                uint64_t hpa = shadow_dma(&S, buf);
                 t.dw[0] = (uint32_t)hpa;
                 t.dw[1] = (uint32_t)(hpa >> 32);
             }
@@ -791,4 +791,75 @@ void bm_xhci_pt_dump(void) {
     fprintf(stderr, "[xHCI-PT] cmd=%llu/%llu tr=%llu ev=%llu submitted=%llu completed=%llu errors=%llu\n",
             x.cmd_done, x.cmd_posted, x.tr_posted, x.ev_done, S.submitted, S.completed, S.errors);
     pthread_mutex_unlock(&S.lock);
+}
+void bm_xhci_pt_set_ram_layout(uint64_t ram_bytes, uint64_t below_4g, bool packed_va) {
+    shadow_set_ram_layout(&S, ram_bytes, below_4g, packed_va);
+}
+void bm_xhci_pt_set_signal_vec(void (*fn)(void *opaque, unsigned vec), void *opaque) {
+    pthread_mutex_lock(&S.lock);
+    S.signal_vec = fn;
+    S.signal_opaque = opaque;
+    pthread_mutex_unlock(&S.lock);
+}
+bool bm_xhci_pt_probe_host(int dev_fd, uint32_t *pci_id_out, uint32_t *bar0_len_out) {
+    struct chimera_pci_list list = {0};
+    if (dev_fd < 0 || ioctl(dev_fd, CHIMERA_IOC_SCAN_PCI, &list))
+        return false;
+    for (unsigned j = 0; j < list.count && j < CHIMERA_MAX_PCI_DEVS; j++) {
+        struct chimera_pci_dev *d = &list.devs[j];
+        if (!match(d) || d->bar[0].len < 4096u || (d->bar[0].start & 4095u))
+            continue;
+        if (pci_id_out)
+            *pci_id_out = (uint32_t)d->vendor | ((uint32_t)d->device << 16);
+        if (bar0_len_out)
+            *bar0_len_out = d->bar[0].len > 524288u ? 524288u : (uint32_t)d->bar[0].len;
+        return true;
+    }
+    return false;
+}
+void bm_xhci_pt_reset_guest(void) {
+    if (!S.active) return;
+    pthread_mutex_lock(&S.lock);
+    S.reset();
+    S.pending = false;
+    pthread_mutex_unlock(&S.lock);
+}
+bool bm_xhci_pt_active(void) { return S.active; }
+bool bm_xhci_pt_irq_pending(void) { return S.active && S.pending; }
+uint32_t bm_xhci_pt_bar0_size(void) { return S.barlen[0] ? S.barlen[0] : 65536u; }
+uint64_t bm_xhci_pt_bar_access(unsigned bar, unsigned off, unsigned size, bool write, uint64_t val) {
+    if (!S.active || bar != 0)
+        return write ? 0 : UINT64_MAX;
+    if (size == 8 && !(off & 7)) {
+        pthread_mutex_lock(&S.lock);
+        uint64_t v = 0;
+        if (write) {
+            S.access(off, true, (uint32_t)val);
+            S.access(off + 4, true, (uint32_t)(val >> 32));
+        } else {
+            v = S.access(off, false, 0);
+            v |= (uint64_t)S.access(off + 4, false, 0) << 32;
+        }
+        pthread_mutex_unlock(&S.lock);
+        return v;
+    }
+    if (size != 4 && size != 2 && size != 1)
+        return write ? 0 : UINT64_MAX;
+    pthread_mutex_lock(&S.lock);
+    uint64_t v = 0;
+    if (size == 4 && !(off & 3)) {
+        v = S.access(off, write, (uint32_t)val);
+    } else if (!write) {
+        uint32_t dw = S.access(off & ~3u, false, 0);
+        uint32_t mask = (size == 2) ? 0xffffu : 0xffu;
+        v = (dw >> ((off & 3u) * 8u)) & mask;
+    } else {
+        uint32_t sh = (off & 3u) * 8u;
+        uint32_t mask = ((size == 2) ? 0xffffu : 0xffu) << sh;
+        uint32_t dw = S.access(off & ~3u, false, 0);
+        dw = (dw & ~mask) | (((uint32_t)val << sh) & mask);
+        S.access(off & ~3u, true, dw);
+    }
+    pthread_mutex_unlock(&S.lock);
+    return v;
 }

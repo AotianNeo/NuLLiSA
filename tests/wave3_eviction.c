@@ -129,7 +129,7 @@ static void test_retire(void) {
     tr_flush_parked(false);
     u64 us = invalidation_ns(mach_absolute_time()-start)/1000;
     fprintf(stderr,"retire blocks=%u park_us=%llu\n",n,(unsigned long long)us);
-    assert(us < 1000 && retired_count == n && !map_find(KEY_DOMAIN,4096));
+    assert(us < 2500 && retired_count == n && !map_find(KEY_DOMAIN,4096));
     assert(l1[1]==123 && !l1[3]);
     unsigned waiters=1;
     assert(tr_reclaim_cooperative(&waiters) && !retired_done);

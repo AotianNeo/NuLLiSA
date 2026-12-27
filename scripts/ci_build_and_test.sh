@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# End-to-end NuLLiSA build, integrity verification, and ARM64 unit test runner.
-# Runs inside chimeravm-builder:arm64 with /ws, /out, /src, /cache/kernel, /ccache mounted.
+# End-to-end NuLLiSA QEMU-EL1 build, integrity verification, and ARM64 unit test runner.
+# Runs inside chimeravm-builder:arm64 with /ws, /out, /src, /ws_qemu, /cache/kernel, /cache/qemu, /ccache mounted.
 set -euo pipefail
 
 cleanup_ownership() {
   if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ]; then
     chown -R "${HOST_UID}:${HOST_GID}" \
-      /cache/kernel /src /ccache /out /ws/vmm/monitor_blob.c 2>/dev/null || true
+      /cache/kernel /cache/qemu /src /ws_qemu /ccache /out /ws/vmm/monitor_blob.c 2>/dev/null || true
   fi
 }
 trap cleanup_ownership EXIT
@@ -26,35 +26,40 @@ bash /ws/scripts/build_monitor.sh
 echo "::endgroup::"
 t2=$(date +%s)
 
-echo "::group::3. Build VMM (CEngine + Zydis + vmm/*.c)"
-bash /ws/scripts/build_vmm.sh
+echo "::group::3. Prepare QEMU-EL1 source tree"
+bash /ws/scripts/prepare_qemu.sh
 echo "::endgroup::"
 t3=$(date +%s)
 
-echo "::group::4. Pack BOOTAA64.nosvga3.EFI (SVGA3=0)"
-SVGA3=0 bash /ws/scripts/pack_efi.sh
+echo "::group::4. Build QEMU-EL1 (libEngine_el1.a + nullisa-picker + qemu-system-x86_64) & Legacy VMM objects"
+bash /ws/scripts/build_qemu_el1.sh
+bash /ws/scripts/build_vmm.sh
 echo "::endgroup::"
 t4=$(date +%s)
 
-echo "::group::5. Pack BOOTAA64.svga3.EFI & BOOTAA64.EFI (SVGA3=1)"
-bash /ws/scripts/pack_efi.sh
+echo "::group::5. Build UEFI Boot Picker (NullisaPicker.efi)"
+bash /ws/scripts/build_efi_picker.sh
 echo "::endgroup::"
 t5=$(date +%s)
 
-echo "::group::6. Build & Verify Hybrid ISO (< 10 MiB)"
-bash /ws/scripts/build_iso.sh
+echo "::group::6. Pack BOOTAA64.EFI"
+bash /ws/scripts/pack_efi.sh
 echo "::endgroup::"
 t6=$(date +%s)
 
-echo "::group::7. Verify Artifact Integrity & Sub-10 MiB Budget"
+echo "::group::7. Build & Verify Hybrid ISO (< 24 MiB)"
+bash /ws/scripts/build_iso.sh
+echo "::endgroup::"
+t7=$(date +%s)
+
+echo "::group::8. Verify Artifact Integrity & Size Budget"
 python3 - <<'PY'
 import hashlib, os, struct
 
-LIMIT = 10 * 1024 * 1024
+LIMIT = 24 * 1024 * 1024
 artifacts = [
     "/out/BOOTAA64.EFI",
-    "/out/BOOTAA64.svga3.EFI",
-    "/out/BOOTAA64.nosvga3.EFI",
+    "/out/NullisaPicker.efi",
     "/out/ChimeraVM-Linux-arm64.iso",
 ]
 rows = []
@@ -63,12 +68,13 @@ for path in artifacts:
     data = open(path, "rb").read()
     size = len(data)
     assert 0 < size < LIMIT, f"{path} size {size} exceeds {LIMIT}"
-    if path.endswith(".EFI"):
+    if path.endswith(".EFI") or path.endswith(".efi"):
         assert data[:2] == b"MZ", f"{path} missing PE MZ signature"
         pe_off = struct.unpack_from("<I", data, 0x3C)[0]
         assert data[pe_off:pe_off + 4] == b"PE\x00\x00", f"{path} missing PE header"
         machine = struct.unpack_from("<H", data, pe_off + 4)[0]
-        assert machine == 0xAA64, f"{path} unexpected PE machine 0x{machine:04x}"
+        expected = 0x8664 if path.endswith("NullisaPicker.efi") else 0xAA64
+        assert machine == expected, f"{path} unexpected PE machine 0x{machine:04x} (expected 0x{expected:04x})"
     sha = hashlib.sha256(data).hexdigest()
     rows.append((os.path.basename(path), size, sha))
     print(f"[ARTIFACT OK] {os.path.basename(path):30s} {size:9d} B ({size / 1048576:.2f} MiB)  sha256={sha}")
@@ -79,7 +85,7 @@ with open("/out/SHA256SUMS.txt", "w") as f:
 PY
 echo "::endgroup::"
 
-echo "::group::8. Run Native ARM64 Unit & Regression Suites"
+echo "::group::9. Run Native ARM64 Unit & Regression Suites"
 PASS_LIST=/out/test_results.tsv
 : > "$PASS_LIST"
 
@@ -123,21 +129,22 @@ run_suite "fwcfg_pflash_test" bash /ws/tests/fwcfg_pflash_test.sh
 run_suite "piix4_acpi_test" bash /ws/tests/piix4_acpi_test.sh
 run_suite "fw_exec_real_test" bash /ws/tests/fw_exec_real_test.sh
 echo "::endgroup::"
-t7=$(date +%s)
+t8=$(date +%s)
 
-echo "::group::9. Compiler Cache Statistics & Timings"
+echo "::group::10. Compiler Cache Statistics & Timings"
 if [ "${USE_CCACHE:-0}" = "1" ] && command -v ccache >/dev/null 2>&1; then
   ccache -s | tee /out/ccache_stats.txt
 fi
 cat > /out/timings.tsv <<EOF
 prepare_kernel	$((t1 - t0))s
 build_monitor	$((t2 - t1))s
-build_vmm	$((t3 - t2))s
-pack_efi_nosvga3	$((t4 - t3))s
-pack_efi_svga3	$((t5 - t4))s
-build_iso	$((t6 - t5))s
-unit_tests	$((t7 - t6))s
-total_in_container	$((t7 - t0))s
+prepare_qemu	$((t3 - t2))s
+build_qemu_el1	$((t4 - t3))s
+build_efi_picker	$((t5 - t4))s
+pack_efi	$((t6 - t5))s
+build_iso	$((t7 - t6))s
+unit_tests	$((t8 - t7))s
+total_in_container	$((t8 - t0))s
 EOF
 cat /out/timings.tsv
 echo "::endgroup::"

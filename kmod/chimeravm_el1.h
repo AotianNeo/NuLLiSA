@@ -34,6 +34,9 @@ typedef uint64_t __u64;
 
 #define CHIMERA_VMW_BD_MAX_BUF (4U * 1024U * 1024U) /* 4 MiB == KMALLOC_MAX_SIZE (order 10, contiguous) */
 
+#define CHIMERA_INFO_F_ENTSO      (1U << 0)
+#define CHIMERA_INFO_F_COLD_CLEAN (1U << 1)
+
 struct chimera_info {
     __u64 ram_pa;
     __u64 ram_size;
@@ -44,7 +47,7 @@ struct chimera_info {
     __u64 fb_pa;
     __u64 fb_size;
     __u32 max_vcpus;
-    __u32 has_entso;
+    __u32 has_entso; /* bit 0 = CHIMERA_INFO_F_ENTSO, bit 1 = CHIMERA_INFO_F_COLD_CLEAN */
 };
 
 struct chimera_setup {
@@ -53,7 +56,7 @@ struct chimera_setup {
     __u64 fb_pa;
     __u64 fb_size;
     __u32 num_vcpus;
-    __u32 pad;
+    __u32 below_4g_mb; /* 0 = default BM_LOW_RAM_LIMIT (3584 MiB); else low RAM cap in MiB */
 };
 
 struct chimera_run {
@@ -172,6 +175,7 @@ struct chimera_irq_fast {
 #define CH_CTX_OFF_REQ_R1 392ULL
 #define CH_CTX_OFF_APIC_IRR 4968ULL
 #define CH_CTX_OFF_HOST_IRR 5064ULL
+#define CH_HC_MMIO 6
 #define CH_HC_PORT 7
 #define CH_HC_RDMSR 8
 #define CH_HC_CPUID 10
@@ -182,10 +186,15 @@ struct chimera_irq_fast {
 #define CH_TABLE_MAGIC 0x33414843
 struct chimera_fast_tables {
     __u32 magic, count;
-    struct { __u32 leaf, sub, out[4]; } cpuid[40];
+    struct { __u32 leaf, sub, out[4]; } cpuid[64];
     __u64 msr[0x700];
     __u8 valid[0x700];
     struct { __u64 yld, ipi, id, rd; } stat[CHIMERA_MAX_VCPUS];
+    __u64 ahci_bar5_gpa;
+    __u32 ahci_port_mask;
+    __u32 ahci_pad;
+    __u32 ahci_issued[32];
+    __u64 ahci_fast_reads;
 };
 _Static_assert(sizeof(struct chimera_fast_tables) <= 0x8000, "fast tables");
 struct chimera_hlt_fast {

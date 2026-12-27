@@ -82,7 +82,7 @@ static bool translate(SQE *e, Request *r, uint64_t bytes) {
         if (!type) {
             if (e->p2 != bytes || !guest(&S, e->p1, bytes))
                 return false;
-            e->p1 = bm_dma(e->p1, S.pa, S.top);
+            e->p1 = shadow_dma(&S, e->p1);
             return true;
         }
         unsigned len = e->p2;
@@ -95,16 +95,16 @@ static bool translate(SQE *e, Request *r, uint64_t bytes) {
         for (unsigned i = 0; i < len / 8; i += 2) {
             if (dst[i + 1] > bytes || !guest(&S, dst[i], dst[i + 1]))
                 return false;
-            dst[i] = bm_dma(dst[i], S.pa, S.top);
+            dst[i] = shadow_dma(&S, dst[i]);
             bytes -= dst[i + 1];
         }
         e->p1 = phys(dst);
         return bytes == 0;
     }
     unsigned first = Page - (e->p1 & 4095);
-    if (!e->p1 || !bm_span(e->p1 & ~4095ULL, Page, S.top))
+    if (!e->p1 || !shadow_span(&S, e->p1 & ~4095ULL, Page))
         return false;
-    e->p1 = bm_dma(e->p1, S.pa, S.top);
+    e->p1 = shadow_dma(&S, e->p1);
     if (bytes <= first) {
         e->p2 = 0;
         return true;
@@ -114,7 +114,7 @@ static bool translate(SQE *e, Request *r, uint64_t bytes) {
     if (bytes <= Page) {
         if ((g & 4095) || !guest(&S, g, Page))
             return false;
-        e->p2 = bm_dma(g, S.pa, S.top);
+        e->p2 = shadow_dma(&S, g);
         return true;
     }
     unsigned count = (bytes + 4095) / Page;
@@ -132,11 +132,14 @@ static bool translate(SQE *e, Request *r, uint64_t bytes) {
             return false;
         if ((g & 4095) == 4088 && i + 1 < count) {
             g = p;
-            p = *(uint64_t *)(S.ram + g);
+            uint64_t *next_src = guest(&S, g, 8);
+            if (!next_src)
+                return false;
+            p = *next_src;
             if ((p & 4095) || !guest(&S, p, Page))
                 return false;
         }
-        dst[i] = bm_dma(p, S.pa, S.top);
+        dst[i] = shadow_dma(&S, p);
         g += 8;
     }
     e->p2 = phys(dst);
@@ -544,4 +547,62 @@ void bm_nvme_pt_dump(void) {
     fprintf(stderr,"[NVMe-PT] IO submitted=%llu completed=%llu errors=%llu queues=%#x vectors=%#x admin_errors=%llu admin_unsup=%llu AER=%llu/%llu total=%llu/%llu errors=%llu\n",
         n.io_posted,n.io_done,n.io_errors,n.io_queues,n.vectors,n.admin_errors,n.admin_unsup,n.aer_done,n.aer_posted,S.completed,S.submitted,S.errors);
     pthread_mutex_unlock(&S.lock);
+}
+void bm_nvme_pt_set_ram_layout(uint64_t ram_bytes, uint64_t below_4g, bool packed_va) {
+    shadow_set_ram_layout(&S, ram_bytes, below_4g, packed_va);
+}
+void bm_nvme_pt_set_signal_vec(void (*fn)(void *opaque, unsigned vec), void *opaque) {
+    pthread_mutex_lock(&S.lock);
+    S.signal_vec = fn;
+    S.signal_opaque = opaque;
+    pthread_mutex_unlock(&S.lock);
+}
+bool bm_nvme_pt_probe_host(int dev_fd, uint32_t *pci_id_out, uint32_t *bar0_len_out) {
+    struct chimera_pci_list list = {0};
+    if (dev_fd < 0 || ioctl(dev_fd, CHIMERA_IOC_SCAN_PCI, &list))
+        return false;
+    for (unsigned j = 0; j < list.count && j < CHIMERA_MAX_PCI_DEVS; j++) {
+        struct chimera_pci_dev *d = &list.devs[j];
+        if (!match(d) || d->bar[0].len < 8192u || (d->bar[0].start & 4095u))
+            continue;
+        if (pci_id_out)
+            *pci_id_out = (uint32_t)d->vendor | ((uint32_t)d->device << 16);
+        if (bar0_len_out)
+            *bar0_len_out = d->bar[0].len > 65536u ? 65536u : (uint32_t)d->bar[0].len;
+        return true;
+    }
+    return false;
+}
+void bm_nvme_pt_reset_guest(void) {
+    if (!S.active) return;
+    pthread_mutex_lock(&S.lock);
+    S.reset();
+    S.pending = false;
+    pthread_mutex_unlock(&S.lock);
+}
+bool bm_nvme_pt_active(void) { return S.active; }
+bool bm_nvme_pt_irq_pending(void) { return S.active && S.pending; }
+uint32_t bm_nvme_pt_bar0_size(void) { return S.barlen[0] ? S.barlen[0] : 16384u; }
+uint64_t bm_nvme_pt_bar_access(unsigned bar, unsigned off, unsigned size, bool write, uint64_t val) {
+    if (!S.active || bar != 0)
+        return write ? 0 : UINT64_MAX;
+    if (size == 8 && !(off & 7)) {
+        pthread_mutex_lock(&S.lock);
+        uint64_t v = 0;
+        if (write) {
+            S.access(off, true, (uint32_t)val);
+            S.access(off + 4, true, (uint32_t)(val >> 32));
+        } else {
+            v = S.access(off, false, 0);
+            v |= (uint64_t)S.access(off + 4, false, 0) << 32;
+        }
+        pthread_mutex_unlock(&S.lock);
+        return v;
+    }
+    if (size != 4 || (off & 3))
+        return write ? 0 : UINT64_MAX;
+    pthread_mutex_lock(&S.lock);
+    uint64_t v = S.access(off, write, (uint32_t)val);
+    pthread_mutex_unlock(&S.lock);
+    return v;
 }

@@ -6078,7 +6078,7 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
         atexit(t2_print_summary);
         t2_summary_registered = true;
     }
-    t2_hit_thresh = t2_old_promo ? 4U : 3U;
+    t2_hit_thresh = t2_old_promo ? 4U : 1U;
     t2_thresh_overridden = false;
     if (thresh && thresh[0]) {
         int v = atoi(thresh);

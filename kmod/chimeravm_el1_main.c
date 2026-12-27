@@ -30,6 +30,7 @@
 #include <linux/atomic.h>
 #include <linux/jiffies.h>
 #include <linux/sched.h>
+#include <linux/delay.h>
 #include <linux/hrtimer.h>
 #include <linux/sched/signal.h>
 #include <linux/memblock.h>
@@ -39,8 +40,12 @@
 #include <asm/cacheflush.h>
 #include <asm/cputype.h>
 #include <asm/sysreg.h>
+#include <asm/pgtable-prot.h>
+#include <asm/mmu_context.h>
 #include "chimeravm_el1.h"
 #include "bm_svga_port.h"
+
+extern bool chimera_asid_split;
 
 /* Must match vendor_hh/CEngine/include/engine_abi.h */
 #define CH_PRIV_VA      0xF00000000000ULL
@@ -54,7 +59,7 @@ static int __init __maybe_unused guest_size_arg(char *arg)
     return !kstrtouint(arg, 10, &requested_mb);
 }
 __setup("chimeravm_ram_mb=", guest_size_arg);
-#define CH_FB_SIZE      (8ULL << 20)
+#define CH_FB_SIZE      (16ULL << 20)
 #define CH_OFF_MON_TEXT 0ULL
 #define CH_OFF_MON_DATA (2ULL << 20)
 #define CH_OFF_STUBS    (4ULL << 20)
@@ -142,7 +147,14 @@ struct ch_env {
     u64 rom_pa;
     u64 rom_size;
     u64 debugcon_silent;
-    u64 rsvd[16]; /* aligns cpu[0] at +0x100 */
+    u64 ram_below_4g;    /* +0x80: low RAM ceiling before 4 GiB PCI hole (0 = BM_LOW_RAM_LIMIT) */
+    u64 zero_tlbi;       /* +0x88: 1 = ASID-isolated zero-TLBI world switch active */
+    u64 zero_tlbi_tcr;   /* +0x90: live Linux TCR_EL1 at setup */
+    u64 zero_tlbi_mair;  /* +0x98: live Linux MAIR_EL1 at setup */
+    u64 zero_tlbi_sctlr; /* +0xA0: live Linux SCTLR_EL1 at setup */
+    u64 zero_tlbi_flags; /* +0xA8: diagnostic bitmask */
+    u64 el1_shash_hits;  /* +0xB0: EL1 32MB shared hash table hit counter */
+    u64 rsvd[9];         /* aligns cpu[0] at +0x100 */
     struct ch_cpu_save cpu[CHIMERA_MAX_VCPUS];
 };
 static_assert(sizeof(struct ch_env) == 0x1100, "ch_env must end at 0x83100");
@@ -165,6 +177,7 @@ struct chimera_bar_slot {
 struct chimera_irq_slot {
     bool active;
     bool is_svga3;
+    bool is_ahci;
     bool exclusive_intx;
     bool host_msi;
     atomic_t masked;
@@ -174,6 +187,8 @@ struct chimera_irq_slot {
     struct pci_dev *pdev;
     void __iomem * __rcu fast_bar0;
     void __iomem *svga_bar0; /* BAR0 MMIO slice for SVGA3 IRQ_STATUS (0x148) W1C */
+    void __iomem * __rcu fast_bar5;
+    void __iomem *ahci_bar5; /* BAR5 MMIO slice for AHCI fast reads */
     atomic_t count;
     atomic_t status_latch;
     atomic_t waiters;
@@ -191,6 +206,11 @@ struct chimera_dev {
     wait_queue_head_t vcpu_wq[CHIMERA_MAX_VCPUS];
     atomic64_t vcpu_wake_seq[CHIMERA_MAX_VCPUS];
     u32 hlt_poll_ns[CHIMERA_MAX_VCPUS];
+    atomic_t in_enter[CHIMERA_MAX_VCPUS];
+    unsigned long enter_jiffies[CHIMERA_MAX_VCPUS];
+    u64 enter_cnt[CHIMERA_MAX_VCPUS];
+    int enter_pcpu[CHIMERA_MAX_VCPUS];
+    u64 last_exit[CHIMERA_MAX_VCPUS];
     struct page *ram_page;
     struct page *priv_page, *priv_upper;
     phys_addr_t priv_upper_pa;
@@ -206,7 +226,10 @@ struct chimera_dev {
     u64 host_ttbr0;
     u64 pt_cursor;
     u64 has_entso;
+    bool zero_tlbi;
     bool ready;
+    bool cold_clean;
+    bool mem_mapped;
     struct completion mem_ready;
     int mem_err;
     struct chimera_bar_slot bar_slots[CHIMERA_MAX_BAR_MAPS];
@@ -231,10 +254,11 @@ static u64 *pt_slot(struct chimera_dev *d, u64 tbl_off, int idx)
     return (u64 *)((u8 *)d->priv_va + tbl_off) + idx;
 }
 
-static u64 build_host_tables(struct chimera_dev *d)
+static u64 build_host_tables(struct chimera_dev *d, u64 low_limit)
 {
     const u64 valid  = 0x3ULL;
-    const u64 block  = 0x401ULL | (3ULL << 8); /* AF=1, SH=IS, Attr0=WB */
+    const u64 pte_ng = 1ULL << 11;
+    const u64 block  = 0x401ULL | (3ULL << 8) | pte_ng; /* AF=1, SH=IS, nG=1, Attr0=WB */
     const u64 uxn    = 1ULL << 54;
     const u64 pxn    = 1ULL << 53;
     const u64 apEL1RW = 0ULL;
@@ -300,18 +324,21 @@ static u64 build_host_tables(struct chimera_dev *d)
             }
             if ((page % rstack_slot) >= (rstack_slot - rstack_bytes)) {
                 *pt_slot(d, rstackL3, (int)((page >> 12) & 0x1FF)) =
-                    (d->priv_upper_pa + (base - SZ_1G) + page) | valid | (1ULL << 10) | (3ULL << 8) | apEL0RW | uxn | pxn;
+                    (d->priv_upper_pa + (base - SZ_1G) + page) | valid | (1ULL << 10) | (3ULL << 8) | pte_ng | apEL0RW | uxn | pxn;
             }
         }
     }
 
     u64 ramL1 = pt_alloc(d);
-    for (u64 gb = 0; gb < (bm_top(d->ram_size) + (1ULL << 30) - 1) >> 30; gb++) {
+    u64 low_bytes = d->ram_size < low_limit ? d->ram_size : low_limit;
+    u64 high_bytes = d->ram_size > low_limit ? (d->ram_size - low_limit) : 0ULL;
+    u64 ram_top = high_bytes ? (BM_HIGH_RAM_BASE + high_bytes) : low_bytes;
+    for (u64 gb = 0; gb < (ram_top + (1ULL << 30) - 1) >> 30; gb++) {
         u64 ramL2 = pt_alloc(d);
-        u64 lim = bm_top(d->ram_size) - (gb << 30);
+        u64 lim = ram_top - (gb << 30);
         if (lim > (1ULL << 30)) lim = 1ULL << 30;
         for (u64 off = 0; off < lim; off += (2ULL << 20)) {
-            u64 pa = bm_dma((gb << 30) + off, d->ram_pa, bm_top(d->ram_size));
+            u64 pa = bm_gpa_to_hpa((gb << 30) + off, d->ram_pa, low_bytes, high_bytes);
             if (!pa) continue;
             *pt_slot(d, ramL2, (int)(off >> 21)) =
                 pa | block | apEL1RW | uxn | pxn;
@@ -530,10 +557,12 @@ static void spill_monitor_fp(struct chimera_dev *d, struct ch_cpu_save *cs)
 /* Return the subset that still needs the userspace wake path. A runner
  * may be in HLT, between monitor entries or executing translated code.
  * Publish the IRR before either wake. Never send an SGI under a slot lock. */
-static u32 kick_runners(struct chimera_dev *d, u32 mask)
+static u32 kick_runners(struct chimera_dev *d, u32 mask, bool force)
 {
     struct task_struct *tasks[CHIMERA_MAX_VCPUS] = {};
     struct chimera_hlt_fast *h = hlt_ctrl(d);
+    bool hlt_fast = (smp_load_acquire(&h->magic) == CHIMERA_HLT_FAST_MAGIC &&
+                     READ_ONCE(h->enabled) && !smp_load_acquire(&h->park_req));
     u32 missing = mask;
 
     // A virtual SGI can take a host exit. Announce the whole batch
@@ -550,9 +579,7 @@ static u32 kick_runners(struct chimera_dev *d, u32 mask)
     for (int i = 0; i < CHIMERA_MAX_VCPUS; ++i) {
         if (!(mask & BIT(i))) continue;
         spin_lock(&d->runner[i].lock);
-        if (d->runner[i].task && READ_ONCE(d->ready) &&
-            smp_load_acquire(&h->magic) == CHIMERA_HLT_FAST_MAGIC &&
-            READ_ONCE(h->enabled) && !smp_load_acquire(&h->park_req)) {
+        if (d->runner[i].task && READ_ONCE(d->ready) && (force || !smp_load_acquire(&h->park_req))) {
             tasks[i] = d->runner[i].task;
             get_task_struct(tasks[i]);
             missing &= ~BIT(i);
@@ -562,7 +589,8 @@ static u32 kick_runners(struct chimera_dev *d, u32 mask)
     for (int i = 0; i < CHIMERA_MAX_VCPUS; ++i) {
         if (!(mask & BIT(i))) continue;
         if (tasks[i]) {
-            atomic64_inc((atomic64_t *)&h->direct_kick_wake_cnt);
+            if (hlt_fast)
+                atomic64_inc((atomic64_t *)&h->direct_kick_wake_cnt);
             kick_process(tasks[i]);
             put_task_struct(tasks[i]);
         }
@@ -573,7 +601,7 @@ static u32 kick_runners(struct chimera_dev *d, u32 mask)
 static bool fast_ipi(struct chimera_dev *d, struct chimera_irq_fast *q, u32 cpu, u64 mask)
 {
     (void)q;
-    return !kick_runners(d, (u32)mask & ~BIT(cpu));
+    return !kick_runners(d, (u32)mask & ~BIT(cpu), false);
 }
 
 static bool fast_call(struct chimera_dev *d, struct chimera_irq_fast *q,
@@ -585,6 +613,161 @@ static bool fast_call(struct chimera_dev *d, struct chimera_irq_fast *q,
     if (!READ_ONCE(d->ready) || signal_pending(current) ||
         smp_load_acquire(&t->magic) != CH_TABLE_MAGIC) return false;
     switch (code) {
+    case CH_HC_MMIO: {
+        u64 gpa = READ_ONCE(a[0]);
+        u64 sz = READ_ONCE(a[1]);
+        u64 dir = READ_ONCE(a[2]);
+        u64 b5 = smp_load_acquire(&t->ahci_bar5_gpa);
+        if ((dir != 0 && dir != 1) || !b5 || gpa < b5 || (sz != 4 && sz != 2 && sz != 1) ||
+            gpa + sz > b5 + 0x2000ULL)
+            return false;
+        {
+            u32 o = (u32)(gpa - b5);
+            u32 mask_lane = (sz == 4 && !(o & 3U)) ? 0xFFFFFFFFU
+                          : (sz == 2 && !(o & 1U)) ? 0xFFFFU
+                          : (sz == 1) ? 0xFFU : 0U;
+            u32 ao = o & ~3U;
+            u32 pmask = READ_ONCE(t->ahci_port_mask);
+            u32 val = 0;
+            void __iomem *bar = NULL;
+            if (!mask_lane || !pmask)
+                return false;
+            if (dir == 1) {
+                /* Kernel fast-write for pure W1C port status registers (PxIS/PxSERR/PxSNTF)
+                 * ONLY when the port has zero in-flight issued commands (no refresh/complete race). */
+                if (sz != 4 || (o & 3U) || ao < 0x100U || ao >= 0x1100U)
+                    return false;
+                {
+                    u32 pi = (ao - 0x100U) >> 7;
+                    u32 pr = (ao - 0x100U) & 0x7FU;
+                    u32 wv = (u32)READ_ONCE(a[3]);
+                    u32 pb = 0x100U + (pi << 7);
+                    if (!(pmask & BIT(pi)))
+                        return false;
+                    if (pr != 0x10U && pr != 0x30U && pr != 0x3CU)
+                        return false;
+                    if (READ_ONCE(t->ahci_issued[pi]) != 0U)
+                        return false;
+                    rcu_read_lock();
+                    for (unsigned int i = 0; i < ARRAY_SIZE(d->irq_slots); ++i) {
+                        bar = rcu_dereference(d->irq_slots[i].fast_bar5);
+                        if (bar) break;
+                    }
+                    if (!bar) {
+                        rcu_read_unlock();
+                        return false;
+                    }
+                    if (pr == 0x10U) {
+                        /* Defer to userspace if hardware still has active CI/SACT or PIO-setup bit-1 fixup. */
+                        if (readl(bar + pb + 0x38U) || readl(bar + pb + 0x34U) ||
+                            ((wv & 1U) && !(wv & 2U) && (readl(bar + ao) & 2U))) {
+                            rcu_read_unlock();
+                            return false;
+                        }
+                    }
+                    writel(wv, bar + ao);
+                    rcu_read_unlock();
+                    atomic64_inc((atomic64_t *)&t->ahci_fast_reads);
+                    return true;
+                }
+            }
+            rcu_read_lock();
+            for (unsigned int i = 0; i < ARRAY_SIZE(d->irq_slots); ++i) {
+                bar = rcu_dereference(d->irq_slots[i].fast_bar5);
+                if (bar) break;
+            }
+            if (!bar) {
+                rcu_read_unlock();
+                return false;
+            }
+            if (ao == 0x00U) {
+                val = (readl(bar + 0x00U) | BIT(31)) & ~(BIT(6) | BIT(7) | BIT(16) | BIT(17));
+            } else if (ao == 0x04U || ao == 0x10U) {
+                val = readl(bar + ao);
+            } else if (ao == 0x0CU) {
+                val = readl(bar + 0x0CU) & pmask;
+            } else if (ao == 0x08U) {
+                /* Read IS FIRST, then verify no port with in-flight issued commands has completed
+                 * (prevents TOCTOU where IS reports completion before userspace refresh() copies PRDBC). */
+                val = readl(bar + 0x08U) & pmask;
+                {
+                    u32 bits = pmask;
+                    while (bits) {
+                        u32 pi = __ffs(bits);
+                        bits &= bits - 1;
+                        u32 iss = READ_ONCE(t->ahci_issued[pi]);
+                        if (iss) {
+                            if (val & BIT(pi)) {
+                                rcu_read_unlock();
+                                return false;
+                            }
+                            {
+                                u32 pb = 0x100U + (pi << 7);
+                                u32 ci = readl(bar + pb + 0x38U);
+                                u32 sa = readl(bar + pb + 0x34U);
+                                if (iss & ~(ci | sa)) {
+                                    rcu_read_unlock();
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (ao >= 0x100U && ao < 0x1100U) {
+                u32 pi = (ao - 0x100U) >> 7;
+                u32 pr = (ao - 0x100U) & 0x7FU;
+                if (!(pmask & BIT(pi))) {
+                    val = 0;
+                } else if (pr < 0x10U) {
+                    rcu_read_unlock();
+                    return false;
+                } else if (pr == 0x10U) { /* PxIS */
+                    u32 iss = READ_ONCE(t->ahci_issued[pi]);
+                    val = readl(bar + ao);
+                    if (iss) {
+                        if (val != 0U) {
+                            rcu_read_unlock();
+                            return false;
+                        }
+                        {
+                            u32 pb = 0x100U + (pi << 7);
+                            u32 ci = readl(bar + pb + 0x38U);
+                            u32 sa = readl(bar + pb + 0x34U);
+                            if (iss & ~(ci | sa)) {
+                                rcu_read_unlock();
+                                return false;
+                            }
+                        }
+                    }
+                    if ((val & 3U) == 3U) {
+                        rcu_read_unlock();
+                        return false;
+                    }
+                } else if (pr == 0x34U || pr == 0x38U) { /* PxSACT / PxCI */
+                    u32 pb = 0x100U + (pi << 7);
+                    u32 iss = READ_ONCE(t->ahci_issued[pi]);
+                    u32 ci = readl(bar + pb + 0x38U);
+                    u32 sa = readl(bar + pb + 0x34U);
+                    if (iss & ~(ci | sa)) {
+                        rcu_read_unlock();
+                        return false;
+                    }
+                    val = (pr == 0x38U) ? ci : sa;
+                } else if (pr == 0x14U || pr == 0x18U || pr == 0x20U || pr == 0x24U ||
+                           pr == 0x28U || pr == 0x2CU || pr == 0x30U || pr == 0x3CU) {
+                    val = readl(bar + ao);
+                } else {
+                    val = 0;
+                }
+            } else {
+                val = 0;
+            }
+            rcu_read_unlock();
+            r[0] = (u64)((val >> ((o & 3U) * 8U)) & mask_lane);
+            atomic64_inc((atomic64_t *)&t->ahci_fast_reads);
+            return true;
+        }
+    }
     case CH_HC_PORT: {
         BmSvgaSelector *s = (void *)((u8 *)d->priv_va + CH_OFF_MON_DATA + BM_SELECTOR_OFF);
         u32 idx;
@@ -630,7 +813,7 @@ static bool fast_call(struct chimera_dev *d, struct chimera_irq_fast *q,
             if (key != t->cpuid[i].leaf || (u32)a[1] != t->cpuid[i].sub) continue;
             for (int j = 0; j < 4; j++) r[j] = t->cpuid[i].out[j];
             if (key == 1) r[1] = (r[1] & 0xffffff) | (cpu << 24);
-            if (key == 11) r[3] = cpu;
+            if (key == 11 || key == 0x1f) r[3] = cpu;
             t->stat[cpu].id++;
             return true;
         }
@@ -700,7 +883,7 @@ static bool handle_hlt(struct chimera_dev *d, struct ch_cpu_save *cs,
     if (ns) {
         DEFINE_WAIT(wait);
         ktime_t expires = ns_to_ktime(begin + ns);
-        u32 budget = READ_ONCE(d->hlt_poll_ns[cpu]) ?: 8000;
+        u32 budget = READ_ONCE(d->hlt_poll_ns[cpu]) ?: 16000;
         u64 poll_end = begin + min_t(u64, ns, budget);
 
         seq = atomic64_read(&d->vcpu_wake_seq[cpu]);
@@ -733,9 +916,9 @@ static bool handle_hlt(struct chimera_dev *d, struct ch_cpu_save *cs,
         // Track short wake bursts independently on each CPU. Avoid
         // extending the busy wait for repeated long idle intervals.
         u64 elapsed = ktime_get_ns() - begin;
-        if (elapsed <= 256000 && elapsed >= budget / 2 && budget < 128000)
+        if (elapsed <= 300000 && elapsed >= budget / 2 && budget < 250000)
             WRITE_ONCE(d->hlt_poll_ns[cpu], budget * 2);
-        else if (elapsed > 1000000 && budget > 8000)
+        else if (elapsed > 1500000 && budget > 16000)
             WRITE_ONCE(d->hlt_poll_ns[cpu], budget / 2);
         kernel_neon_begin();
         h->total_sleep_us[cpu] += (ktime_get_ns() - begin) / NSEC_PER_USEC;
@@ -808,8 +991,11 @@ static void chimera_irq_slot_free(struct chimera_irq_slot *sl, bool quiesce_disp
         return;
 
     WRITE_ONCE(sl->active, false);
-    if (sl->is_svga3) {
-        RCU_INIT_POINTER(sl->fast_bar0, NULL);
+    if (sl->is_svga3 || sl->is_ahci) {
+        if (sl->is_svga3)
+            RCU_INIT_POINTER(sl->fast_bar0, NULL);
+        if (sl->is_ahci)
+            RCU_INIT_POINTER(sl->fast_bar5, NULL);
         synchronize_rcu();
     }
     wake_up_interruptible_all(&sl->wq);
@@ -832,12 +1018,17 @@ static void chimera_irq_slot_free(struct chimera_irq_slot *sl, bool quiesce_disp
         iounmap(sl->svga_bar0);
         sl->svga_bar0 = NULL;
     }
+    if (sl->ahci_bar5) {
+        iounmap(sl->ahci_bar5);
+        sl->ahci_bar5 = NULL;
+    }
     if (sl->pdev) {
         pci_dev_put(sl->pdev);
         sl->pdev = NULL;
     }
     sl->irq = 0;
     sl->is_svga3 = false;
+    sl->is_ahci = false;
 }
 
 static void chimera_release_resources(struct chimera_dev *d)
@@ -847,6 +1038,8 @@ static void chimera_release_resources(struct chimera_dev *d)
 
     mutex_lock(&d->lock);
     smp_store_release(&d->ready, false);
+    if (READ_ONCE(d->mem_mapped))
+        WRITE_ONCE(d->cold_clean, false);
 
     for (i = 0; i < CHIMERA_MAX_IRQ_SLOTS; i++) {
         struct chimera_irq_slot *sl = &d->irq_slots[i];
@@ -911,8 +1104,9 @@ static long chimera_ioc_irq_ctl(struct chimera_dev *d, unsigned long arg)
     switch (c.op) {
     case CHIMERA_IRQ_OP_ENABLE: {
         struct pci_dev *pdev;
-        bool is_svga3, has_drv;
+        bool is_svga3, is_ahci, has_drv;
         void __iomem *bar0 = NULL;
+        void __iomem *bar5 = NULL;
         int ret, free_idx = -1;
 
         mutex_lock(&d->lock);
@@ -955,6 +1149,7 @@ static long chimera_ioc_irq_ctl(struct chimera_dev *d, unsigned long arg)
 
         is_svga3 = (pdev->vendor == CH_SVGA3_VENDOR_ID &&
                     pdev->device == CH_SVGA3_DEVICE_ID);
+        is_ahci  = (pdev->class == 0x010601);
         if (chimera_is_shadow_dma_pt(pdev) && (has_drv || pci_dev_msi_enabled(pdev))) {
             pci_dev_put(pdev);
             mutex_unlock(&d->lock);
@@ -987,6 +1182,14 @@ static long chimera_ioc_irq_ctl(struct chimera_dev *d, unsigned long arg)
                 return -ENOMEM;
             }
         }
+        if (is_ahci) {
+            resource_size_t b5_start = pci_resource_start(pdev, 5);
+            resource_size_t b5_len   = pci_resource_len(pdev, 5);
+            unsigned long b5_flags   = pci_resource_flags(pdev, 5);
+            if ((b5_flags & IORESOURCE_MEM) && b5_start && b5_len >= 0x180) {
+                bar5 = ioremap(b5_start, min_t(resource_size_t, b5_len, 0x2000));
+            }
+        }
 
         sl = &d->irq_slots[free_idx];
         sl->domain    = c.domain;
@@ -1009,7 +1212,9 @@ static long chimera_ioc_irq_ctl(struct chimera_dev *d, unsigned long arg)
         sl->irq = sl->host_msi ? pci_irq_vector(pdev, 0) : pdev->irq;
         sl->exclusive_intx = !sl->host_msi && chimera_is_shadow_dma_pt(pdev);
         sl->is_svga3  = is_svga3;
+        sl->is_ahci   = (is_ahci && bar5 != NULL);
         sl->svga_bar0 = bar0;
+        sl->ahci_bar5 = bar5;
         sl->pdev      = pdev;
         atomic_set(&sl->count, 0);
         atomic_set(&sl->status_latch, 0);
@@ -1022,6 +1227,10 @@ static long chimera_ioc_irq_ctl(struct chimera_dev *d, unsigned long arg)
             if (sl->svga_bar0) {
                 iounmap(sl->svga_bar0);
                 sl->svga_bar0 = NULL;
+            }
+            if (sl->ahci_bar5) {
+                iounmap(sl->ahci_bar5);
+                sl->ahci_bar5 = NULL;
             }
             if (sl->host_msi) {
                 pci_free_irq_vectors(sl->pdev);
@@ -1037,6 +1246,8 @@ static long chimera_ioc_irq_ctl(struct chimera_dev *d, unsigned long arg)
         }
         if (sl->is_svga3)
             rcu_assign_pointer(sl->fast_bar0, sl->svga_bar0);
+        if (sl->is_ahci)
+            rcu_assign_pointer(sl->fast_bar5, sl->ahci_bar5);
         if (sl->exclusive_intx)
             pci_intx(pdev, 1);
         if (num_online_cpus() >= 5 && (sl->exclusive_intx || sl->host_msi || is_svga3)) {
@@ -1496,7 +1707,7 @@ static long chimera_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
         u32 mask;
         if (copy_from_user(&mask, (void __user *)arg, sizeof(mask)))
             return -EFAULT;
-        return kick_runners(d, mask) ? -EAGAIN : 0;
+        return kick_runners(d, mask, true) ? -EAGAIN : 0;
     }
     case CHIMERA_IOC_GET_INFO: {
         int err = chimera_wait_mem(d);
@@ -1512,7 +1723,8 @@ static long chimera_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
             .fb_pa     = d->fb_pa,
             .fb_size   = d->fb_size,
             .max_vcpus = CHIMERA_MAX_VCPUS,
-            .has_entso = (u32)d->has_entso,
+            .has_entso = (u32)(d->has_entso ? CHIMERA_INFO_F_ENTSO : 0U) |
+                         (READ_ONCE(d->cold_clean) ? CHIMERA_INFO_F_COLD_CLEAN : 0U),
         };
         if (copy_to_user((void __user *)arg, &info, sizeof(info)))
             return -EFAULT;
@@ -1535,40 +1747,80 @@ static long chimera_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
             return d->mem_err ?: -EINTR;
 
         mutex_lock(&d->lock);
+        WRITE_ONCE(d->cold_clean, false);
         if (s.fb_pa && s.fb_size) {
             d->fb_pa = s.fb_pa;
             d->fb_size = s.fb_size;
         }
-        d->host_ttbr0 = build_host_tables(d);
+        {
+            u64 low_limit = s.below_4g_mb ? ((u64)s.below_4g_mb << 20) : BM_LOW_RAM_LIMIT;
+            if (low_limit > BM_HIGH_RAM_BASE)
+                low_limit = BM_HIGH_RAM_BASE;
+            d->host_ttbr0 = build_host_tables(d, low_limit);
 
-        tramp_len = (size_t)(chimera_tramp_end - chimera_tramp_start);
-        enter_off = (size_t)(chimera_tramp_enter - chimera_tramp_start);
-        hc_off    = (size_t)(chimera_tramp_hostcall - chimera_tramp_start);
-        tramp_dst = (u8 *)d->priv_va + CH_BM_TRAMP_OFF;
-        memcpy(tramp_dst, chimera_tramp_start, tramp_len);
-        /* Ensure trampoline is visible to EL1 I-cache */
-        caches_clean_inval_pou((unsigned long)tramp_dst,
-                               (unsigned long)(tramp_dst + tramp_len + 64));
-        caches_clean_inval_pou((unsigned long)d->priv_va + CH_OFF_MON_TEXT,
-                               (unsigned long)d->priv_va + CH_OFF_MON_DATA);
+            tramp_len = (size_t)(chimera_tramp_end - chimera_tramp_start);
+            enter_off = (size_t)(chimera_tramp_enter - chimera_tramp_start);
+            hc_off    = (size_t)(chimera_tramp_hostcall - chimera_tramp_start);
+            tramp_dst = (u8 *)d->priv_va + CH_BM_TRAMP_OFF;
+            memcpy(tramp_dst, chimera_tramp_start, tramp_len);
+            /* Ensure trampoline is visible to EL1 I-cache */
+            caches_clean_inval_pou((unsigned long)tramp_dst,
+                                   (unsigned long)(tramp_dst + tramp_len + 64));
+            caches_clean_inval_pou((unsigned long)d->priv_va + CH_OFF_MON_TEXT,
+                                   (unsigned long)d->priv_va + CH_OFF_MON_DATA);
 
-        env = (struct ch_env *)((u8 *)d->priv_va + CH_BM_ENV_OFF);
-        memset(env, 0, sizeof(*env));
-        env->hostcall_fn = CH_PRIV_VA + CH_BM_TRAMP_OFF + hc_off;
-        env->ram_pa      = d->ram_pa;
-        env->priv_pa     = d->priv_pa;
-        env->fb_gpa      = CH_FB_GPA;
-        env->fb_pa       = d->fb_pa;
-        env->fb_size     = d->fb_size;
-        env->host_ttbr0  = d->host_ttbr0;
-        env->mon_vectors = s.mon_vectors_va;
-        env->mon_tcr     = (16ULL | (16ULL << 16) | (3ULL << 12) | (1ULL << 10) | (1ULL << 8)) |
-                           ((3ULL << 28) | (1ULL << 26) | (1ULL << 24) | (2ULL << 30) |
-                            (ips << 32) | (1ULL << 36));
-        env->mon_mair    = 0x00000044FFULL; /* Attr0=WB, Attr1=NC, Attr2=Dev-nGnRnE */
-        env->mon_sctlr   = 0x30D00800ULL | 1ULL | (1ULL << 2) | (1ULL << 12) |
-                           (1ULL << 6) | (1ULL << 11) | (1ULL << 22) | (1ULL << 23);
-        env->has_entso   = d->has_entso;
+            env = (struct ch_env *)((u8 *)d->priv_va + CH_BM_ENV_OFF);
+            memset(env, 0, sizeof(*env));
+            env->hostcall_fn  = CH_PRIV_VA + CH_BM_TRAMP_OFF + hc_off;
+            env->ram_pa       = d->ram_pa;
+            env->priv_pa      = d->priv_pa;
+            env->fb_gpa       = CH_FB_GPA;
+            env->fb_pa        = d->fb_pa;
+            env->fb_size      = d->fb_size;
+            env->host_ttbr0   = d->host_ttbr0;
+            env->mon_vectors  = s.mon_vectors_va;
+            env->mon_tcr      = (16ULL | (16ULL << 16) | (3ULL << 12) | (1ULL << 10) | (1ULL << 8)) |
+                                ((3ULL << 28) | (1ULL << 26) | (1ULL << 24) | (2ULL << 30) |
+                                 (ips << 32) | (1ULL << 36));
+            env->mon_mair     = 0x00000044FFULL; /* Attr0=WB, Attr1=NC, Attr2=Dev-nGnRnE */
+            env->mon_sctlr    = 0x30D00800ULL | 1ULL | (1ULL << 2) | (1ULL << 12) |
+                                (1ULL << 6) | (1ULL << 11) | (1ULL << 22) | (1ULL << 23);
+            env->has_entso    = d->has_entso;
+            env->ram_below_4g = low_limit;
+            {
+                u64 cur_tcr = read_sysreg(tcr_el1);
+                u64 cur_mair = read_sysreg(mair_el1);
+                u64 cur_sctlr = read_sysreg(sctlr_el1);
+                bool has_s1pie = ((read_sysreg_s(SYS_ID_AA64MMFR3_EL1) &
+                                   ID_AA64MMFR3_EL1_S1PIE_MASK) != 0);
+                bool tcr_ok = ((cur_tcr & 0x3FULL) == 16ULL) &&          /* T0SZ=16 (48b) */
+                              (((cur_tcr >> 16) & 0x3FULL) == 16ULL) &&  /* T1SZ=16 (48b) */
+                              (((cur_tcr >> 14) & 0x3ULL) == 0ULL) &&    /* TG0=4K */
+                              (((cur_tcr >> 30) & 0x3ULL) == 2ULL) &&    /* TG1=4K */
+                              ((cur_tcr & (1ULL << 36)) != 0ULL) &&      /* AS=16-bit */
+                              ((cur_tcr & (1ULL << 22)) != 0ULL) &&      /* A1=TTBR1 ASID */
+                              ((cur_tcr & (1ULL << 37)) == 0ULL) &&      /* TBI0=0 */
+                              ((cur_tcr & (1ULL << 38)) == 0ULL) &&      /* TBI1=0 */
+                              ((cur_tcr & ((1ULL << 55) | (1ULL << 56))) == 0ULL); /* E0PD0/1=0 */
+                bool mair_ok = ((cur_mair & 0xFFULL) == 0xFFULL);
+                bool sctlr_ok = ((cur_sctlr & ((1ULL << 19) | (1ULL << 24) | (1ULL << 25))) == 0ULL);
+                d->zero_tlbi = arm64_use_ng_mappings && chimera_asid_split &&
+                               !has_s1pie && tcr_ok && mair_ok && sctlr_ok;
+                env->zero_tlbi       = d->zero_tlbi ? 1ULL : 0ULL;
+                env->zero_tlbi_tcr   = cur_tcr;
+                env->zero_tlbi_mair  = cur_mair;
+                env->zero_tlbi_sctlr = cur_sctlr;
+                env->zero_tlbi_flags = (arm64_use_ng_mappings ? 1ULL : 0ULL) |
+                                       (chimera_asid_split ? 2ULL : 0ULL) |
+                                       (has_s1pie ? 4ULL : 0ULL) |
+                                       (tcr_ok ? 8ULL : 0ULL) |
+                                       (mair_ok ? 16ULL : 0ULL) |
+                                       (sctlr_ok ? 32ULL : 0ULL);
+                env->el1_shash_hits  = 0ULL;
+                pr_notice("chimeravm_el1: zero_tlbi=%u flags=0x%llx tcr=0x%llx mair=0x%llx sctlr=0x%llx\n",
+                          d->zero_tlbi ? 1U : 0U, env->zero_tlbi_flags, cur_tcr, cur_mair, cur_sctlr);
+            }
+        }
 
         for (i = 0; i < s.num_vcpus; i++) {
             env->cpu[i].mon_init_va = s.mon_init_va;
@@ -1624,16 +1876,51 @@ static long chimera_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
         for (;;) {
             local_irq_save(flags);
 
-            /* Switch TTBR0 to host_ttbr0 (maps PRIV_VA + RAM_ALIAS_VA) while TTBR1 stays Linux */
+            /* Switch TTBR0 to host_ttbr0 (maps PRIV_VA + RAM_ALIAS_VA) while TTBR1 stays Linux.
+             * In zero_tlbi mode (TCR_A1=1), tag TTBR1 with reserved ASID 0xFFFF during host_ttbr0
+             * so PRIV_VA/RAM_ALIAS_VA never alias or pollute Linux user process ASIDs (0..0x7FFF). */
             saved_ttbr0 = read_sysreg(ttbr0_el1);
-            write_sysreg(d->host_ttbr0, ttbr0_el1);
-            isb();
+            if (d->zero_tlbi) {
+                u64 saved_ttbr1 = read_sysreg(ttbr1_el1);
+                cpu_set_reserved_ttbr0();
+                write_sysreg((saved_ttbr1 & ~(0xFFFFULL << 48)) | (0xFFFFULL << 48), ttbr1_el1);
+                isb();
+                write_sysreg(d->host_ttbr0, ttbr0_el1);
+                isb();
 
-            exit_code = enter_fn((u64)r.cpu_id, CH_PRIV_VA + CH_BM_ENV_OFF);
+                WRITE_ONCE(d->enter_pcpu[r.cpu_id], smp_processor_id());
+                WRITE_ONCE(d->enter_jiffies[r.cpu_id], jiffies);
+                atomic_set(&d->in_enter[r.cpu_id], 1);
 
-            /* Restore Linux TTBR0 before opening IRQs so CONFIG_PREEMPT / ASID rollover is 100% safe */
-            write_sysreg(saved_ttbr0, ttbr0_el1);
-            isb();
+                exit_code = enter_fn((u64)r.cpu_id, CH_PRIV_VA + CH_BM_ENV_OFF);
+
+                atomic_set(&d->in_enter[r.cpu_id], 0);
+                WRITE_ONCE(d->last_exit[r.cpu_id], exit_code);
+                d->enter_cnt[r.cpu_id]++;
+
+                cpu_set_reserved_ttbr0();
+                write_sysreg(saved_ttbr1, ttbr1_el1);
+                isb();
+                write_sysreg(saved_ttbr0, ttbr0_el1);
+                isb();
+            } else {
+                write_sysreg(d->host_ttbr0, ttbr0_el1);
+                isb();
+
+                WRITE_ONCE(d->enter_pcpu[r.cpu_id], smp_processor_id());
+                WRITE_ONCE(d->enter_jiffies[r.cpu_id], jiffies);
+                atomic_set(&d->in_enter[r.cpu_id], 1);
+
+                exit_code = enter_fn((u64)r.cpu_id, CH_PRIV_VA + CH_BM_ENV_OFF);
+
+                atomic_set(&d->in_enter[r.cpu_id], 0);
+                WRITE_ONCE(d->last_exit[r.cpu_id], exit_code);
+                d->enter_cnt[r.cpu_id]++;
+
+                /* Restore Linux TTBR0 before opening IRQs so CONFIG_PREEMPT / ASID rollover is 100% safe */
+                write_sysreg(saved_ttbr0, ttbr0_el1);
+                isb();
+            }
 
             local_irq_restore(flags);
 
@@ -1807,16 +2094,20 @@ static int chimera_mmap(struct file *filp, struct vm_area_struct *vma)
         int err = chimera_wait_mem(d);
         if (err)
             return err;
-        if (off == CHIMERA_MMAP_RAM_OFF && len <= d->ram_size)
+        if (off == CHIMERA_MMAP_RAM_OFF && len <= d->ram_size) {
             pa = d->ram_pa;
-        else if (off == CHIMERA_MMAP_HIGH_OFF && d->ram_size > BM_LOW_RAM_LIMIT &&
-                 len <= d->ram_size - BM_LOW_RAM_LIMIT)
+            WRITE_ONCE(d->mem_mapped, true);
+        } else if (off == CHIMERA_MMAP_HIGH_OFF && d->ram_size > BM_LOW_RAM_LIMIT &&
+                 len <= d->ram_size - BM_LOW_RAM_LIMIT) {
             pa = d->ram_pa + BM_LOW_RAM_LIMIT;
-        else if (off == CHIMERA_MMAP_PRIV_OFF && len <= SZ_1G)
+            WRITE_ONCE(d->mem_mapped, true);
+        } else if (off == CHIMERA_MMAP_PRIV_OFF && len <= SZ_1G) {
             pa = d->priv_pa;
-        else if (off == CHIMERA_MMAP_PRIV_HI && len <= SZ_1G)
+            WRITE_ONCE(d->mem_mapped, true);
+        } else if (off == CHIMERA_MMAP_PRIV_HI && len <= SZ_1G) {
             pa = d->priv_upper_pa;
-        else
+            WRITE_ONCE(d->mem_mapped, true);
+        } else
             return -EINVAL;
     }
 
@@ -1918,12 +2209,54 @@ static int chimera_cma_worker(void *data)
         complete_all(&d->mem_ready);
         return 0;
     }
+    WRITE_ONCE(d->cold_clean, true);
     d->mem_err = 0;
     complete_all(&d->mem_ready);
     pr_info("chimeravm_el1: CMA ready ram_pa=%pa (%lluMB) priv_pa=%pa (%lluMB) entso=%llu\n",
             &d->ram_pa, d->ram_size >> 20,
             &d->priv_pa, d->priv_size >> 20,
             d->has_entso);
+    return 0;
+}
+
+static int chimera_wd_thread(void *arg)
+{
+    struct chimera_dev *d = arg;
+    while (!kthread_should_stop()) {
+        msleep(2000);
+        if (!READ_ONCE(d->ready) || !d->priv_va || !d->priv_upper)
+            continue;
+        bool any_stuck = false;
+        unsigned long now = jiffies;
+        for (int i = 0; i < CHIMERA_MAX_VCPUS; i++) {
+            if (atomic_read(&d->in_enter[i]) &&
+                time_after(now, READ_ONCE(d->enter_jiffies[i]) + 3 * HZ)) {
+                any_stuck = true;
+                break;
+            }
+        }
+        if (!any_stuck)
+            continue;
+        u32 smc_gate = READ_ONCE(*(u32 *)((u8 *)page_to_virt(d->priv_upper) + ((1856ULL - 1024ULL) << 20)));
+        pr_emerg("chimeravm_wd: EL1 STUCK DETECTED smc_gate=0x%x\n", smc_gate);
+        for (int i = 0; i < 8; i++) {
+            int in_e = atomic_read(&d->in_enter[i]);
+            u64 cnt = READ_ONCE(d->enter_cnt[i]);
+            if (!in_e && !cnt)
+                continue;
+            u8 *ctx = (u8 *)d->priv_va + CH_OFF_CTX + (u64)i * CH_CTX_SLOT;
+            u64 elr = READ_ONCE(*(u64 *)(ctx + 248));
+            u64 esr = READ_ONCE(*(u64 *)(ctx + 264));
+            u64 far = READ_ONCE(*(u64 *)(ctx + 272));
+            u64 cr3 = READ_ONCE(*(u64 *)(ctx + 432));
+            u32 stop_req = READ_ONCE(*(u32 *)(ctx + CH_CTX_OFF_STOP_REQ));
+            u32 irq_line = READ_ONCE(*(u32 *)(ctx + CH_CTX_OFF_IRQ_LINE));
+            unsigned long age_ms = in_e ? jiffies_to_msecs(now - READ_ONCE(d->enter_jiffies[i])) : 0;
+            pr_emerg("  vcpu%d: in_el1=%d pcpu=%d age=%lums cnt=%llu last_hc=%llu elr=0x%llx esr=0x%llx far=0x%llx cr3=0x%llx stop=%u irql=%u\n",
+                     i, in_e, READ_ONCE(d->enter_pcpu[i]), age_ms, cnt, READ_ONCE(d->last_exit[i]),
+                     elr, esr, far, cr3, stop_req, irq_line);
+        }
+    }
     return 0;
 }
 
@@ -1936,7 +2269,9 @@ static int __init chimera_init(void)
     u64 host = (u64)totalram_pages() << PAGE_SHIFT;
     u64 reserve = host >= (9ULL << 30) ? (1536ULL << 20) : (1200ULL << 20);
     u64 target = requested_mb ? min_t(u64, requested_mb, 24576) :
-                 (host >= (9ULL << 30) ? 8192 : 3584);
+                 (host >= (23ULL << 30) ? 16384 :
+                  (host >= (15ULL << 30) ? 12288 :
+                   (host >= (9ULL << 30) ? 8192 : 3584)));
     u64 budget;
     unsigned int align_2m = 9; /* 2 MiB = 2^9 * 4 KiB */
 
@@ -2008,6 +2343,7 @@ static int __init chimera_init(void)
             return ret;
         }
     }
+    kthread_run(chimera_wd_thread, g_dev, "chimera_wd");
     pr_info("chimeravm_el1: loaded /dev/chimeravm (async CMA target=%lluMB entso=%llu)\n",
             g_dev->ram_size >> 20, g_dev->has_entso);
     return 0;

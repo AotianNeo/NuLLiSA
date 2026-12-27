@@ -1,4 +1,6 @@
+#ifndef BM_SVGA3_QEMU_EL1
 #include "bm_pci_msi.h"
+#endif
 #include "../kmod/bm_ram_map.h"
 /*
  * bm_svga3_pt.c — True VMware Fusion ARM64 SVGA3 (15ad:0406) passthrough with
@@ -9,7 +11,18 @@
  * chimeravm-ksrc:/src/linux-6.12.123/drivers/gpu/drm/vmwgfx/).
  */
 #include "bm_svga3_pt.h"
+#ifndef BM_SVGA3_QEMU_EL1
 #include "linux_backends.h"
+#else
+#include <sched.h>
+static inline void bm_pin_worker(int high_prio) {
+    (void)high_prio;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(0, &set);
+    (void)sched_setaffinity(0, sizeof(set), &set);
+}
+#endif
 #include "../kmod/chimeravm_el1.h"
 
 #include <errno.h>
@@ -307,12 +320,62 @@ static struct chimera_pci_dev g_host;
 static uint8_t *g_ram = NULL;
 static uint64_t g_ram_size = 0;
 static uint64_t g_ram_pa = 0;
+static uint64_t g_ram_bytes_cfg = 0;
+static uint64_t g_ram_below_4g = 0;
+static uint64_t g_ram_top_cfg = 0;
+static bool     g_ram_packed = false;
+static bool     g_qemu_pci_mode = false;
+static _Atomic bool g_qemu_msi_enabled = false;
+
+void bm_svga3_pt_set_ram_layout(uint64_t ram_bytes, uint64_t below_4g, bool packed_va) {
+    g_ram_bytes_cfg = ram_bytes;
+    g_ram_below_4g = below_4g;
+    g_ram_packed = packed_va;
+    g_qemu_pci_mode = packed_va;
+    g_ram_top_cfg = (below_4g && ram_bytes > below_4g)
+        ? (BM_HIGH_RAM_BASE + (ram_bytes - below_4g))
+        : ram_bytes;
+}
+
+void bm_svga3_pt_set_msi_enabled(bool enabled) {
+    atomic_store_explicit(&g_qemu_msi_enabled, enabled, memory_order_release);
+}
+
+static inline uint64_t svga_ram_top(void) {
+    return g_ram_packed ? g_ram_top_cfg : g_ram_size;
+}
+static inline uint64_t svga_max_ppn(void) {
+    return svga_ram_top() >> 12;
+}
+static inline uint64_t svga_low_limit(void) {
+    if (!g_ram_packed) return bm_low(g_ram_size);
+    return (g_ram_below_4g && g_ram_bytes_cfg > g_ram_below_4g) ? g_ram_below_4g : g_ram_bytes_cfg;
+}
+static inline uint64_t svga_high_size(void) {
+    if (!g_ram_packed) return bm_high(g_ram_size);
+    return (g_ram_top_cfg > BM_HIGH_RAM_BASE) ? (g_ram_top_cfg - BM_HIGH_RAM_BASE) : 0ULL;
+}
+static inline bool svga_span(uint64_t gpa, uint64_t len) {
+    if (!g_ram_packed) return bm_span(gpa, len, g_ram_size) != 0;
+    return len != 0 && bm_gpa_range_contiguous_len(gpa, len, svga_low_limit(), svga_high_size()) == len;
+}
+static inline uint64_t svga_gpa_off(uint64_t gpa) {
+    if (!g_ram_packed) return gpa;
+    uint64_t low = svga_low_limit();
+    return (gpa < low) ? gpa : (low + (gpa - BM_HIGH_RAM_BASE));
+}
+static inline uint8_t *svga_gpa_va(uint64_t gpa) {
+    return g_ram + svga_gpa_off(gpa);
+}
 static bool valid_ppns(uint64_t p, uint64_t pages) {
     return p <= (UINT64_MAX >> 12) && pages <= (UINT64_MAX >> 12) &&
-           bm_span(p << 12, pages << 12, g_ram_size);
+           svga_span(p << 12, pages << 12);
 }
 static uint64_t host_ppn(uint64_t p) {
-    return device_dma(p << 12, g_ram_pa, g_ram_size) >> 12;
+    if (!g_ram_packed) return device_dma(p << 12, g_ram_pa, g_ram_size) >> 12;
+    uint64_t off = bm_gpa_to_ram_off(p << 12, svga_low_limit(), svga_high_size());
+    if (off == ~0ULL || off > ~g_ram_pa) return 0ULL;
+    return (g_ram_pa + off) >> 12;
 }
 
 typedef void (*svga_irq_notify_fn_t)(void);
@@ -537,7 +600,9 @@ static inline bool log_under_limit(uint32_t *cnt, uint32_t limit) {
 static inline void svga_notify_irq(void) {
     svga_irq_notify_fn_t fn = __atomic_load_n(&g_irq_notify_fn, __ATOMIC_ACQUIRE);
     if (fn) fn();
+#ifndef BM_SVGA3_QEMU_EL1
     else linux_wake_signal();
+#endif
 }
 
 void bm_svga3_pt_set_irq_notify(void (*fn)(void)) {
@@ -567,7 +632,7 @@ static inline uint64_t gpa_ppn_to_hpa_ppn_ex(uint64_t gpa_ppn, bool *ok,
                     "[SVGA3-PT] BADPPN tag=%s lv=%u idx=%d gpa_ppn=0x%llx max_ppn=0x%llx\n",
                     tag ? tag : "?", level, idx,
                     (unsigned long long)gpa_ppn,
-                    (unsigned long long)(g_ram_size >> 12));
+                    (unsigned long long)svga_max_ppn());
         }
         *ok = false;
         return 0;
@@ -809,7 +874,7 @@ static void cb_stage_commit_locked(CbStage *st, PtPageVec *reclaim_pts) {
 }
 
 static bool mob_walk_leaf_ppn(const MobEntry *m, uint64_t page_idx, uint64_t *ppn_out) {
-    uint64_t max_ppn = g_ram_size >> 12;
+    uint64_t max_ppn = svga_max_ppn();
     uint64_t total_pages = m->size_bytes ? (((uint64_t)m->size_bytes + 4095ULL) >> 12) : 0ULL;
     if (page_idx >= total_pages || m->guest_base_ppn == 0ULL) return false;
 
@@ -839,7 +904,7 @@ static bool mob_walk_leaf_ppn(const MobEntry *m, uint64_t page_idx, uint64_t *pp
         uint64_t l2_idx = page_idx / ents;
         leaf_idx = page_idx % ents;
         if (l2_idx >= ents) return false;
-        const uint8_t *l2 = g_ram + (tbl_ppn << 12);
+        const uint8_t *l2 = svga_gpa_va(tbl_ppn << 12);
         tbl_ppn = is64 ? ((const uint64_t *)l2)[l2_idx]
                        : (uint64_t)((const uint32_t *)l2)[l2_idx];
         if (tbl_ppn == 0ULL || tbl_ppn >= max_ppn || !valid_ppns(tbl_ppn,1)) return false;
@@ -847,7 +912,7 @@ static bool mob_walk_leaf_ppn(const MobEntry *m, uint64_t page_idx, uint64_t *pp
         return false;
     }
 
-    const uint8_t *l1 = g_ram + (tbl_ppn << 12);
+    const uint8_t *l1 = svga_gpa_va(tbl_ppn << 12);
     uint64_t leaf_ppn = is64 ? ((const uint64_t *)l1)[leaf_idx]
                              : (uint64_t)((const uint32_t *)l1)[leaf_idx];
     if (leaf_ppn == 0ULL || leaf_ppn >= max_ppn || !valid_ppns(leaf_ppn,1)) return false;
@@ -886,7 +951,7 @@ static bool gather_mob_cb_locked(uint32_t mobid, uint64_t total_off, uint32_t le
         uint64_t in_pg = cur & 0xFFFULL;
         uint32_t chunk = (uint32_t)(4096ULL - in_pg);
         if (chunk > rem) chunk = rem;
-        memcpy(out, g_ram + (leaf_ppn << 12) + in_pg, chunk);
+        memcpy(out, svga_gpa_va(leaf_ppn << 12) + in_pg, chunk);
         cur += chunk;
         out += chunk;
         rem -= chunk;
@@ -909,7 +974,7 @@ static uint64_t xlate_pt_chain(uint64_t base_gpa_ppn, uint32_t pt_depth,
     }
     if (pt_depth == SVGA_MOBFMT_RANGE) {
         uint64_t pages = size_bytes ? (((uint64_t)size_bytes + 4095ULL) >> 12) : 1ULL;
-        uint64_t max_pages = g_ram_size >> 12;
+        uint64_t max_pages = svga_max_ppn();
         if (!valid_ppns(base_gpa_ppn,pages) || base_gpa_ppn >= max_pages || pages > max_pages - base_gpa_ppn ||
             base_gpa_ppn > UINT64_MAX - (g_ram_pa >> 12)) {
             g_bad_ppns++;
@@ -951,7 +1016,7 @@ static uint64_t xlate_pt_chain(uint64_t base_gpa_ppn, uint32_t pt_depth,
                     "[SVGA3-PT] BADPPN tag=%s TBL lv=%u ptDepth=%u base=0x%llx sz=%u max_ppn=0x%llx\n",
                     tag ? tag : "?", level, pt_depth,
                     (unsigned long long)base_gpa_ppn, size_bytes,
-                    (unsigned long long)(g_ram_size >> 12));
+                    (unsigned long long)svga_max_ppn());
         }
         return 0;
     }
@@ -972,10 +1037,10 @@ static uint64_t xlate_pt_chain(uint64_t base_gpa_ppn, uint32_t pt_depth,
     uint64_t shadow_ppn = alloc_shadow_pt_page_vec(&dst_va, pt_vec);
     if (!shadow_ppn) return 0;
     bool any_nz = false;
-    const uint64_t max_ppn = g_ram_size >> 12;
+    const uint64_t max_ppn = svga_max_ppn();
 
 
-    const uint8_t *src = g_ram + tbl_gpa;
+    const uint8_t *src = svga_gpa_va(tbl_gpa);
     if (is64) {
         const uint64_t *in = (const uint64_t *)src;
         uint64_t *out = (uint64_t *)dst_va;
@@ -1138,7 +1203,7 @@ static uint64_t xlate_pt_chain(uint64_t base_gpa_ppn, uint32_t pt_depth,
  * Returns shadow HPA PPN (or 0 to clear/fail closed without leaking raw guest PPN). */
 static uint32_t xlate_gmr_desc_chain_locked(uint32_t gmr_id, uint32_t desc_gpa_ppn) {
     if (desc_gpa_ppn == 0U) return 0U;
-    uint64_t max_ppn = g_ram_size >> 12;
+    uint64_t max_ppn = svga_max_ppn();
     if ((uint64_t)desc_gpa_ppn >= max_ppn || !valid_ppns(desc_gpa_ppn,1)) {
         g_bad_ppns++;
         fprintf(stderr, "[SVGA3-PT] GMR-DESC id=%u BAD base_ppn=0x%x (max=0x%llx)\n",
@@ -1146,7 +1211,7 @@ static uint32_t xlate_gmr_desc_chain_locked(uint32_t gmr_id, uint32_t desc_gpa_p
         return 0U;
     }
 
-    const SvgaGuestMemDesc *peek = (const SvgaGuestMemDesc *)(g_ram + ((uint64_t)desc_gpa_ppn << 12));
+    const SvgaGuestMemDesc *peek = (const SvgaGuestMemDesc *)svga_gpa_va((uint64_t)desc_gpa_ppn << 12);
     if (g_log_gmr < 32U) {
         g_log_gmr++;
         fprintf(stderr,
@@ -1186,7 +1251,7 @@ static uint32_t xlate_gmr_desc_chain_locked(uint32_t gmr_id, uint32_t desc_gpa_p
             prev_out[prev_link_idx].numPages = 0U;
         }
 
-        const SvgaGuestMemDesc *in = (const SvgaGuestMemDesc *)(g_ram + ((uint64_t)cur_gpa_ppn << 12));
+        const SvgaGuestMemDesc *in = (const SvgaGuestMemDesc *)svga_gpa_va((uint64_t)cur_gpa_ppn << 12);
         SvgaGuestMemDesc *out = (SvgaGuestMemDesc *)dst_va;
         bool done = false;
         bool chained = false;
@@ -1226,9 +1291,9 @@ static uint32_t xlate_gmr_desc_chain_locked(uint32_t gmr_id, uint32_t desc_gpa_p
 }
 
 static void dump_data_words(const char *tag, uint32_t id, uint64_t leaf_gpa_ppn) {
-    uint64_t max_ppn = g_ram_size >> 12;
+    uint64_t max_ppn = svga_max_ppn();
     if (leaf_gpa_ppn == 0 || leaf_gpa_ppn >= max_ppn || !valid_ppns(leaf_gpa_ppn,1)) return;
-    const uint32_t *w = (const uint32_t *)(g_ram + (leaf_gpa_ppn << 12));
+    const uint32_t *w = (const uint32_t *)svga_gpa_va(leaf_gpa_ppn << 12);
     fprintf(stderr,
             "[SVGA3-PT]   %s id=%u data0(ppn=0x%llx): 0x%08x 0x%08x 0x%08x 0x%08x\n",
             tag, id, (unsigned long long)leaf_gpa_ppn, w[0], w[1], w[2], w[3]);
@@ -1237,7 +1302,7 @@ static void dump_data_words(const char *tag, uint32_t id, uint64_t leaf_gpa_ppn)
 static void dump_pt_sample(const char *tag, uint32_t id, uint64_t guest_base,
                            uint64_t shadow_base, uint32_t pt_depth, uint32_t sz) {
     if (guest_base == 0 || shadow_base == 0) return;
-    uint64_t max_ppn = g_ram_size >> 12;
+    uint64_t max_ppn = svga_max_ppn();
     if (pt_depth == SVGA_MOBFMT_PT_0 || pt_depth == SVGA_MOBFMT_PT64_0 ||
         pt_depth == SVGA_MOBFMT_RANGE) {
         dump_data_words(tag, id, guest_base);
@@ -1246,7 +1311,7 @@ static void dump_pt_sample(const char *tag, uint32_t id, uint64_t guest_base,
     if (guest_base >= max_ppn || !valid_ppns(guest_base,1)) return;
     uint64_t sh_pa = shadow_base << 12;
     if (sh_pa < g_dma_pa || sh_pa - g_dma_pa + 4096ULL > g_dma_size) return;
-    const uint8_t *g_tbl = g_ram + (guest_base << 12);
+    const uint8_t *g_tbl = svga_gpa_va(guest_base << 12);
     const uint8_t *s_tbl = g_dma_va + (sh_pa - g_dma_pa);
     bool is64 = (pt_depth == SVGA_MOBFMT_PT64_1 || pt_depth == SVGA_MOBFMT_PT64_2);
     bool is_l2 = (pt_depth == SVGA_MOBFMT_PT_2 || pt_depth == SVGA_MOBFMT_PT64_2);
@@ -1268,7 +1333,7 @@ static void dump_pt_sample(const char *tag, uint32_t id, uint64_t guest_base,
         } else if (gi[0] != 0 && valid_ppns(gi[0],1) && gi[0] < max_ppn && so[0] != 0) {
             uint64_t l1_pa = so[0] << 12;
             if (l1_pa >= g_dma_pa && l1_pa - g_dma_pa + 4096ULL <= g_dma_size) {
-                const uint64_t *gl1 = (const uint64_t *)(g_ram + (gi[0] << 12));
+                const uint64_t *gl1 = (const uint64_t *)svga_gpa_va(gi[0] << 12);
                 const uint64_t *sl1 = (const uint64_t *)(g_dma_va + (l1_pa - g_dma_pa));
                 fprintf(stderr,
                         "[SVGA3-PT]   %s id=%u L1[0][0..3]: 0x%llx->0x%llx 0x%llx->0x%llx 0x%llx->0x%llx 0x%llx->0x%llx\n",
@@ -1847,9 +1912,10 @@ static bool sync_completed_cbs(bool opportunistic) {
                 if (reserve && pthread_mutex_trylock(&g_irq_lock)) continue;
                 /* Publish only device outputs, including for PREEMPTED.
                  * The guest retains its original MOB/PA and resume offset. */
-                if (bm_span(t->guest_hdr_gpa,8,g_ram_size)) {
-                    memcpy(g_ram + t->guest_hdr_gpa + 4ULL, &err_off, 4);
-                    __atomic_store_n((uint32_t *)(g_ram + t->guest_hdr_gpa), st, __ATOMIC_RELEASE);
+                if (svga_span(t->guest_hdr_gpa, 8)) {
+                    uint8_t *gh_va = svga_gpa_va(t->guest_hdr_gpa);
+                    memcpy(gh_va + 4ULL, &err_off, 4);
+                    __atomic_store_n((uint32_t *)gh_va, st, __ATOMIC_RELEASE);
                 }
                 if (!t->no_irq) {
                     uint32_t bits = SVGA_IRQFLAG_COMMAND_BUFFER;
@@ -1905,9 +1971,10 @@ static bool fail_guest_cb_locked(uint64_t hdr_gpa, uint32_t flags, uint64_t id,
                                  const char *reason) {
     bool notify = false;
     g_cbs_dropped++;
-    if (bm_span(hdr_gpa,8,g_ram_size)) {
-        memcpy(g_ram + hdr_gpa + 4ULL, &err_off, 4);
-        __atomic_store_n((uint32_t *)(g_ram + hdr_gpa), status, __ATOMIC_RELEASE);
+    if (svga_span(hdr_gpa, 8)) {
+        uint8_t *gh_va = svga_gpa_va(hdr_gpa);
+        memcpy(gh_va + 4ULL, &err_off, 4);
+        __atomic_store_n((uint32_t *)gh_va, status, __ATOMIC_RELEASE);
     }
     if (!(flags & SVGA_CB_FLAG_NO_IRQ)) {
         uint32_t bits = SVGA_IRQFLAG_COMMAND_BUFFER;
@@ -2056,14 +2123,14 @@ static bool submit_guest_cb_locked(uint32_t reg_low_off, uint32_t val, uint32_t 
 
     uint64_t hdr_gpa = ((uint64_t)hi_val << 32) | (uint64_t)(val & ~0x3FU);
     uint32_t ctx_id = val & SVGA_CB_CONTEXT_MASK;
-    if ((hdr_gpa & 0x3FULL) != 0 || !bm_span(hdr_gpa,sizeof(SvgaCbHdr),g_ram_size)) {
+    if ((hdr_gpa & 0x3FULL) != 0 || !svga_span(hdr_gpa, sizeof(SvgaCbHdr))) {
         g_cbs_dropped++;
         fprintf(stderr, "[SVGA3-PT] drop invalid CB hdr_gpa=0x%llx\n", (unsigned long long)hdr_gpa);
         return latch_irq_locked(SVGA_IRQFLAG_ERROR) || notify;
     }
 
     SvgaCbHdr gh;
-    memcpy(&gh, g_ram + hdr_gpa, sizeof(gh));
+    memcpy(&gh, svga_gpa_va(hdr_gpa), sizeof(gh));
 
     uint32_t slot = next_cb_slot_locked();
     if (slot == CB_SLOTS) {
@@ -2092,8 +2159,9 @@ static bool submit_guest_cb_locked(uint32_t reg_low_off, uint32_t val, uint32_t 
                 notify = true;
             return notify;
         }
-        if (!is_mob_cb && (gh.offset > g_ram_size || gh.ptr.pa > g_ram_size - gh.offset ||
-                           !bm_span(gh.ptr.pa + gh.offset,gh.length,g_ram_size))) {
+        uint64_t rtop = svga_ram_top();
+        if (!is_mob_cb && (gh.offset > rtop || gh.ptr.pa > rtop - gh.offset ||
+                           !svga_span(gh.ptr.pa + gh.offset, gh.length))) {
             if (fail_guest_cb_locked(hdr_gpa, gh.flags, gh.id, ctx_id,
                                      SVGA_CB_STATUS_COMMAND_ERROR, 0U, "out-of-range"))
                 notify = true;
@@ -2134,7 +2202,7 @@ static bool submit_guest_cb_locked(uint32_t reg_low_off, uint32_t val, uint32_t 
             }
         } else {
             cmd_gpa = gh.ptr.pa + gh.offset;
-            memcpy(scmd, g_ram + cmd_gpa, gh.length);
+            memcpy(scmd, svga_gpa_va(cmd_gpa), gh.length);
             if (gh.length >= 4U) memcpy(&first_id, scmd, 4);
             if (gh.length >= 8U) memcpy(&first_sz, scmd + 4, 4);
         }
@@ -2317,6 +2385,44 @@ static bool map_svga_bar(int bar_idx, uint32_t flags, void **mmap_out, size_t *m
     return true;
 }
 
+bool bm_svga3_pt_probe_host(int dev_fd, uint64_t *bar2_len_out, bool *bar2_pref_out,
+                            uint32_t *dom, uint8_t *bus, uint8_t *dev, uint8_t *fn) {
+    if (dev_fd < 0) return false;
+    struct chimera_pci_list *list = calloc(1, sizeof(*list));
+    if (!list) return false;
+    bool found = false;
+    if (ioctl(dev_fd, CHIMERA_IOC_SCAN_PCI, list) == 0) {
+        for (uint32_t i = 0; i < list->count && i < CHIMERA_MAX_PCI_DEVS; i++) {
+            if (list->devs[i].vendor == SVGA_VENDOR_ID && list->devs[i].device == SVGA3_DEVICE_ID) {
+                const struct chimera_pci_dev *d = &list->devs[i];
+                uint64_t b2_len = d->bar[2].len;
+                if (b2_len == 0) b2_len = BM_SVGA3_BAR2_MAX;
+                if (bar2_len_out) *bar2_len_out = round_up_pow2(b2_len, 4096ULL);
+                if (bar2_pref_out) *bar2_pref_out = (d->bar[2].flags & SVGA_IORES_PREFETCH) != 0;
+                if (dom) *dom = d->domain;
+                if (bus) *bus = d->bus;
+                if (dev) *dev = d->dev;
+                if (fn)  *fn  = d->fn;
+                found = true;
+                break;
+            }
+        }
+    }
+    free(list);
+    return found;
+}
+
+void bm_svga3_pt_set_guest_bars(uint16_t cmd_reg, uint16_t io_base,
+                                uint64_t bar1_gpa, uint64_t bar2_gpa) {
+    pthread_mutex_lock(&g_cfg_lock);
+    atomic_store_explicit(&g_cmd_reg, (uint16_t)(cmd_reg & 0x0547U), memory_order_release);
+    atomic_store_explicit(&g_io_base, io_base, memory_order_release);
+    atomic_store_explicit(&g_bar1_gpa, bar1_gpa, memory_order_release);
+    atomic_store_explicit(&g_fifo_gpa, bar2_gpa, memory_order_release);
+    publish_selector();
+    pthread_mutex_unlock(&g_cfg_lock);
+}
+
 bool bm_svga3_pt_init(int dev_fd, uint8_t *ram, uint64_t ram_size, uint64_t ram_pa,
                       uint8_t *dma_va, uint64_t dma_pa, uint64_t dma_size,
                       uint32_t scr_w, uint32_t scr_h) {
@@ -2396,7 +2502,7 @@ bool bm_svga3_pt_init(int dev_fd, uint8_t *ram, uint64_t ram_size, uint64_t ram_
     g_bar1_pref  = (g_host.bar[2].flags & SVGA_IORES_PREFETCH) != 0;
     g_fifo_gpa = g_fifo_gpa_def = BM_SVGA3_BAR0_GPA;
     g_bar1_gpa = g_bar1_gpa_def = align_up(g_fifo_gpa + BM_SVGA2_FIFO_SIZE, g_bar1_asize);
-    if (g_bar0_len < 0x200ULL || g_bar1_gpa + g_bar1_asize > 0xF0000000ULL) {
+    if (g_bar0_len < 0x200ULL || (!g_qemu_pci_mode && g_bar1_gpa + g_bar1_asize > 0xF0000000ULL)) {
         fprintf(stderr, "[SVGA3-PT] BAR layout out of window (bar0=0x%llx vram=0x%llx gpa1=0x%llx)\n",
                 (unsigned long long)g_bar0_len, (unsigned long long)g_bar2_len,
                 (unsigned long long)g_bar1_gpa);
@@ -2521,6 +2627,90 @@ bool bm_svga3_pt_init(int dev_fd, uint8_t *ram, uint64_t ram_size, uint64_t ram_
     atomic_store_explicit(&g_active, true, memory_order_release);
     publish_selector();
     return true;
+}
+
+void bm_svga3_pt_reset_guest(void) {
+    if (!atomic_load_explicit(&g_active, memory_order_acquire)) return;
+
+    bool had_guest = atomic_exchange(&g_guest_took_over, false);
+    bool had_cb = atomic_exchange(&guest_cb_mode, false);
+
+    pthread_mutex_lock(&g_reg_lock);
+    pthread_mutex_lock(&g_cb_lock);
+    pthread_mutex_lock(&g_irq_lock);
+    __atomic_store_n(&g_guest_irq_mask, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_irq_status_latch, 0U, __ATOMIC_RELEASE);
+    g_irq_sample = 0U;
+    g_irq_reassert = 0U;
+    clear_vsync_locked();
+    pthread_mutex_unlock(&g_irq_lock);
+
+    __atomic_store_n(&g_cb_active_mask, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_sync_pending, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_guest_cmd_hi, 0U, __ATOMIC_RELEASE);
+    g_guest_prepend_hi = 0U;
+    g_svga_reg_idx = 0U;
+    g_guest_svga_id = SVGA_ID_2;
+    svga_state->guest_id = SVGA_ID_2;
+    svga_state->fifo_command = 0U;
+    svga_state->cb_mode = 0U;
+    g_guest_gmr_id = 0U;
+    g_cb_next_slot = 0U;
+    g_pt_cursor = g_pt_off;
+
+    for (uint32_t i = 0; i < CB_SLOTS; i++) {
+        free(g_cb_track[i].reclaim_pts.offs);
+        memset(&g_cb_track[i], 0, sizeof(g_cb_track[i]));
+    }
+    mob_table_free();
+    free(g_pt_free_offs);
+    g_pt_free_offs = NULL;
+    g_pt_free_count = 0U;
+    g_pt_free_cap = 0U;
+
+    if (g_fifo) {
+        memset(g_fifo, 0, BM_SVGA2_FIFO_SIZE);
+        uint32_t *fw = (uint32_t *)g_fifo;
+        fw[0] = 4096U;
+        fw[1] = BM_SVGA2_FIFO_SIZE;
+        fw[2] = 4096U;
+        fw[3] = 4096U;
+    }
+
+    if (had_guest || had_cb) {
+        /* Drain host SVGA3 and restore clean linear BAR2 scanout for firmware ramfb blit. */
+        hw_w32(SVGA_REG_IRQMASK, 0U);
+        hw_w32(SVGA_REG_ENABLE, 0U);
+        hw_w32(SVGA_REG_CFG_DONE, 0U);
+        (void)hw_r32(SVGA_REG_IRQ_STATUS);
+        hw_w32(SVGA_REG_IRQ_STATUS, 0xFFFFFFFFU);
+        hw_w32(SVGA_REG_ID, SVGA_ID_3);
+        uint32_t caps = hw_r32(SVGA_REG_CAPS);
+        if (caps & SVGA_CAP_PITCHLOCK) {
+            hw_w32(SVGA_REG_PITCHLOCK, g_scr_w * 4U);
+        }
+        hw_w32(SVGA_REG_WIDTH, g_scr_w);
+        hw_w32(SVGA_REG_HEIGHT, g_scr_h);
+        hw_w32(SVGA_REG_BPP, 32U);
+        hw_w32(SVGA_REG_ENABLE, 1U);
+        hw_w32(SVGA_REG_CFG_DONE, 1U);
+        g_bpl = hw_r32(SVGA_REG_BPL);
+        if (g_bpl < g_scr_w * 4U) g_bpl = g_scr_w * 4U;
+        g_fb_offset = hw_r32(SVGA_REG_FB_OFFSET);
+        if ((uint64_t)g_fb_offset + (uint64_t)g_bpl * g_scr_h > g_bar2_len) g_fb_offset = 0U;
+        if (g_dma_va && g_dma_size >= CB_BUF_AREA_OFF + 4096ULL) {
+            memset(g_dma_va, 0, CB_HDR_AREA_SZ);
+            uint32_t start_cmd[3] = { SVGA_DC_CMD_START_STOP_CONTEXT, 1U, 0U };
+            (void)submit_internal_cb_locked(SVGA_CB_CONTEXT_DEVICE, start_cmd, sizeof(start_cmd), 20U, NULL);
+        }
+        fprintf(stderr, "[SVGA3-PT] guest reset -> restored internal %ux%u ramfb scanout\n",
+                g_scr_w, g_scr_h);
+    }
+
+    g_have_prev_fb = false;
+    pthread_mutex_unlock(&g_cb_lock);
+    pthread_mutex_unlock(&g_reg_lock);
+    publish_selector();
 }
 
 void bm_svga3_pt_shutdown(void) {
@@ -2933,9 +3123,8 @@ static uint32_t read_irq_status(void) {
     return status;
 }
 
-uint32_t bm_svga3_pt_io_read(uint16_t port, int size) {
-    uint32_t off = io_offset(port);
-    if (off >= BM_SVGA2_IO_SIZE)
+uint32_t bm_svga3_pt_io_read_rel(uint32_t off, int size) {
+    if (!bm_svga3_pt_guest_visible() || off >= BM_SVGA2_IO_SIZE)
         return size == 1 ? 0xFFU : (size == 2 ? 0xFFFFU : UINT32_MAX);
     atomic_fetch_add_explicit(&g_io_reads, 1, memory_order_relaxed);
     if (off == 8) return read_irq_status();
@@ -3009,9 +3198,16 @@ uint32_t bm_svga3_pt_io_read(uint16_t port, int size) {
     return (uint32_t)svga_reg_read_off(reg, size);
 }
 
-void bm_svga3_pt_io_write(uint16_t port, int size, uint32_t val) {
+uint32_t bm_svga3_pt_io_read(uint16_t port, int size) {
     uint32_t off = io_offset(port);
-    if (off >= BM_SVGA2_IO_SIZE || (size != 1 && size != 2 && size != 4)) return;
+    if (off >= BM_SVGA2_IO_SIZE)
+        return size == 1 ? 0xFFU : (size == 2 ? 0xFFFFU : UINT32_MAX);
+    return bm_svga3_pt_io_read_rel(off, size);
+}
+
+void bm_svga3_pt_io_write_rel(uint32_t off, int size, uint32_t val) {
+    if (!bm_svga3_pt_guest_visible() || off >= BM_SVGA2_IO_SIZE ||
+        (size != 1 && size != 2 && size != 4)) return;
     if (off == 0) {
         atomic_fetch_add_explicit(&io_by_reg[IO_INDEX], 1, memory_order_relaxed);
         if (selector && selector_cpu < BM_SELECTOR_CPUS) {
@@ -3075,6 +3271,12 @@ void bm_svga3_pt_io_write(uint16_t port, int size, uint32_t val) {
     pthread_mutex_unlock(&g_reg_lock);
     __atomic_fetch_sub(&svga_state->writes_in_flight, 1U, __ATOMIC_RELEASE);
     if (notify) svga_notify_irq();
+}
+
+void bm_svga3_pt_io_write(uint16_t port, int size, uint32_t val) {
+    uint32_t off = io_offset(port);
+    if (off >= BM_SVGA2_IO_SIZE || (size != 1 && size != 2 && size != 4)) return;
+    bm_svga3_pt_io_write_rel(off, size, val);
 }
 
 bool bm_svga3_pt_store(uint64_t gpa, const void *src, int size) {
@@ -3206,6 +3408,93 @@ void bm_svga3_pt_mmio_write(uint64_t gpa, int size, uint64_t val) {
     pthread_mutex_unlock(&g_mem_lock);
 }
 
+uint64_t bm_svga3_pt_vram_read(uint64_t off, int size) {
+    if (!g_active || !g_bar2 || size <= 0 || off >= g_bar2_len || (uint64_t)size > g_bar2_len - off)
+        return 0;
+    pthread_mutex_lock(&g_mem_lock);
+    g_bar2_reads++;
+    volatile uint8_t *p = g_bar2 + off;
+    uint64_t v = 0;
+    if (size == 1) v = *p;
+    else if (size == 2 && ((uintptr_t)p & 1U) == 0) v = *(volatile uint16_t *)p;
+    else if (size == 4 && ((uintptr_t)p & 3U) == 0) v = *(volatile uint32_t *)p;
+    else if (size == 8 && ((uintptr_t)p & 7U) == 0) v = *(volatile uint64_t *)p;
+    else {
+        for (int i = 0; i < size && i < 8; i++) v |= ((uint64_t)p[i]) << (i * 8);
+    }
+    if (g_log_mmio_b1 < 16U) {
+        g_log_mmio_b1++;
+        fprintf(stderr, "[SVGA3-PT] VRAM-R off=0x%llx sz=%d -> 0x%llx\n",
+                (unsigned long long)off, size, (unsigned long long)v);
+    }
+    pthread_mutex_unlock(&g_mem_lock);
+    return v;
+}
+
+void bm_svga3_pt_vram_write(uint64_t off, int size, uint64_t val) {
+    if (!g_active || !g_bar2 || size <= 0 || off >= g_bar2_len || (uint64_t)size > g_bar2_len - off)
+        return;
+    pthread_mutex_lock(&g_mem_lock);
+    g_bar2_writes++;
+    if (g_log_mmio_b1 < 16U) {
+        g_log_mmio_b1++;
+        fprintf(stderr, "[SVGA3-PT] VRAM-W off=0x%llx sz=%d val=0x%llx\n",
+                (unsigned long long)off, size, (unsigned long long)val);
+    }
+    volatile uint8_t *p = g_bar2 + off;
+    if (size == 1) *p = (uint8_t)val;
+    else if (size == 2 && ((uintptr_t)p & 1U) == 0) *(volatile uint16_t *)p = (uint16_t)val;
+    else if (size == 4 && ((uintptr_t)p & 3U) == 0) *(volatile uint32_t *)p = (uint32_t)val;
+    else if (size == 8 && ((uintptr_t)p & 7U) == 0) *(volatile uint64_t *)p = val;
+    else {
+        for (int i = 0; i < size && i < 8; i++) p[i] = (uint8_t)(val >> (i * 8));
+    }
+    pthread_mutex_unlock(&g_mem_lock);
+}
+
+uint64_t bm_svga3_pt_fifo_read(uint64_t off, int size) {
+    if (!g_active || !g_fifo || size <= 0 || off >= BM_SVGA2_FIFO_SIZE ||
+        (uint64_t)size > BM_SVGA2_FIFO_SIZE - off)
+        return 0;
+    pthread_mutex_lock(&g_mem_lock);
+    uint64_t v = 0;
+    memcpy(&v, g_fifo + off, (size <= 8) ? (size_t)size : 8U);
+    if (g_log_mmio_b2 < 16U) {
+        g_log_mmio_b2++;
+        fprintf(stderr, "[SVGA3-PT] FIFO-R off=0x%llx sz=%d -> 0x%llx\n",
+                (unsigned long long)off, size, (unsigned long long)v);
+    }
+    pthread_mutex_unlock(&g_mem_lock);
+    return v;
+}
+
+void bm_svga3_pt_fifo_write(uint64_t off, int size, uint64_t val) {
+    if (!g_active || !g_fifo || size <= 0 || off >= BM_SVGA2_FIFO_SIZE ||
+        (uint64_t)size > BM_SVGA2_FIFO_SIZE - off)
+        return;
+    pthread_mutex_lock(&g_mem_lock);
+    memcpy(g_fifo + off, &val, (size <= 8) ? (size_t)size : 8U);
+    if (g_log_fifo_w < 8U) {
+        g_log_fifo_w++;
+        fprintf(stderr, "[SVGA3-PT] FIFO-W off=0x%llx sz=%d val=0x%llx\n",
+                (unsigned long long)off, size, (unsigned long long)val);
+    }
+    if (off < 12ULL && !g_warned_fifo_cmd) {
+        uint32_t min_cmd, max_cmd, next_cmd = 0, stop_cmd = 0;
+        memcpy(&min_cmd, g_fifo, 4);
+        memcpy(&max_cmd, g_fifo + 4, 4);
+        memcpy(&next_cmd, g_fifo + 8, 4);
+        memcpy(&stop_cmd, g_fifo + 12, 4);
+        if (next_cmd != stop_cmd && next_cmd >= min_cmd && next_cmd < max_cmd) {
+            __atomic_store_n(&svga_state->fifo_command, 1U, __ATOMIC_RELEASE);
+            g_warned_fifo_cmd = true;
+            fprintf(stderr, "[SVGA3-PT] WARN guest wrote legacy FIFO NEXT_CMD=0x%x != STOP=0x%x\n",
+                    next_cmd, stop_cmd);
+        }
+    }
+    pthread_mutex_unlock(&g_mem_lock);
+}
+
 uint8_t *bm_svga3_pt_bar2_ptr(void) {
     return g_active ? (uint8_t *)(uintptr_t)(g_bar2 + g_fb_offset) : NULL;
 }
@@ -3264,7 +3553,12 @@ void bm_svga3_pt_blit_fb(const uint32_t *src_fb, uint32_t w, uint32_t h, uint32_
 void bm_svga3_pt_poll(void) {
     if (!bm_svga3_pt_active()) return;
     bool fallback = !__atomic_load_n(&g_irq_th_run, __ATOMIC_ACQUIRE);
-    if (!fallback && bm_msi_enabled(5)) return;
+#ifdef BM_SVGA3_QEMU_EL1
+    bool msi_on = atomic_load_explicit(&g_qemu_msi_enabled, memory_order_acquire);
+#else
+    bool msi_on = bm_msi_enabled(5);
+#endif
+    if (!fallback && msi_on) return;
     if (!fallback && !__atomic_load_n(&g_cb_active_mask, __ATOMIC_ACQUIRE)) return;
     if (pthread_mutex_trylock(&g_cb_lock) != 0) return;
     bool notify = sync_completed_cbs(!fallback);

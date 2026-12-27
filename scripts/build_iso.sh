@@ -21,10 +21,10 @@ fi
 EFI_BYTES=$(stat -c%s "$INPUT_EFI")
 EFI_MB=$(( (EFI_BYTES + 1048575) / 1048576 ))
 
-FINAL_ESP_MB="${ESP_MB:-$((EFI_MB+1))}"
+FINAL_ESP_MB="${ESP_MB:-$((EFI_MB+2))}"
 [ "$FINAL_ESP_MB" -ge 5 ] || FINAL_ESP_MB=5
-if (( FINAL_ESP_MB > 9 || FINAL_ESP_MB*1048576 < EFI_BYTES+524288 )); then
-  echo "ESP must fit the payload with headroom and keep ISO below 10 MiB" >&2
+if (( FINAL_ESP_MB > 24 || FINAL_ESP_MB*1048576 < EFI_BYTES+524288 )); then
+  echo "ESP must fit the payload with headroom and stay within 24 MiB" >&2
   exit 1
 fi
 ESP_IMG="$WORKDIR/efiboot.img"
@@ -417,7 +417,7 @@ with open(iso_path, "rb") as f:
     assert set(d_root) == {"BOOT","README.TXT"}
     assert read_dir(*d_root["BOOT"][:2]) == {"EFIBOOT.IMG": (64,tot*512,False)}
     assert load_rba == 64 and p_type == 0xef and p_cnt512 == tot == sec_cnt
-    assert vol_space * SECTOR == 131072 + tot*512 == os.path.getsize(iso_path) < 10485760
+    assert vol_space * SECTOR == 131072 + tot*512 == os.path.getsize(iso_path) < 33554432
     reserved, fats, entries = struct.unpack_from("<HBH",vbr,14)
     fat = struct.unpack_from("<H",vbr,22)[0]
     clusters = (tot-reserved-fats*fat-(entries+15)//16)//vbr[13]

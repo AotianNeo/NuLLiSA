@@ -13,4 +13,5 @@ bool     bm_ahci_mmio_hit(uint64_t gpa);
 uint64_t bm_ahci_mmio_read(uint64_t gpa, int size);
 void     bm_ahci_mmio_write(uint64_t gpa, int size, uint64_t val);
 bool     bm_ahci_irq_pending(void);
+uint32_t bm_ahci_is(void);
 void     bm_ahci_dump_stats(void);

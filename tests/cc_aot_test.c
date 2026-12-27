@@ -75,6 +75,7 @@ static void roundtrip(const char *path) {
     struct stat st;
     assert(!stat(path,&st) && st.st_size > 32*MIB && st.st_size <= budget);
     c = aot_open(path, abi, budget);
+    aot_wait_ready(c);
     AotBlockView loaded;
     assert(c && aot_lookup(c,&rec.key,&loaded));
     assert(loaded.pcm_count == 1 && loaded.code_words == 96 && !memcmp(loaded.code,words,sizeof words));
@@ -115,37 +116,47 @@ static TrResult publish(int cpl, u64 rip) {
 }
 
 static void residency(bool dense) {
-    TrConfig tc = {.priv=calloc(1,PRIV_SIZE), .ram=calloc(1,64*MIB), .ram_size=64*MIB,
+    TrConfig tc = {.priv=calloc(1,PRIV_SIZE), .ram=calloc(1,128*MIB), .ram_size=128*MIB,
                    .invalidation_membership=true, .stub_lookup=PRIV_VA+OFF_STUBS};
     assert(tc.priv && tc.ram);
     memset(tc.priv+OFF_PAGEINFO, PI_RAM|PI_CODE, tc.ram_size/4096);
     *(u64 *)(tc.ram+4096+256*8) = *(u64 *)(tc.ram+4096) = 8192|7;
     *(u64 *)(tc.ram+8192) = 12288|7;
-    for (u32 i=0; i<32; i++) *(u64 *)(tc.ram+12288+i*8) = (i*2*MIB)|0x85;
+    for (u32 i=0; i<64; i++) *(u64 *)(tc.ram+12288+i*8) = (i*2*MIB)|0x85;
+    const u32 stride = dense ? 64 : 32;
+    const u32 slots = (u32)((124*MIB - first) / stride);
     if (dense) {
         // Long straight-line blocks stress code bytes independently of IDs.
-        for (u32 i=0; i<550000; i++) {
-            u8 *ptr = tc.ram+first+i*64;
+        for (u32 i=0; i<slots; i++) {
+            u8 *ptr = tc.ram+first+(u64)i*64;
             for (u32 j=0; j<19; j++) memcpy(ptr+3*j,"\x48\x31\x08",3);
             memcpy(ptr+57,"\xe9\xfb\x1f\0\0",5);
         }
-    } else for (u32 i=0; i<1200000; i++) {
+    } else for (u32 i=0; i<slots; i++) {
         // Small direct exits stress IDs, indirect jumps exercise stub relocation.
-        memcpy(tc.ram+first+i*32, i%1024 ? "\xe9\xfb\x1f\0\0" : "\xff\xe0\x90\x90\x90", 5);
+        memcpy(tc.ram+first+(u64)i*32, i%1024 ? "\xe9\xfb\x1f\0\0" : "\xff\xe0\x90\x90\x90", 5);
     }
     ((EngineCtx *)(tc.priv+OFF_CTX))->vcpu_count = 8;
     tr_init(&tc);
     tr_set_walk_mode(0);
     if (dense) {
-        for (u32 i=0; i<420000; i++) publish(0,kernel+first+i*64);
-        for (u32 i=0; i<550000; i++) publish(3,first+i*64);
-        printf("dense kernel=420000 user=550000 words/block=%u rotations=%lu resets=%lu\n",
-               tls_par->code_words,tr_ring_evictions()-kernel_resets,kernel_resets);
+        const u32 k_dense = 150000, u_dense = 750000;
+        for (u32 i=0; i<k_dense; i++) publish(0,kernel+first+(u64)i*64);
+        u32 sent = 0;
+        for (u32 i=0; i<slots && sent<u_dense; i++) {
+            u64 va = first + (u64)i*64;
+            if (KEY_PART(block_key(3,4096,3,va)) != 0) continue;
+            publish(3,va);
+            sent++;
+        }
+        assert(sent == u_dense);
+        printf("dense kernel=%u user=%u words/block=%u rotations=%lu resets=%lu\n",
+               k_dense,u_dense,tls_par->code_words,tr_ring_evictions()-kernel_resets,kernel_resets);
         tr_report_residency();
 #ifndef CC_AOT_BASELINE
-        assert(stats.blocks == 970000 && !stats.cache_resets);
+        assert(stats.blocks == k_dense + u_dense && !stats.cache_resets);
         assert(!kernel_resets && tr_ring_evictions() >= 2 && user_limit[1] == tr_ring_evictions());
-        assert(p0_block_count[0] == 420000);
+        assert(p0_block_count[0] == k_dense);
         puts("PASS code-limited rotation and kernel retention");
 #endif
         return;
@@ -155,10 +166,10 @@ static void residency(bool dense) {
     u32 original = p0_pcmap_used[0], misses = 0;
     p0_pcmap_used[0] = engine_p0_map_base(1)-1;
     for (int i=0; i<256; ++i) {
+        u64 drops_before = preclean_drops;
         tr_reclaim_slice();
-        if (tr_cached(0,4096,0,false,kernel+first,&check)) continue;
-        ++misses;
-        tr_hash_insert(0,kernel+first,r.arm);
+        if (preclean_drops > drops_before) ++misses;
+        assert(tr_cached(0,4096,0,false,kernel+first,&check) && check.arm == r.arm);
     }
     p0_pcmap_used[0] = original;
     printf("preclean repeated misses=%u/256\n", misses);
@@ -169,25 +180,35 @@ static void residency(bool dense) {
     assert(tr_translate_commit(&check) == 1 && check.arm == r.arm);
     assert(stats.par_dups == 1 && !stats.par_fallbacks);
 #endif
-    for (u32 i=1; i<500000; ++i) publish(0,kernel+first+i*32);
-    for (u32 i=0; i<1200000; ++i) publish(3,first+i*32);
+    const u32 k_blocks = 300000, u_blocks = 1250000;
+    for (u32 i=1; i<k_blocks; ++i) publish(0,kernel+first+(u64)i*32);
+    u32 sent = 0;
+    u64 first_u = 0;
+    for (u32 i=0; i<slots && sent<u_blocks; ++i) {
+        u64 va = first + (u64)i*32;
+        if (KEY_PART(block_key(3,4096,3,va)) != 0) continue;
+        if (!first_u) first_u = va;
+        publish(3,va);
+        sent++;
+    }
+    assert(sent == u_blocks);
     while (tr_reclaim_slice()) {}
     u64 rotations = tr_ring_evictions()-kernel_resets;
-    printf("kernel=500000 user=1200000 rotations=%lu resets=%lu blocks=%lu\n",
-           rotations,kernel_resets,stats.blocks);
+    printf("kernel=%u user=%u rotations=%lu resets=%lu blocks=%lu\n",
+           k_blocks,u_blocks,rotations,kernel_resets,stats.blocks);
     printf("verified B/BL relocations=%u\n",relocations);
     assert(relocations > 1000);
     tr_report_residency();
 #ifndef CC_AOT_BASELINE
     assert(!kernel_resets && rotations >= 3 && !stats.cache_resets);
-    assert(p0_block_count[0] == 500000 && stats.blocks == 1700000);
+    assert(p0_block_count[0] == k_blocks && stats.blocks == k_blocks + u_blocks);
     assert(tr_cached(0,4096,0,false,kernel+first,&check) && check.arm == r.arm);
-    assert(!map_find(block_key(3,4096,3,first),first));
+    assert(!map_find(block_key(3,4096,3,first_u),first_u));
     assert(user_limit[2] == rotations);
     puts("PASS residency, reinsert, duplicate fallback, rotation and stub relocations");
 
     // Model the transition made by a multi-page loop during prepare.
-    const u64 va = 62*MIB;
+    const u64 va = 126*MIB;
     assert(!tr_translate_fast(3,4096,3,false,va,false,&check));
     tr_translate_prepare();
     int shared = tls_par->key;

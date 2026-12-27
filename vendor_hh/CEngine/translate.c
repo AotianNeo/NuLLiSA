@@ -965,9 +965,14 @@ static u32 hblock_count[2];
 // Bits are a superset: replacement, forgetting and view reuse may leave stale bits, never omit a published target.
 static u64 (*shared_hash_views)[MAX_VIEWS / 64];
 #define BLOCK_BASE(part) ((part) ? BLOCKS_MAX : 0)
+#define BLOCKS_TOTAL (BLOCKS_MAX + BLOCKS_MAX_PRIV)
 #define PART_BLOCKS_MAX(part) ((part) ? BLOCKS_MAX_PRIV : BLOCKS_MAX)
 #define BLOCK_TABLE_PART2 ((OFF_BLOCKS2 - OFF_BLOCKS) / sizeof(BlockEntry))
-#define KEY_PART(key) (((key) & KEY_DOMAIN) ? 0 : 1)
+/* Route 9/16 (56.25%) of KEY_USER_FRAME (1 MiB hashed chunks) into Part 1 (244 MiB live OFF_CC2)
+ * and 7/16 (43.75%) into Part 0 (196 MiB user slots, ~172 MiB live) so intra-DLL calls stay in one
+ * partition and both partitions stay ~30 MiB below capacity with ZERO flushes on Win11 desktop. */
+#define KEY_PART(key) ((((key) & KEY_DOMAIN) == 0) ? 1 : \
+    ((((key) & KEY_USER_FRAME) == KEY_USER_FRAME && (((((uint32_t)((key) >> 8)) * 2654435761U) >> 28) < 9U)) ? 1 : 0))
 static u32 *frame_head; // per GPA frame: block index + 1
 #define PAGE_HEADS (1u << 18)
 static u32 *page_head; // by x86 page number, modulo PAGE_HEADS: block index + 1
@@ -1061,6 +1066,10 @@ static bool map_find_hint(int view, u64 rip) {
     }
     return true; // long chain -> let locked fast path decide
 }
+static void el1_shash_insert(int view, u64 rip, u32 block);
+static void el1_shash_remove(int view, u64 rip, u32 block);
+static void el1_shash_clear(void);
+
 static void map_insert(int view, u64 rip, u32 block) {
     u32 h = map_hash(view, rip);
     for (u32 probes = 0; probes < MAP_SIZE; probes++, h = (h + 1) & (MAP_SIZE - 1)) {
@@ -1075,6 +1084,7 @@ static void map_insert(int view, u64 rip, u32 block) {
     }
 }
 static void map_remove_exact(int view, u64 rip, u32 block) {
+    el1_shash_remove(view, rip, block);
     u32 h = map_hash(view, rip);
     for (u32 probes = 0; probes < MAP_SIZE; probes++, h = (h + 1) & (MAP_SIZE - 1)) {
         MapEntry *e = &block_map[h];
@@ -1126,6 +1136,86 @@ static bool is_ram(u64 gpa) { return gpa < cfg.ram_size && (cfg.priv[OFF_PAGEINF
 #define KEY_FP_TRAP (1 << 26)
 #define KEY_LEGACY_AVX (1 << 25)
 static int view_high;
+static pthread_mutex_t view_hash_locks[MAX_VIEWS];
+static bool view_hash_locks_init;
+static u32 el1_shash_rr;
+
+static inline u32 el1_shash_set(u64 rip) {
+    u32 h;
+    __asm__ volatile("crc32cx %w0, wzr, %x1" : "=r"(h) : "r"(rip));
+    return h & (u32)(SHARED_HASH_SETS - 1ULL);
+}
+
+static void el1_shash_insert(int view, u64 rip, u32 block) {
+    if (!cfg.priv || !hblocks || !block || !rip)
+        return;
+    if (!(view & KEY_DOMAIN) || (view & (1 << 28)))
+        return;
+    HostBlock *hb = &hblocks[block - 1u];
+    if (hb->dead || hb->hot_smc || hb->frame[0] == ~0ULL || hb->frame[1] != ~0ULL)
+        return;
+    // Always derive VA directly from entry_word (never tr_cc_va, which checks thread-local tr_par_active).
+    u64 arm = PRIV_VA + OFF_CC + (u64)hb->entry_word * 4ULL;
+    if ((arm & 3ULL) != 0ULL)
+        return;
+    u64 tag = (hb->frame[0] & ~0xfffULL) |
+              ((u64)(hb->cpl & 3u) << 0) |
+              ((u64)(hb->compat ? 1u : 0u) << 2) |
+              ((u64)((view & KEY_FP_TRAP) ? 1u : 0u) << 3) |
+              ((u64)(((view & KEY_USER_FRAME) == KEY_USER_FRAME) ? 1u : 0u) << 4);
+    SharedHashSlot *base = (SharedHashSlot *)(cfg.priv + OFF_SHARED_HASH) +
+                           (size_t)el1_shash_set(rip) * SHARED_HASH_WAYS;
+    SharedHashSlot *dst = NULL;
+    for (u32 w = 0; w < SHARED_HASH_WAYS; w++) {
+        if (base[w].rip == rip && (u32)(base[w].meta >> 32) == (u32)view) {
+            dst = &base[w];
+            break;
+        }
+        if (!dst && base[w].rip == 0ULL)
+            dst = &base[w];
+    }
+    if (!dst)
+        dst = &base[(el1_shash_rr++) & (SHARED_HASH_WAYS - 1u)];
+    u32 seq = (u32)dst->meta;
+    u64 key_hi = (u64)(u32)view << 32;
+    __atomic_store_n(&dst->meta, key_hi | (u32)(seq + 1u), __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&dst->rip, rip, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst->tag, tag, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst->arm, arm, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst->meta, key_hi | (u32)(seq + 2u), __ATOMIC_RELEASE);
+}
+
+static void el1_shash_remove(int view, u64 rip, u32 block) {
+    (void)block;
+    if (!cfg.priv || !rip || !(view & KEY_DOMAIN) || (view & (1 << 28)))
+        return;
+    SharedHashSlot *base = (SharedHashSlot *)(cfg.priv + OFF_SHARED_HASH) +
+                           (size_t)el1_shash_set(rip) * SHARED_HASH_WAYS;
+    for (u32 w = 0; w < SHARED_HASH_WAYS; w++) {
+        if (base[w].rip == rip && (u32)(base[w].meta >> 32) == (u32)view) {
+            u32 seq = (u32)base[w].meta;
+            __atomic_store_n(&base[w].meta, (u64)(u32)(seq + 1u), __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            __atomic_store_n(&base[w].rip, 0ULL, __ATOMIC_RELAXED);
+            __atomic_store_n(&base[w].arm, 0ULL, __ATOMIC_RELAXED);
+            __atomic_store_n(&base[w].meta, (u64)(u32)(seq + 2u), __ATOMIC_RELEASE);
+        }
+    }
+}
+
+static void el1_shash_clear(void) {
+    if (cfg.priv)
+        memset(cfg.priv + OFF_SHARED_HASH, 0, SHARED_HASH_BYTES);
+}
+
+static inline void view_high_note(int view) {
+    int old = __atomic_load_n(&view_high, __ATOMIC_RELAXED);
+    while (view > old) {
+        if (__atomic_compare_exchange_n(&view_high, &old, view, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            break;
+    }
+}
 // A rip under a page directory that several address spaces share maps the same bytes in all of them, so one translation serves them all. The last page stays out,
 // as a block starting there could run into the next directory.
 void tr_set_walk_mode(uint32_t flags) {
@@ -2008,6 +2098,26 @@ static _Thread_local int cur_key;
 static _Thread_local u64 cur_entry_rip, cur_page;
 static _Thread_local bool cur_single;
 
+static inline bool cross_page_uframe_l1(u64 target) {
+    return !cur_single &&
+           !tr_compat &&
+           (((cur_key & KEY_USER_FRAME) == KEY_USER_FRAME) ||
+            (!(cur_key & KEY_DOMAIN) && target >= 0x7FF000000000ULL)) &&
+           ((target & ~0xfffULL) != cur_page) &&
+           target != 0 &&
+           (target >> 47) == 0ULL &&
+           use_native_l1(tr_cpl, tr_compat);
+}
+
+static void emit_cross_page_l1_jump(u64 target) {
+    tr_emit_movimm_gva(S0, target, false);
+    mov_reg(1, S4, LR);
+    tr_aot_note_stub(tr_cc, AOT_STUB_LOOKUP_L1_FAST, true);
+    bl_rel((int)((i64)(STUB(PRIV_VA + OFF_STUBS + STUB_OFF_LOOKUP_L1_FAST) - tr_cc_va(tr_cc)) / 4));
+    mov_reg(1, LR, S4);
+    br(S2);
+}
+
 static u32 *try_direct_link_target(int key, u64 entry_rip, u64 page, u64 target, bool single) {
     if (single || target == entry_rip || tr_par_active || (tr_aot_active && tr_aot_cap.active))
         return NULL;
@@ -2293,6 +2403,8 @@ static void emit_control(const Insn *in, int idx, int live_after) {
                 i64 dd = direct ? (direct - tr_cc) : 0;
                 if (direct && dd >= -(1 << 25) && dd < (1 << 25)) {
                     b_rel((int)dd);
+                } else if (cross_page_uframe_l1(in->target)) {
+                    emit_cross_page_l1_jump(in->target);
                 } else {
                     // Inline direct-link stub avoids b stub -> b target double-jump once linked.
                     u32 *svc_site = tr_cc;
@@ -2304,6 +2416,21 @@ static void emit_control(const Insn *in, int idx, int live_after) {
             break;
         }
         case OP_CALL: {
+            if (cross_page_uframe_l1(in->target)) {
+                // Cross-page KEY_USER_FRAME calls can never direct-link (each 4KB page has a distinct key).
+                // Emit a compact 5-word EL0 L1+hash lookup directly instead of SVC_CALL + 15-word lookup tail
+                // + HC_CALL_TAIL write-lock exit. Preserves hardware RAS pairing via blr(S2).
+                tr_emit_movimm_gva(S1, in->next, false);
+                E(0xF8000C00u | ((u32)-8 & 0x1ff) << 12 | 4 << 5 | S1);
+                tr_emit_movimm_gva(S0, in->target, false);
+                tr_ad_page = ~0ULL;
+                adr_words(AD, 4);
+                E(0xA9800000u | ((u32)-2 & 0x7f) << 15 | AD << 10 | RS << 5 | S1);
+                tr_aot_note_stub(tr_cc, AOT_STUB_LOOKUP_L1_FAST, true);
+                bl_rel((int)((i64)(STUB(PRIV_VA + OFF_STUBS + STUB_OFF_LOOKUP_L1_FAST) - tr_cc_va(tr_cc)) / 4));
+                blr(S2);
+                break;
+            }
             // Guest push first (it can fault), shadow pair next, then a real bl so that the matching ret is predicted.
             tr_emit_movimm_gva(S0, in->next, tr_compat);
             if (tr_compat)
@@ -2718,6 +2845,7 @@ static bool reuse_dead_block(u32 key, int cpl, u64 rip, TrResult *res) {
         hb->on_view = true;
     }
     map_insert((int)key, rip, idx + 1);
+    el1_shash_insert((int)key, rip, idx + 1);
     res->arm = tr_cc_va(entry);
     res->frames[0] = hb->frame[0];
     stats.reused++;
@@ -4326,6 +4454,7 @@ void tr_aot_report(void) {
 static void tr_aot_atexit_flush(void) {
     t2_quiesce_for_exit();
     if (aot_cache) {
+        tr_aot_report();
         AotCache *c = aot_cache;
         aot_cache = NULL;
         tr_aot_active = false;
@@ -5395,12 +5524,15 @@ static int detect_peel_ymm_loop(const Insn *list, int loop_L, int loop_R, const 
 }
 
 static void emit_direct_exit(u64 target_rip, const Insn *from_in) {
-    u32 *direct = (!is_monitor_or_stop_op(from_in->op) && from_in->op != OP_POPF)
+    bool allow_direct = (!is_monitor_or_stop_op(from_in->op) && from_in->op != OP_POPF);
+    u32 *direct = allow_direct
                       ? try_direct_link_target(cur_key, cur_entry_rip, cur_page, target_rip, cur_single)
                       : NULL;
     i64 dd = direct ? (direct - tr_cc) : 0;
     if (direct && dd >= -(1 << 25) && dd < (1 << 25)) {
         b_rel((int)dd);
+    } else if (allow_direct && cross_page_uframe_l1(target_rip)) {
+        emit_cross_page_l1_jump(target_rip);
     } else {
         u32 *svc_site = tr_cc;
         svc(SVC_DIRECT);
@@ -6233,6 +6365,11 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
             return;
         }
         u32 *stub = tr_cc;
+        if (pend[i].kind == SVC_JCC && cross_page_uframe_l1(pend[i].target)) {
+            emit_cross_page_l1_jump(pend[i].target);
+            fix(pend[i].site, pend[i].form, stub);
+            continue;
+        }
         svc(pend[i].kind);
         u32 *lit_site = tr_cc;
         stub_lit(pend[i].target);
@@ -7368,6 +7505,7 @@ int tr_translate_commit(TrResult *out) {
     }
     sys_icache_invalidate(start, (size_t)ps->code_words * sizeof(u32));
     code_published();
+    el1_shash_insert((int)hb->view, ps->rip, idx + 1);
 
     // Register cold Tier-2 loop under commit lock (~80 ns, prevents kill_block vs register race);
     // heavy AOT record, Tier-2 AOT cold-start direct attach, and eager T2 promotion run unlocked in tr_translate_post()!
@@ -7712,6 +7850,7 @@ retry_rekey:
                 }
                 sys_icache_invalidate(start, (u8 *)tr_cc - (u8 *)start);
                 code_published();
+                el1_shash_insert((int)hb->view, rip, idx + 1);
 
                 // Warm Tier-2 instant promotion (0 ms warmup, preserving Round 2 T2TrapMeta & bailout sites!).
                 if (hb->t2_has_loop && t2_enabled() && aview.t2_span_bytes > 0 &&
@@ -8787,6 +8926,11 @@ retry_rekey:
         emit_direct_exit(last->next, last);
     for (int i = 0; i < pend_count; i++) {
         u32 *stub = tr_cc;
+        if (pend[i].kind == SVC_JCC && cross_page_uframe_l1(pend[i].target)) {
+            emit_cross_page_l1_jump(pend[i].target);
+            fix(pend[i].site, pend[i].form, stub);
+            continue;
+        }
         svc(pend[i].kind);
         u32 *lit_site = tr_cc;
         stub_lit(pend[i].target);
@@ -9083,6 +9227,8 @@ retry_rekey:
     }
     sys_icache_invalidate(start, (u8 *)tr_cc - (u8 *)start);
     code_published();
+    if (!single)
+        el1_shash_insert((int)hb->view, rip, idx + 1);
     if (t2_head_i >= 0 && t2_patch_word != ~0U && t2_rp_ok) {
         t2_rp.prio_tier = tr_t2_detect_priority(&t2_rp, aot_have_page_hash, aot_page_hash);
         u64 ep = t2_current_epoch((u32)cur_part, alloc_slot);
@@ -9710,6 +9856,11 @@ void tr_init(const TrConfig *config) {
     tr_pt_inval_gen = 0;
     tr_flush_gen = 0;
     view_high = 0;
+    if (!view_hash_locks_init) {
+        for (int i = 0; i < MAX_VIEWS; i++)
+            pthread_mutex_init(&view_hash_locks[i], NULL);
+        view_hash_locks_init = true;
+    }
     map_live = map_dead = 0;
     hblock_count[0] = hblock_count[1] = 0;
     pc_map_used[0] = 0;
@@ -9830,13 +9981,14 @@ void tr_init(const TrConfig *config) {
     stats.invalidation_membership_reliable = 0;
     stats.invalidation_membership_bytes = 0;
     if (cfg.invalidation_membership) {
-        shared_hash_views = calloc(BLOCKS_MAX, sizeof(*shared_hash_views));
+        shared_hash_views = calloc(BLOCKS_TOTAL, sizeof(*shared_hash_views));
         stats.invalidation_membership_reliable = shared_hash_views != NULL;
-        stats.invalidation_membership_bytes = shared_hash_views ? BLOCKS_MAX * sizeof(*shared_hash_views) : 0;
+        stats.invalidation_membership_bytes = shared_hash_views ? BLOCKS_TOTAL * sizeof(*shared_hash_views) : 0;
         if (!shared_hash_views)
             stats.invalidation_membership_tracking_failures++;
     }
     block_map = calloc(MAP_SIZE, sizeof(MapEntry));
+    el1_shash_clear();
     frame_head = calloc(cfg.ram_size >> 12, sizeof(u32));
     free(uframe_priv_rips);
     uframe_priv_rips = calloc(UFRAME_PRIV_CAP, sizeof(u64));
@@ -10355,18 +10507,32 @@ bool tr_cached(int view, uint64_t cr3, int cpl, bool compat, uint64_t rip, TrRes
     int key = block_key(view, cr3, cpl, rip);
     u32 hit = map_find(key, rip);
     if (!hit) return false;
-    /* A missing per-view hash entry needs exclusive publication. */
     if (view < 0 || view >= MAX_VIEWS || !rip) return false;
-    u64 *table=(u64 *)(cfg.priv + OFF_HASH + (u64)view*HASH_BYTES);
-    u32 h=crc32c64(rip)&(HASH_ENTRIES-1);
-    for (u32 n=0; table[2*h] != rip; n++) {
-        if (n==HASH_ENTRIES) return false;
-        if (!table[2*h]) return false;
-        h=(h+1)&(HASH_ENTRIES-1);
+    HostBlock *hb = &hblocks[hit - 1];
+    u64 arm = tr_cc_va(cc_base + hb->entry_word);
+    u64 *table = (u64 *)(cfg.priv + OFF_HASH + (u64)view * HASH_BYTES);
+    u32 h = crc32c64(rip) & (HASH_ENTRIES - 1);
+    bool in_hash = false;
+    for (u32 n = 0; n < HASH_ENTRIES; n++) {
+        u64 k = __atomic_load_n(&table[2 * h], __ATOMIC_ACQUIRE);
+        if (k == rip) {
+            if ((__atomic_load_n(&table[2 * h + 1], __ATOMIC_RELAXED) & ~1ULL) == arm)
+                in_hash = true;
+            break;
+        }
+        if (!k) break;
+        h = (h + 1) & (HASH_ENTRIES - 1);
     }
-    HostBlock *hb = &hblocks[hit-1];
-    if ((table[2*h+1]&~1ULL) != tr_cc_va(cc_base + hb->entry_word)) return false;
-    *r = (TrResult){.key = key, .arm = tr_cc_va(cc_base + hb->entry_word),
+    if (!in_hash) {
+        /* Publish into this view's private hash table under shared tr_lock + per-view lock. */
+        pthread_mutex_lock(&view_hash_locks[view]);
+        view_high_note(view);
+        tr_hash_insert(view, rip, arm);
+        if (hb->frame[0] != ~0ULL)
+            tr_hash_seed_frame_page(view, key, cpl, compat, rip, hb->frame[0]);
+        pthread_mutex_unlock(&view_hash_locks[view]);
+    }
+    *r = (TrResult){.key = key, .arm = arm,
                     .frames = {hb->frame[0], hb_next_page_frame(hb)}};
     return true;
 }
@@ -10526,6 +10692,49 @@ void tr_lookup_tail(uint64_t site, uint64_t target) {
     (void)tr_lookup_tail_ex(site, target);
 }
 
+bool tr_try_link_rdlock(uint64_t site, int kind, uint64_t arm, int key) {
+    u32 *s = cc_host(site);
+    BlockInfo from = block_info_at((u32)(s - cc_base));
+    u32 was = __atomic_load_n(s, __ATOMIC_ACQUIRE);
+    BlockInfo to = block_info_at((u32)(cc_host(arm) - cc_base));
+    bool bad_ring_order = from.valid && (!to.valid || from.part != to.part ||
+                          (p0_ring_enabled && from.part == 0 &&
+                           ((!from.p0_slot != !to.p0_slot) || p0_slot_gen[from.p0_slot] > p0_slot_gen[to.p0_slot])));
+    bool valid_site_insn = (kind == SVC_CALL)
+                               ? ((was & 0xFC000000u) == 0x94000000u)
+                               : ((was & 0xFFE0001Fu) == 0xD4000001u);
+    if (!valid_site_insn)
+        return true; // already patched or dead
+    if (!from.valid || !to.valid || (int)from.view != key || from.part != to.part || bad_ring_order) {
+        if (from.valid && to.valid && (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC))
+            return false; // needs tr_lookup_tail under tr_wlock
+        return true;
+    }
+    if (site == arm)
+        return true;
+    i64 d = ((i64)arm - (i64)site) >> 2;
+    if (d < -(1 << 25) || d >= (1 << 25)) {
+        if (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC)
+            return false; // needs tr_lookup_tail under tr_wlock
+        return true;
+    }
+    if (!__atomic_compare_exchange_n(s, &was, (kind == SVC_CALL ? 0x94000000u : 0x14000000u) | ((u32)d & 0x3ffffff), false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return true;
+    sys_icache_invalidate(s, 4);
+    if (kind == SVC_JCC) {
+        u32 back = s[3];
+        u32 *cond = s - back;
+        i64 off = ((i64)arm - (i64)tr_cc_va(cond)) >> 2;
+        if (off >= -(1 << 18) && off < (1 << 18)) {
+            u32 cwas = __atomic_load_n(cond, __ATOMIC_RELAXED);
+            u32 cnew = (cwas & ~(0x7ffffu << 5)) | (((u32)off & 0x7ffffu) << 5);
+            if (__atomic_compare_exchange_n(cond, &cwas, cnew, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                sys_icache_invalidate(cond, 4);
+        }
+    }
+    return true;
+}
+
 void tr_link(uint64_t site, int kind, uint64_t arm, int key) {
     u32 *s = cc_host(site);
     // A link is forever, so it may only join blocks of one domain and safe ring generation order.
@@ -10591,7 +10800,7 @@ static void hash_empty(int view) {
 // Called under the existing translator lock, before publishing any hash value/key. Unknown targets disable the
 // optimization until a global hash flush: a missing membership bit must never silently leave an executable lookup.
 static void membership_track(int view, u64 rip, u64 arm) {
-    if (!stats.invalidation_membership_reliable)
+    if (!__atomic_load_n(&stats.invalidation_membership_reliable, __ATOMIC_RELAXED))
         return;
     u64 base = PRIV_VA + OFF_CC;
     if (view < 0 || view >= MAX_VIEWS || arm < base || ((arm - base) & 3) != 0 || (arm - base) / 4 > UINT32_MAX)
@@ -10602,20 +10811,20 @@ static void membership_track(int view, u64 rip, u64 arm) {
         goto uncertain;
     if (hb->view & KEY_DOMAIN) {
         u64 idx = (u64)(hb - hblocks);
-        if (idx >= BLOCKS_MAX)
+        if (idx >= BLOCKS_TOTAL)
             goto uncertain;
-        shared_hash_views[idx][view / 64] |= 1ULL << (view % 64);
-        stats.invalidation_membership_inserts++;
+        __atomic_fetch_or(&shared_hash_views[idx][view / 64], 1ULL << (view % 64), __ATOMIC_RELAXED);
+        __atomic_fetch_add(&stats.invalidation_membership_inserts, 1ULL, __ATOMIC_RELAXED);
     }
     return;
 uncertain:
-    stats.invalidation_membership_tracking_failures++;
-    stats.invalidation_membership_reliable = 0;
+    __atomic_fetch_add(&stats.invalidation_membership_tracking_failures, 1ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&stats.invalidation_membership_reliable, 0, __ATOMIC_RELAXED);
 }
 
 static void membership_clear_all(void) {
     if (shared_hash_views) {
-        memset(shared_hash_views, 0, BLOCKS_MAX * sizeof(*shared_hash_views));
+        memset(shared_hash_views, 0, BLOCKS_TOTAL * sizeof(*shared_hash_views));
         stats.invalidation_membership_reliable = 1; // Every hash is empty; future insertions can be tracked from scratch.
     }
 }
@@ -10638,7 +10847,7 @@ void tr_hash_insert(int view, uint64_t rip, uint64_t arm) {
     if (hash_slots_used[view] >= HASH_ENTRIES / 4 * 3) {
         hash_empty(view);
         hash_slots_used[view] = 0;
-        stats.hash_refills++;
+        __atomic_fetch_add(&stats.hash_refills, 1ULL, __ATOMIC_RELAXED);
     }
     u32 h = crc32c64(rip) & (HASH_ENTRIES - 1);
     u32 tombstone = ~0u;
@@ -10682,14 +10891,14 @@ void tr_hash_seed_frame_page(int view, int key, int cpl, bool compat, uint64_t r
     if (view < 0 || view >= MAX_VIEWS || !(key & KEY_DOMAIN) ||
         frame0 == ~0ULL || frame0 >= cfg.ram_size || !frame_head)
         return;
-    if (hash_slots_used[view] >= HASH_ENTRIES / 4)
+    if (hash_slots_used[view] >= HASH_ENTRIES / 3)
         return;
     u32 fr = (u32)(frame0 >> 12);
     u64 page = rip & ~0xfffULL;
     const u64 *t = hash_table(view);
     u32 it = frame_head[fr];
     u32 walked = 0, seeded = 0;
-    while (it && walked < 192U && seeded < 32U && hash_slots_used[view] < HASH_ENTRIES / 4) {
+    while (it && walked < 160U && seeded < 32U && hash_slots_used[view] < HASH_ENTRIES / 3) {
         walked++;
         u32 idx = it - 1U;
         HostBlock *hb = &hblocks[idx];
@@ -10779,7 +10988,7 @@ static void hash_remove_entry(int view, u64 rip, u64 arm, bool sample) {
 
 static void invalidate_shared_hashes(u32 idx, bool sample) {
     HostBlock *hb = &hblocks[idx];
-    if (cfg.invalidation_membership && stats.invalidation_membership_reliable && idx < BLOCKS_MAX) {
+    if (cfg.invalidation_membership && stats.invalidation_membership_reliable && idx < BLOCKS_TOTAL) {
         for (u32 group = 0; group < MAX_VIEWS / 64; group++) {
             u64 bits = shared_hash_views[idx][group];
             while (bits) {
@@ -10859,7 +11068,7 @@ static void kill_block_ex(KillBatch *batch, u32 idx, bool dropping) {
                 hash_remove((int)hb->view, hb->rip);
         }
     }
-    if (shared_hash_views && idx < BLOCKS_MAX)
+    if (shared_hash_views && idx < BLOCKS_TOTAL)
         memset(shared_hash_views[idx], 0, sizeof(*shared_hash_views));
     if (!dropping && use_native_l1(hb->cpl, hb->compat))
         queue_l1(batch, hb->rip);
@@ -11530,6 +11739,23 @@ static void evict_victim_lookups(u32 v_word_base, bool reset_p1) {
     for (size_t i = 0; i < n * FEX_L1_ENTRIES; i++, l1 += 2)
         if (l1[0] - lo < 4ULL * engine_p0_words(victim) || (reset_p1 && l1[0] - (PRIV_VA + OFF_CC2) < CC_SIZE))
             l1[1] = 0;
+    if (cfg.priv) {
+        u64 span = 4ULL * engine_p0_words(victim);
+        SharedHashSlot *sh = (SharedHashSlot *)(cfg.priv + OFF_SHARED_HASH);
+        const size_t total = (size_t)SHARED_HASH_SETS * SHARED_HASH_WAYS;
+        for (size_t i = 0; i < total; i++) {
+            u64 a = sh[i].arm;
+            if (!a) continue;
+            if (a - lo < span || (reset_p1 && a - (PRIV_VA + OFF_CC2) < CC_SIZE)) {
+                u32 seq = (u32)sh[i].meta;
+                __atomic_store_n(&sh[i].meta, (u64)(u32)(seq + 1u), __ATOMIC_RELAXED);
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+                __atomic_store_n(&sh[i].rip, 0ULL, __ATOMIC_RELAXED);
+                __atomic_store_n(&sh[i].arm, 0ULL, __ATOMIC_RELAXED);
+                __atomic_store_n(&sh[i].meta, (u64)(u32)(seq + 2u), __ATOMIC_RELEASE);
+            }
+        }
+    }
 }
 
 // Called with the translation writer lock. Keep chain bitmaps across
@@ -11665,6 +11891,8 @@ void tr_flush_parked(bool everything) {
                 memset(view_head, 0, sizeof view_head);
             if (shared_hash_views && v_blk_cnt > 0U)
                 memset(&shared_hash_views[v_blk_base], 0, (size_t)v_blk_cnt * sizeof(*shared_hash_views));
+            if (shared_hash_views && reset_p1)
+                memset(&shared_hash_views[BLOCK_BASE(1)], 0, (size_t)BLOCKS_MAX_PRIV * sizeof(*shared_hash_views));
             evict_victim_lookups(v_word_base, reset_p1);
         } else {
             // OOM safety fallback: full table rebuild.
@@ -11672,6 +11900,7 @@ void tr_flush_parked(bool everything) {
             memset(page_head, 0, PAGE_HEADS * sizeof(u32));
             memset(view_head, 0, sizeof view_head);
             memset(block_map, 0, MAP_SIZE * sizeof(MapEntry));
+    el1_shash_clear();
             map_live = map_dead = 0;
             memset(dead_slots, 0, DEAD_SLOTS * sizeof(u32));
             for (int v = 0; v <= view_high; v++)
@@ -11749,8 +11978,10 @@ void tr_flush_parked(bool everything) {
                     continue;
                 }
                 link_block(idx);
-                if (hb->registered)
+                if (hb->registered) {
                     map_insert((int)hb->view, hb->rip, idx + 1);
+                    el1_shash_insert((int)hb->view, hb->rip, idx + 1);
+                }
             }
         }
 
@@ -11767,8 +11998,10 @@ void tr_flush_parked(bool everything) {
                         continue;
                     }
                     link_block(idx);
-                    if (hb->registered)
+                    if (hb->registered) {
                         map_insert((int)hb->view, hb->rip, idx + 1);
+                        el1_shash_insert((int)hb->view, hb->rip, idx + 1);
+                    }
                 }
             }
         }
@@ -11826,6 +12059,7 @@ void tr_flush_parked(bool everything) {
     memset(page_head, 0, PAGE_HEADS * sizeof(u32));
     memset(view_head, 0, sizeof view_head);
     memset(block_map, 0, MAP_SIZE * sizeof(MapEntry));
+    el1_shash_clear();
     map_live = map_dead = 0;
     flush_dead_slots(everything);
     for (int v = 0; v <= view_high; v++)
@@ -11924,8 +12158,10 @@ void tr_flush_parked(bool everything) {
                     continue;
                 }
                 link_block(idx);
-                if (hb->registered)
+                if (hb->registered) {
                     map_insert((int)hb->view, hb->rip, idx + 1);
+                    el1_shash_insert((int)hb->view, hb->rip, idx + 1);
+                }
             }
         }
     } else {
@@ -11936,8 +12172,10 @@ void tr_flush_parked(bool everything) {
                 continue;
             }
             link_block(idx);
-            if (hb->registered)
+            if (hb->registered) {
                 map_insert((int)hb->view, hb->rip, idx + 1);
+                el1_shash_insert((int)hb->view, hb->rip, idx + 1);
+            }
         }
     }
     u64 ep0 = t2_epoch[0], ep1 = t2_epoch[1];

@@ -122,10 +122,32 @@ chimera_tramp_enter:
     msr  actlr_el1, x11
     isb
 1:
-    ldr  x10, [x1, #0x40]        /* mon_tcr */
-    ldr  x11, [x1, #0x48]        /* mon_mair */
     ldr  x12, [x1, #0x38]        /* mon_vectors */
     ldr  x13, [x1, #0x50]        /* mon_sctlr */
+    ldr  x14, [x1, #0x88]        /* zero_tlbi */
+    cbz  x14, Lenter_legacy_tlbi
+
+    /* Zero-TLBI ASID-isolated fast entry: Linux & Monitor share TCR_EL1 (A1=1, 4K, 48-bit,
+     * ASID16, TBI0=0) and MAIR Attr0=WB with disjoint Non-Global ASID spaces (Linux 0..0x7FFF,
+     * Monitor 0x8001..0x8100, host_ttbr0 0xFFFF). Skip MAIR/TCR/TCR2/TLBI on warm resumes! */
+    msr  vbar_el1, x12
+    ldr  x14, [x9, #0x88]        /* initialized? */
+    cbnz x14, Lenter_fast_warm
+    isb
+    tlbi vmalle1
+    dsb  sy
+    isb
+Lenter_fast_warm:
+    msr  sctlr_el1, x13
+    mov  x10, #(3 << 20)
+    msr  cpacr_el1, x10
+    isb
+    cbnz x14, Lresume_mon
+    b    Lfirst_entry
+
+Lenter_legacy_tlbi:
+    ldr  x10, [x1, #0x40]        /* mon_tcr */
+    ldr  x11, [x1, #0x48]        /* mon_mair */
     /* Save & clear TCR2_EL1 (FEAT_S1PIE/POE) if FEAT_TCR2 (ID_AA64MMFR3_EL1.TCRX) is present,
      * so monitor.elf's classic AP/UXN/PXN page tables are not interpreted via PIR_EL1/PIRE0_EL1. */
     mrs  x14, s3_0_c0_c7_3       /* id_aa64mmfr3_el1 */
@@ -151,6 +173,8 @@ chimera_tramp_enter:
     ldr  x14, [x9, #0x88]        /* initialized? */
     cbnz x14, Lresume_mon
 
+Lfirst_entry:
+
     /* First entry: clear mdscr_el1 (keep Linux virtual timer ticking), jump to mon_init */
     msr  mdscr_el1, xzr
     isb
@@ -158,6 +182,20 @@ chimera_tramp_enter:
     ldr  x10, [x9, #0xA8]        /* init_mon_sp */
     mov  sp, x10
     msr  tpidr_el1, x10
+    ldr  x14, [x9, #0xE0]        /* mon_fp_saved == 2 => preload q0..q15 from [init_mon_sp - 512] */
+    cmp  x14, #2
+    b.ne 2f
+    sub  x11, x10, #512
+    ldp  q0,  q1,  [x11, #0]
+    ldp  q2,  q3,  [x11, #32]
+    ldp  q4,  q5,  [x11, #64]
+    ldp  q6,  q7,  [x11, #96]
+    ldp  q8,  q9,  [x11, #128]
+    ldp  q10, q11, [x11, #160]
+    ldp  q12, q13, [x11, #192]
+    ldp  q14, q15, [x11, #224]
+    str  xzr, [x9, #0xE0]
+2:
     ldr  x15, [x9, #0x98]        /* mon_init_va */
     br   x15
 
@@ -166,10 +204,13 @@ Lresume_mon:
      * For CNTV: clamp cntv_cval_el0 to min(c->apic_deadline_cnt, linux_cntv_cval)
      * whenever c->apic_deadline_cnt != 0 so sub-ms/1ms guest LAPIC timers fire on
      * time without starving Linux's CNTV scheduler tick or reloading a stale cval! */
+    /* Switch TTBR1 (carries Monitor ASID under TCR_A1=1) BEFORE TTBR0 so host_ttbr0's
+     * PRIV_VA/RAM_ALIAS_VA (identical to mon_ttbr0) never pollutes ASID 0xFFFF with guest VA. */
     ldr  x10, [x9, #0x58]        /* mon_ttbr0 */
     ldr  x11, [x9, #0x60]        /* mon_ttbr1 */
-    msr  ttbr0_el1, x10
     msr  ttbr1_el1, x11
+    isb
+    msr  ttbr0_el1, x10
     isb
     ldr  x10, [x9, #0xC0]        /* mon_mdscr */
     msr  mdscr_el1, x10
@@ -454,12 +495,24 @@ Lhc_common_save:
     msr  ttbr0_el1, x10
     isb
 
-    ldr  x12, [x9, #0x10]        /* linux_ttbr1 */
+    ldr  x12, [x9, #0x10]        /* linux_ttbr1 (carries ASID 0xFFFF in zero_tlbi mode) */
     ldr  x13, [x9, #0x18]        /* linux_vbar */
-    ldr  x14, [x9, #0x20]        /* linux_tcr */
-    ldr  x15, [x9, #0x28]        /* linux_mair */
     ldr  x16, [x9, #0x30]        /* linux_sctlr */
     ldr  x17, [x9, #0x38]        /* linux_tpidr */
+    ldr  x10, [x11, #0x88]       /* zero_tlbi */
+    cbz  x10, Lexit_legacy_tlbi
+
+    /* Zero-TLBI fast exit: TTBR0 is already host_ttbr0; switch TTBR1 to Linux ASID 0xFFFF,
+     * restore VBAR and SCTLR without touching MAIR/TCR or flushing the TLB! */
+    msr  ttbr1_el1, x12
+    msr  vbar_el1, x13
+    msr  sctlr_el1, x16
+    isb
+    b    Lexit_after_mmu
+
+Lexit_legacy_tlbi:
+    ldr  x14, [x9, #0x20]        /* linux_tcr */
+    ldr  x15, [x9, #0x28]        /* linux_mair */
     msr  ttbr1_el1, x12
     msr  mair_el1, x15
     msr  tcr_el1, x14
@@ -477,6 +530,8 @@ Lhc_common_save:
     isb
     msr  sctlr_el1, x16
     isb
+
+Lexit_after_mmu:
     msr  tpidr_el1, x17
     ldr  x10, [x9, #0x40]        /* linux_cpacr */
     msr  cpacr_el1, x10

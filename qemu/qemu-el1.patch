@@ -1,0 +1,1003 @@
+diff --git a/audio/alsaaudio.c b/audio/alsaaudio.c
+index dc99ccb4..c9ed21fe 100644
+--- a/audio/alsaaudio.c
++++ b/audio/alsaaudio.c
+@@ -397,6 +397,114 @@ static void alsa_set_threshold (snd_pcm_t *handle, snd_pcm_uframes_t threshold)
+     }
+ }
+ 
++#ifdef __linux__
++/*
++ * Bare-metal/initramfs Linux boots snd_hda_intel with all Playback Switches
++ * muted (0) and Playback Volumes at 0%. Unmute all playback/capture mixer
++ * controls on the host card once when QEMU opens the ALSA playback stream.
++ */
++static void alsa_unmute_host_mixer_once(void)
++{
++    static bool done;
++    if (done) {
++        return;
++    }
++    done = true;
++
++    static const char *const cards[] = { "hw:0", "hw:1", NULL };
++    for (int ci = 0; cards[ci]; ci++) {
++        snd_ctl_t *ctl = NULL;
++        if (snd_ctl_open(&ctl, cards[ci], 0) < 0 || !ctl) {
++            continue;
++        }
++        snd_ctl_elem_list_t *list = NULL;
++        snd_ctl_elem_list_alloca(&list);
++        if (snd_ctl_elem_list(ctl, list) < 0) {
++            snd_ctl_close(ctl);
++            continue;
++        }
++        unsigned int total = snd_ctl_elem_list_get_count(list);
++        if (total == 0) {
++            snd_ctl_close(ctl);
++            continue;
++        }
++        if (total > 256U) {
++            total = 256U;
++        }
++        if (snd_ctl_elem_list_alloc_space(list, total) < 0 ||
++            snd_ctl_elem_list(ctl, list) < 0) {
++            snd_ctl_elem_list_free_space(list);
++            snd_ctl_close(ctl);
++            continue;
++        }
++        unsigned int used = snd_ctl_elem_list_get_used(list);
++        unsigned int unmuted = 0;
++        snd_ctl_elem_id_t *id = NULL;
++        snd_ctl_elem_info_t *info = NULL;
++        snd_ctl_elem_value_t *val = NULL;
++        snd_ctl_elem_id_alloca(&id);
++        snd_ctl_elem_info_alloca(&info);
++        snd_ctl_elem_value_alloca(&val);
++
++        for (unsigned int idx = 0; idx < used; idx++) {
++            snd_ctl_elem_list_get_id(list, idx, id);
++            if (snd_ctl_elem_id_get_interface(id) != SND_CTL_ELEM_IFACE_MIXER) {
++                continue;
++            }
++            const char *name = snd_ctl_elem_id_get_name(id);
++            if (!name) {
++                continue;
++            }
++            bool is_sw = (strstr(name, "Playback Switch") != NULL ||
++                          strstr(name, "Capture Switch") != NULL);
++            bool is_vol = (strstr(name, "Playback Volume") != NULL ||
++                           strstr(name, "Capture Volume") != NULL);
++            if (!is_sw && !is_vol) {
++                continue;
++            }
++            snd_ctl_elem_info_set_id(info, id);
++            if (snd_ctl_elem_info(ctl, info) < 0) {
++                continue;
++            }
++            unsigned int cnt = snd_ctl_elem_info_get_count(info);
++            if (cnt == 0) {
++                continue;
++            }
++            if (cnt > 128U) {
++                cnt = 128U;
++            }
++            snd_ctl_elem_type_t type = snd_ctl_elem_info_get_type(info);
++            snd_ctl_elem_value_set_id(val, id);
++            (void)snd_ctl_elem_read(ctl, val);
++            if (is_sw && type == SND_CTL_ELEM_TYPE_BOOLEAN) {
++                for (unsigned int c = 0; c < cnt; c++) {
++                    snd_ctl_elem_value_set_boolean(val, c, 1);
++                }
++            } else if (is_vol && type == SND_CTL_ELEM_TYPE_INTEGER) {
++                long vmin = snd_ctl_elem_info_get_min(info);
++                long vmax = snd_ctl_elem_info_get_max(info);
++                long target = vmax >= vmin ? vmax : vmin;
++                for (unsigned int c = 0; c < cnt; c++) {
++                    snd_ctl_elem_value_set_integer(val, c, target);
++                }
++            } else {
++                continue;
++            }
++            if (snd_ctl_elem_write(ctl, val) == 0) {
++                unmuted++;
++            }
++        }
++        if (unmuted > 0) {
++            fprintf(stderr, "[ALSA-CTL] unmuted %u mixer controls on %s\n",
++                    unmuted, cards[ci]);
++        }
++        snd_ctl_elem_list_free_space(list);
++        snd_ctl_close(ctl);
++        break;
++    }
++}
++#endif
++
+ static int alsa_open(bool in, struct alsa_params_req *req,
+                      struct alsa_params_obt *obt, snd_pcm_t **handlep,
+                      Audiodev *dev)
+@@ -532,6 +640,12 @@ static int alsa_open(bool in, struct alsa_params_req *req,
+         goto err;
+     }
+ 
++#ifdef __linux__
++    if (!in) {
++        alsa_unmute_host_mixer_once();
++    }
++#endif
++
+     if (!in && aopts->has_threshold && aopts->threshold) {
+         struct audsettings as = { .freq = freq };
+         alsa_set_threshold(
+diff --git a/backends/hostmem-ram.c b/backends/hostmem-ram.c
+index 6a507fad..c165222a 100644
+--- a/backends/hostmem-ram.c
++++ b/backends/hostmem-ram.c
+@@ -13,9 +13,15 @@
+ #include "qemu/osdep.h"
+ #include "system/hostmem.h"
+ #include "qapi/error.h"
++#include "qemu/error-report.h"
+ #include "qemu/module.h"
+ #include "qom/object_interfaces.h"
+ 
++#ifdef CONFIG_HVDBT_EL1
++/* Provided by libEngine_el1.a in qemu-system-x86_64; weak so tools/other targets link cleanly. */
++__attribute__((weak)) extern void *engine_el1_alloc_guest_ram(uint64_t size);
++#endif
++
+ static bool
+ ram_backend_memory_alloc(HostMemoryBackend *backend, Error **errp)
+ {
+@@ -28,6 +34,23 @@ ram_backend_memory_alloc(HostMemoryBackend *backend, Error **errp)
+     }
+ 
+     name = host_memory_backend_get_name(backend);
++
++#ifdef CONFIG_HVDBT_EL1
++    if (engine_el1_alloc_guest_ram && strcmp(name, "pc.ram") == 0) {
++        const char *hvdbt_env = getenv("LC_HVDBT");
++        if (hvdbt_env && strcmp(hvdbt_env, "1") == 0) {
++            void *el1_ptr = engine_el1_alloc_guest_ram(backend->size);
++            if (el1_ptr) {
++                memory_region_init_ram_ptr(&backend->mr, OBJECT(backend),
++                                           name, backend->size, el1_ptr);
++                return true;
++            }
++            warn_report("hvdbt-el1: /dev/chimeravm RAM alloc failed for %" PRIu64 " MiB; falling back to TCG RAM",
++                        backend->size >> 20);
++        }
++    }
++#endif
++
+     ram_flags = backend->share ? RAM_SHARED : RAM_PRIVATE;
+     ram_flags |= backend->reserve ? 0 : RAM_NORESERVE;
+     ram_flags |= backend->guest_memfd_private ? RAM_GUEST_MEMFD_PRIVATE : 0;
+diff --git a/hw/audio/meson.build b/hw/audio/meson.build
+index 3312bcec..27e0d6e2 100644
+--- a/hw/audio/meson.build
++++ b/hw/audio/meson.build
+@@ -7,6 +7,7 @@ system_ss.add(when: 'CONFIG_CS4231A', if_true: files('cs4231a.c'))
+ system_ss.add(when: 'CONFIG_ES1370', if_true: files('es1370.c'))
+ system_ss.add(when: 'CONFIG_GUS', if_true: files('gus.c', 'gusemu_hal.c', 'gusemu_mixer.c'))
+ system_ss.add(when: 'CONFIG_HDA', if_true: files('intel-hda.c', 'hda-codec.c'))
++system_ss.add(when: 'CONFIG_PCI', if_true: files('nullisa-hda-pt.c'))
+ system_ss.add(when: 'CONFIG_PCSPK', if_true: files('pcspk.c'))
+ system_ss.add(when: 'CONFIG_PL041', if_true: files('pl041.c', 'lm4549.c'))
+ system_ss.add(when: 'CONFIG_SB16', if_true: files('sb16.c'))
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index 47ee3f43..ec19954b 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -19,6 +19,9 @@ system_ss.add(when: 'CONFIG_SSD0323', if_true: files('ssd0323.c'))
+ system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xenfb.c'))
+ 
+ system_ss.add(when: 'CONFIG_VGA_PCI', if_true: files('vga-pci.c'))
++if host_os == 'linux'
++  system_ss.add(when: 'CONFIG_PCI', if_true: files('nullisa-svga3-pt.c'))
++endif
+ system_ss.add(when: 'CONFIG_VGA_ISA', if_true: files('vga-isa.c'))
+ system_ss.add(when: 'CONFIG_VGA_MMIO', if_true: files('vga-mmio.c'))
+ if get_option('vmsvga3d').enabled() or \
+diff --git a/hw/display/ramfb.c b/hw/display/ramfb.c
+index f477bdcc..a5d1c4ae 100644
+--- a/hw/display/ramfb.c
++++ b/hw/display/ramfb.c
+@@ -103,6 +103,9 @@ static void ramfb_fw_cfg_write(void *dev, off_t offset, size_t len)
+     s->height = height;
+     qemu_free_displaysurface(s->ds);
+     s->ds = surface;
++    fprintf(stderr, "[RAMFB] %ux%u stride=%" PRIu64 " fourcc=0x%08x addr=0x%" PRIx64 "\n",
++            width, height, (uint64_t)stride, fourcc, (uint64_t)addr);
++    fflush(stderr);
+ }
+ 
+ void ramfb_display_update(QemuConsole *con, RAMFBState *s)
+diff --git a/hw/display/vga-pci.c b/hw/display/vga-pci.c
+index d089847b..0da49616 100644
+--- a/hw/display/vga-pci.c
++++ b/hw/display/vga-pci.c
+@@ -244,6 +244,15 @@ static void pci_std_vga_realize(PCIDevice *dev, Error **errp)
+     if (!vga_common_init(s, OBJECT(dev), errp)) {
+         return;
+     }
++    s->vbe_max_xres = d->edid_info.maxx;
++    s->vbe_max_yres = d->edid_info.maxy;
++    if (d->edid_info.maxx > 0 && d->edid_info.maxy > 0) {
++        uint64_t max_bytes = s->vbe_size ? s->vbe_size : s->vram_size;
++        uint64_t gop_bytes = (uint64_t)MIN(d->edid_info.maxx, 16384U) *
++                             (uint64_t)MIN(d->edid_info.maxy, 16384U) * 4ULL;
++        uint64_t rounded = QEMU_ALIGN_UP(gop_bytes, 65536ULL);
++        s->vbe_report_size = (uint32_t)MIN(rounded, max_bytes);
++    }
+     vga_init(s, OBJECT(dev), pci_address_space(dev), pci_address_space_io(dev),
+              true);
+ 
+@@ -282,6 +291,15 @@ static void pci_secondary_vga_realize(PCIDevice *dev, Error **errp)
+     if (!vga_common_init(s, OBJECT(dev), errp)) {
+         return;
+     }
++    s->vbe_max_xres = d->edid_info.maxx;
++    s->vbe_max_yres = d->edid_info.maxy;
++    if (d->edid_info.maxx > 0 && d->edid_info.maxy > 0) {
++        uint64_t max_bytes = s->vbe_size ? s->vbe_size : s->vram_size;
++        uint64_t gop_bytes = (uint64_t)MIN(d->edid_info.maxx, 16384U) *
++                             (uint64_t)MIN(d->edid_info.maxy, 16384U) * 4ULL;
++        uint64_t rounded = QEMU_ALIGN_UP(gop_bytes, 65536ULL);
++        s->vbe_report_size = (uint32_t)MIN(rounded, max_bytes);
++    }
+     s->con = qemu_graphic_console_create(DEVICE(dev), 0, s->hw_ops, s);
+ 
+     /* mmio bar */
+diff --git a/hw/display/vga.c b/hw/display/vga.c
+index 8c6d5f92..556543fc 100644
+--- a/hw/display/vga.c
++++ b/hw/display/vga.c
+@@ -40,6 +40,11 @@
+ #include "migration/vmstate.h"
+ #include "trace.h"
+ 
++#ifdef CONFIG_HVDBT_EL1
++/* Provided by libEngine_el1.a in qemu-system-x86_64; weak so tools/other targets link cleanly. */
++__attribute__((weak)) extern void *engine_el1_alloc_vram(uint64_t size);
++#endif
++
+ //#define DEBUG_VGA_MEM
+ //#define DEBUG_VGA_REG
+ 
+@@ -695,10 +700,12 @@ uint32_t vbe_ioport_read_data(void *opaque, uint32_t addr)
+             switch(s->vbe_index) {
+                 /* XXX: do not hardcode ? */
+             case VBE_DISPI_INDEX_XRES:
+-                val = VBE_DISPI_MAX_XRES;
++                val = (s->vbe_max_xres && s->vbe_max_xres < VBE_DISPI_MAX_XRES)
++                    ? s->vbe_max_xres : VBE_DISPI_MAX_XRES;
+                 break;
+             case VBE_DISPI_INDEX_YRES:
+-                val = VBE_DISPI_MAX_YRES;
++                val = (s->vbe_max_yres && s->vbe_max_yres < VBE_DISPI_MAX_YRES)
++                    ? s->vbe_max_yres : VBE_DISPI_MAX_YRES;
+                 break;
+             case VBE_DISPI_INDEX_BPP:
+                 val = VBE_DISPI_MAX_BPP;
+@@ -2262,11 +2269,26 @@ bool vga_common_init(VGACommonState *s, Object *obj, Error **errp)
+         return false;
+     }
+ 
+-    memory_region_init_ram_flags_nomigrate(&s->vram, obj, "vga.vram",
+-                                           s->vram_size, 0, &local_err);
+-    if (local_err) {
+-        error_propagate(errp, local_err);
+-        return false;
++#ifdef CONFIG_HVDBT_EL1
++    void *el1_vram = NULL;
++    if (engine_el1_alloc_vram) {
++        const char *hvdbt_env = getenv("LC_HVDBT");
++        if (hvdbt_env && strcmp(hvdbt_env, "1") == 0) {
++            el1_vram = engine_el1_alloc_vram(s->vram_size);
++        }
++    }
++    if (el1_vram) {
++        memory_region_init_ram_ptr(&s->vram, obj, "vga.vram",
++                                   s->vram_size, el1_vram);
++    } else
++#endif
++    {
++        memory_region_init_ram_flags_nomigrate(&s->vram, obj, "vga.vram",
++                                               s->vram_size, 0, &local_err);
++        if (local_err) {
++            error_propagate(errp, local_err);
++            return false;
++        }
+     }
+     vmstate_register_ram(&s->vram, s->global_vmstate ? NULL : DEVICE(obj));
+     xen_register_framebuffer(&s->vram);
+diff --git a/hw/display/vga_int.h b/hw/display/vga_int.h
+index 9d3450d3..2e2729dc 100644
+--- a/hw/display/vga_int.h
++++ b/hw/display/vga_int.h
+@@ -112,6 +112,8 @@ typedef struct VGACommonState {
+     uint32_t vbe_start_addr;
+     uint32_t vbe_line_offset;
+     uint32_t vbe_bank_mask;
++    uint32_t vbe_max_xres;
++    uint32_t vbe_max_yres;
+     /* display refresh support */
+     QemuConsole *con;
+     uint32_t font_offsets[2];
+diff --git a/hw/i386/meson.build b/hw/i386/meson.build
+index 23f95865..50ad7c7c 100644
+--- a/hw/i386/meson.build
++++ b/hw/i386/meson.build
+@@ -38,6 +38,7 @@ i386_ss.add(when: 'CONFIG_PC', if_true: files(
+   'x86-common.c',
+   'pc.c',
+   'pc_sysfw.c',
++  'nullisa-fwswitch.c',
+   'acpi-build.c',
+   'port92.c'))
+ i386_ss.add(when: 'CONFIG_X86_FW_OVMF', if_true: files('pc_sysfw_ovmf.c'),
+diff --git a/hw/i386/pc_sysfw.c b/hw/i386/pc_sysfw.c
+index 6ff0b9ba..923557e3 100644
+--- a/hw/i386/pc_sysfw.c
++++ b/hw/i386/pc_sysfw.c
+@@ -32,6 +32,7 @@
+ #include "hw/core/sysbus.h"
+ #include "hw/i386/x86.h"
+ #include "hw/i386/pc.h"
++#include "hw/i386/nullisa-fwswitch.h"
+ #include "hw/core/loader.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/block/flash.h"
+@@ -259,6 +260,7 @@ void pc_system_firmware_init(PCMachineState *pcms,
+         }
+ 
+         pc_system_flash_map(pcms, rom_memory);
++        nullisa_fwswitch_attach_firmware(pcms, rom_memory);
+     }
+ 
+     pc_system_flash_cleanup_unused(pcms);
+diff --git a/hw/ide/meson.build b/hw/ide/meson.build
+index be82ee89..596c2315 100644
+--- a/hw/ide/meson.build
++++ b/hw/ide/meson.build
+@@ -1,5 +1,6 @@
+ system_ss.add(when: 'CONFIG_AHCI', if_true: files('ahci.c'))
+ system_ss.add(when: 'CONFIG_AHCI_ICH9', if_true: files('ich.c'))
++system_ss.add(when: 'CONFIG_PCI', if_true: files('nullisa-ahci-pt.c'))
+ system_ss.add(when: 'CONFIG_AHCI_SYSBUS', if_true: files('ahci-sysbus.c'))
+ system_ss.add(when: 'CONFIG_ALLWINNER_A10', if_true: files('ahci-allwinner.c'))
+ system_ss.add(when: 'CONFIG_IDE_BUS', if_true: files('ide-bus.c'))
+diff --git a/hw/net/meson.build b/hw/net/meson.build
+index 63b0e962..cbcc82db 100644
+--- a/hw/net/meson.build
++++ b/hw/net/meson.build
+@@ -16,6 +16,7 @@ system_ss.add(when: 'CONFIG_RTL8139_PCI', if_true: files('rtl8139.c'))
+ system_ss.add(when: 'CONFIG_TULIP', if_true: files('tulip.c'))
+ system_ss.add(when: 'CONFIG_VMXNET3_PCI', if_true: files('net_tx_pkt.c', 'net_rx_pkt.c'))
+ system_ss.add(when: 'CONFIG_VMXNET3_PCI', if_true: files('vmxnet3.c'))
++system_ss.add(when: 'CONFIG_PCI', if_true: files('nullisa-vmxnet3-pt.c', 'nullisa-e1000-pt.c'))
+ 
+ system_ss.add(when: 'CONFIG_SMC91C111', if_true: files('smc91c111.c'))
+ system_ss.add(when: 'CONFIG_LAN9118', if_true: files('lan9118.c'))
+diff --git a/hw/nvme/meson.build b/hw/nvme/meson.build
+index 7d5caa53..0e11825c 100644
+--- a/hw/nvme/meson.build
++++ b/hw/nvme/meson.build
+@@ -1 +1,2 @@
+-system_ss.add(when: 'CONFIG_NVME_PCI', if_true: files('ctrl.c', 'dif.c', 'ns.c', 'subsys.c', 'nguid.c'))
+\ No newline at end of file
++system_ss.add(when: 'CONFIG_NVME_PCI', if_true: files('ctrl.c', 'dif.c', 'ns.c', 'subsys.c', 'nguid.c'))
++system_ss.add(when: 'CONFIG_PCI', if_true: files('nullisa-nvme-pt.c'))
+diff --git a/hw/nvram/fw_cfg.c b/hw/nvram/fw_cfg.c
+index b057d870..ef36a4ef 100644
+--- a/hw/nvram/fw_cfg.c
++++ b/hw/nvram/fw_cfg.c
+@@ -965,6 +965,8 @@ bool fw_cfg_add_file_from_generator(FWCfgState *s,
+     return true;
+ }
+ 
++extern char *nullisa_fwswitch_get_bootorder(size_t *len_out) __attribute__((weak));
++
+ static void fw_cfg_machine_reset(void *opaque)
+ {
+     FWCfgState *s = opaque;
+@@ -972,7 +974,10 @@ static void fw_cfg_machine_reset(void *opaque)
+     size_t len;
+     char *buf;
+ 
+-    buf = get_boot_devices_list(&len);
++    buf = nullisa_fwswitch_get_bootorder ? nullisa_fwswitch_get_bootorder(&len) : NULL;
++    if (!buf) {
++        buf = get_boot_devices_list(&len);
++    }
+     ptr = fw_cfg_modify_file(s, "bootorder", (uint8_t *)buf, len);
+     g_free(ptr);
+ 
+diff --git a/hw/usb/dev-hid.c b/hw/usb/dev-hid.c
+index 2c1e25fb..f11f3677 100644
+--- a/hw/usb/dev-hid.c
++++ b/hw/usb/dev-hid.c
+@@ -591,6 +591,10 @@ static void usb_hid_handle_control(USBDevice *dev, USBPacket *p,
+ 
+     ret = usb_desc_handle_control(dev, p, request, value, index, length, data);
+     if (ret >= 0) {
++        if (request == (DeviceOutRequest | USB_REQ_SET_CONFIGURATION) && value != 0 &&
++            (hs->kind == HID_MOUSE || hs->kind == HID_TABLET)) {
++            hid_pointer_activate(hs);
++        }
+         return;
+     }
+ 
+diff --git a/hw/usb/meson.build b/hw/usb/meson.build
+index 429dcd6a..fd3eaefb 100644
+--- a/hw/usb/meson.build
++++ b/hw/usb/meson.build
+@@ -22,6 +22,7 @@ system_ss.add(when: 'CONFIG_USB_EHCI_PCI', if_true: files('hcd-ehci-pci.c'))
+ system_ss.add(when: 'CONFIG_USB_EHCI_SYSBUS', if_true: files('hcd-ehci-sysbus.c'))
+ system_ss.add(when: 'CONFIG_USB_XHCI', if_true: files('hcd-xhci.c'))
+ system_ss.add(when: 'CONFIG_USB_XHCI_PCI', if_true: files('hcd-xhci-pci.c'))
++system_ss.add(when: 'CONFIG_PCI', if_true: files('nullisa-xhci-pt.c'))
+ system_ss.add(when: 'CONFIG_USB_XHCI_SYSBUS', if_true: files('hcd-xhci-sysbus.c'))
+ system_ss.add(when: 'CONFIG_USB_XHCI_NEC', if_true: files('hcd-xhci-nec.c'))
+ system_ss.add(when: 'CONFIG_USB_DWC2', if_true: files('hcd-dwc2.c'))
+diff --git a/meson.build b/meson.build
+index da4a17f5..8bc6a4c3 100644
+--- a/meson.build
++++ b/meson.build
+@@ -834,24 +834,44 @@ iokit = []
+ pvg = not_found
+ emulator_link_args = []
+ hvdbt = not_found
++hvdbt_el1 = false
+ hvdbt_link_depends = []
+ if get_option('hvdbt_engine') != ''
+-  if host_arch != 'aarch64' or host_os != 'darwin'
+-    error('hvdbt_engine requires an Apple silicon target slice')
+-  endif
+-  hvdbt_library = get_option('hvdbt_engine') / '.build/release/libEngine.a'
+-  # Clang links the Swift static engine, so supply the selected Xcode's
+-  # back-deployment archives that swiftc would normally add for macOS 11.
+-  hvdbt_swiftc = run_command('xcrun', '--find', 'swiftc', check: true).stdout().strip()
+-  hvdbt_swift_libs = fs.parent(hvdbt_swiftc) / '../lib/swift/macosx'
+-  hvdbt = declare_dependency(
+-    compile_args: ['-I' + get_option('hvdbt_engine') / 'Sources/CEngine/include'],
+-    link_args: [hvdbt_library, '-lc++',
+-                '-L' + hvdbt_swift_libs, '-L/usr/lib/swift',
+-                '-lswiftCompatibility56', '-lswiftCompatibilityConcurrency',
+-                '-Wl,-rpath,/usr/lib/swift',
+-                '-framework', 'Foundation', '-framework', 'Hypervisor'])
+-  hvdbt_link_depends = files(hvdbt_library)
++  hvdbt_dir = get_option('hvdbt_engine')
++  if host_arch == 'aarch64' and host_os == 'darwin'
++    hvdbt_library = hvdbt_dir / '.build/release/libEngine.a'
++    # Clang links the Swift static engine, so supply the selected Xcode's
++    # back-deployment archives that swiftc would normally add for macOS 11.
++    hvdbt_swiftc = run_command('xcrun', '--find', 'swiftc', check: true).stdout().strip()
++    hvdbt_swift_libs = fs.parent(hvdbt_swiftc) / '../lib/swift/macosx'
++    hvdbt = declare_dependency(
++      compile_args: ['-I' + hvdbt_dir / 'Sources/CEngine/include'],
++      link_args: [hvdbt_library, '-lc++',
++                  '-L' + hvdbt_swift_libs, '-L/usr/lib/swift',
++                  '-lswiftCompatibility56', '-lswiftCompatibilityConcurrency',
++                  '-Wl,-rpath,/usr/lib/swift',
++                  '-framework', 'Foundation', '-framework', 'Hypervisor'])
++    hvdbt_link_depends = files(hvdbt_library)
++  elif host_arch == 'aarch64' and host_os == 'linux'
++    if fs.exists(hvdbt_dir / 'build/el1_engine/libEngine_el1.a')
++      hvdbt_library = hvdbt_dir / 'build/el1_engine/libEngine_el1.a'
++      hvdbt_inc = hvdbt_dir / 'vendor_hh/CEngine/include'
++      hvdbt_el1_inc = hvdbt_dir / 'el1_engine'
++    elif fs.exists(hvdbt_dir / 'libEngine_el1.a')
++      hvdbt_library = hvdbt_dir / 'libEngine_el1.a'
++      hvdbt_inc = hvdbt_dir / 'include'
++      hvdbt_el1_inc = hvdbt_dir
++    else
++      error('hvdbt_engine on Linux aarch64 requires libEngine_el1.a under ' + hvdbt_dir)
++    endif
++    hvdbt_el1 = true
++    hvdbt = declare_dependency(
++      compile_args: ['-I' + hvdbt_inc, '-I' + hvdbt_el1_inc, '-DHVDBT_LINUX_EL1=1'],
++      link_args: [hvdbt_library, '-lpthread', '-ldl', '-lm'])
++    hvdbt_link_depends = files(hvdbt_library)
++  else
++    error('hvdbt_engine requires aarch64 darwin or aarch64 linux')
++  endif
+ endif
+ midl = not_found
+ widl = not_found
+@@ -2312,6 +2332,7 @@ endif
+ #################
+ 
+ config_host_data = configuration_data()
++config_host_data.set('CONFIG_HVDBT_EL1', hvdbt_el1)
+ 
+ config_host_data.set('CONFIG_HMP', have_hmp)
+ config_host_data.set('CONFIG_HAVE_RUST', have_rust)
+diff --git a/target/i386/cpu.c b/target/i386/cpu.c
+index 697c7484..e917f632 100644
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -8721,7 +8721,12 @@ static void tcg_hyperv_cpuid(X86CPU *cpu, CPUX86State *env, uint32_t index,
+                     HV_DEPRECATING_AEOI_RECOMMENDED;
+         }
+         if (hyperv_feat_enabled(cpu, HYPERV_FEAT_TLBFLUSH)) {
+-            *eax |= HV_REMOTE_TLB_FLUSH_RECOMMENDED |
++            *eax |= (1u << 1) | /* HV_LOCAL_TLB_FLUSH_RECOMMENDED */
++                    HV_REMOTE_TLB_FLUSH_RECOMMENDED |
++                    HV_EX_PROCESSOR_MASKS_RECOMMENDED;
++        }
++        if (hyperv_feat_enabled(cpu, HYPERV_FEAT_IPI)) {
++            *eax |= HV_CLUSTER_IPI_RECOMMENDED |
+                     HV_EX_PROCESSOR_MASKS_RECOMMENDED;
+         }
+         *ebx = cpu->hyperv_spinlock_attempts;
+diff --git a/target/i386/host_freq.c b/target/i386/host_freq.c
+index 10c209da..791263f0 100644
+--- a/target/i386/host_freq.c
++++ b/target/i386/host_freq.c
+@@ -959,16 +959,16 @@ static uint64_t stub_cycles(void)
+ }
+ 
+ void x86_host_freq_init(void) { }
+-uint32_t x86_host_freq_max_mhz(void) { return 0; }
+-uint32_t x86_host_freq_min_mhz(void) { return 0; }
+-uint32_t x86_host_freq_live_mhz(int vcpu_index) { (void)vcpu_index; return 0; }
++uint32_t x86_host_freq_max_mhz(void) { return 1000u; }
++uint32_t x86_host_freq_min_mhz(void) { return 1000u; }
++uint32_t x86_host_freq_live_mhz(int vcpu_index) { (void)vcpu_index; return 1000u; }
+ void x86_host_freq_get_cpuid16(uint32_t *base_mhz, uint32_t *max_mhz)
+ {
+     if (base_mhz) {
+-        *base_mhz = 0;
++        *base_mhz = 1000u;
+     }
+     if (max_mhz) {
+-        *max_mhz = 0;
++        *max_mhz = 1000u;
+     }
+ }
+ 
+diff --git a/target/i386/tcg/system/hvdbt.c b/target/i386/tcg/system/hvdbt.c
+index 157ce5c0..eea8af17 100644
+--- a/target/i386/tcg/system/hvdbt.c
++++ b/target/i386/tcg/system/hvdbt.c
+@@ -156,6 +156,10 @@ typedef struct {
+     /* Per-vCPU lockless HC_HLT wait state (ZERO BQL; strict leaf lock). */
+     QemuMutex hlt_lock;
+     QemuCond hlt_cond;
++#ifndef __APPLE__
++    pthread_mutex_t hlt_pmutex;
++    pthread_cond_t hlt_pcond;
++#endif
+     bool hlt_init;
+     bool hlt_sleeping;
+     bool hlt_woken;
+@@ -336,15 +340,30 @@ static void hvdbt_hpet_invalidate(void)
+     __atomic_clear(&hv.hpet_cal_lock, __ATOMIC_RELEASE);
+ }
+ 
+-static void hvdbt_hpet_maybe_calibrate(void)
++static inline uint64_t hvdbt_raw_cntvct_ns(void)
+ {
+ #ifdef __APPLE__
++    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++#elif defined(__aarch64__)
++    uint64_t cnt;
++    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cnt));
++    return (cnt * 125ULL) / 3ULL;
++#else
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
++#endif
++}
++
++static void hvdbt_hpet_maybe_calibrate(void)
++{
++#if defined(__APPLE__) || defined(__aarch64__)
+     if (!__atomic_load_n(&hv.hpet_seq, __ATOMIC_ACQUIRE) || !runstate_is_running()) {
+         return;
+     }
+     while (__atomic_test_and_set(&hv.hpet_cal_lock, __ATOMIC_ACQUIRE)) {
+     }
+-    uint64_t now_check = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    uint64_t now_check = hvdbt_raw_cntvct_ns();
+     if (__atomic_load_n(hv.hpet_enabled, __ATOMIC_RELAXED) && now_check < *hv.hpet_expire_ns) {
+         __atomic_clear(&hv.hpet_cal_lock, __ATOMIC_RELEASE);
+         return;
+@@ -353,9 +372,9 @@ static void hvdbt_hpet_maybe_calibrate(void)
+     address_space_read(&address_space_memory, 0xfed00000ULL, MEMTXATTRS_UNSPECIFIED, &cap, 8);
+     address_space_read(&address_space_memory, 0xfed00010ULL, MEMTXATTRS_UNSPECIFIED, &cfg, 8);
+     if ((cap >> 32) == 10000000ULL && (cfg & 1ULL) && runstate_is_running()) {
+-        uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        uint64_t t1 = hvdbt_raw_cntvct_ns();
+         address_space_read(&address_space_memory, 0xfed000f0ULL, MEMTXATTRS_UNSPECIFIED, &tick, 8);
+-        uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        uint64_t t2 = hvdbt_raw_cntvct_ns();
+         uint64_t t_mid = t1 + ((t2 - t1) >> 1);
+         int64_t new_off = (int64_t)(tick * 10ULL) - (int64_t)t_mid;
+         uint64_t floor_tick = tick;
+@@ -418,23 +437,23 @@ static bool hvdbt_port_is_acpi_tmr(uint16_t port)
+ 
+ static void hvdbt_pmtmr_maybe_calibrate(uint16_t port)
+ {
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__aarch64__)
+     if (!__atomic_load_n(&hv.pmtmr_seq, __ATOMIC_ACQUIRE) || !runstate_is_running() ||
+         getenv("LC_HVDBT_NO_FAST_PMTMR")) {
+         return;
+     }
+     while (__atomic_test_and_set(&hv.pmtmr_cal_lock, __ATOMIC_ACQUIRE)) {
+     }
+-    uint64_t now_check = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    uint64_t now_check = hvdbt_raw_cntvct_ns();
+     if (__atomic_load_n(hv.pmtmr_port, __ATOMIC_RELAXED) == (uint32_t)port &&
+         now_check < *hv.pmtmr_expire_ns) {
+         __atomic_clear(&hv.pmtmr_cal_lock, __ATOMIC_RELEASE);
+         return;
+     }
+     if (runstate_is_running() && hvdbt_port_is_acpi_tmr(port)) {
+-        uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        uint64_t t1 = hvdbt_raw_cntvct_ns();
+         int64_t vns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+-        uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        uint64_t t2 = hvdbt_raw_cntvct_ns();
+         uint64_t t_mid = t1 + ((t2 - t1) >> 1);
+         int64_t new_off = vns - (int64_t)t_mid;
+         uint64_t floor_tick = vns > 0 ? muldiv64((uint64_t)vns, HVDBT_PM_TIMER_FREQ, NANOSECONDS_PER_SECOND) : 0ULL;
+@@ -634,7 +653,7 @@ static uint64_t hvdbt_mmio_read(void *opaque, uint64_t gpa, unsigned size)
+     /* HPET main counter is lockless_io (seqlock in hw/timer/hpet.c): skip BQL and calibrate EL1 fast read. */
+     if (((gpa == 0xfed000f0ULL && (size == 4 || size == 8)) || (gpa == 0xfed000f4ULL && size == 4))) {
+         hvdbt_hpet_maybe_calibrate();
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__aarch64__)
+         if (__atomic_load_n(&hv.hpet_seq, __ATOMIC_ACQUIRE) &&
+             __atomic_load_n(hv.hpet_enabled, __ATOMIC_RELAXED)) {
+             uint64_t tick64 = 0;
+@@ -697,7 +716,7 @@ static uint32_t hvdbt_port_read(void *opaque, uint16_t port, unsigned size)
+         hvdbt_port_is_acpi_tmr(port)) {
+         hvdbt_pmtmr_maybe_calibrate(port);
+         address_space_read(&address_space_io, port, MEMTXATTRS_UNSPECIFIED, &v, 4);
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__aarch64__)
+         if (__atomic_load_n(&hv.pmtmr_seq, __ATOMIC_ACQUIRE) &&
+             __atomic_load_n(hv.pmtmr_port, __ATOMIC_RELAXED) == (uint32_t)port) {
+             uint64_t floor_tick = __atomic_load_n(hv.pmtmr_floor_tick, __ATOMIC_ACQUIRE);
+@@ -798,11 +817,35 @@ static void hvdbt_port_write(void *opaque, uint16_t port, unsigned size, uint32_
+     hvdbt_qos_sample_throttled(HV(cs));
+ }
+ 
++#ifdef CONFIG_HVDBT_EL1
++/* Synthetic ARM64 DBT CPU has no x86 Spectre/Meltdown/BHI/ITS/MDS/TAA/RFDS microarch bugs.
++ * Advertising full hardware mitigation bits eliminates Linux 6.x per-syscall SW BHB clear loops
++ * and ITS return thunks (matching NuLLiSA Wave 2/3). */
++#define HVDBT_EL1_ARCH_CAPS ( \
++    (1ULL << 0)  | /* RDCL_NO */ \
++    (1ULL << 1)  | /* IBRS_ALL */ \
++    (1ULL << 3)  | /* SKIP_L1DFL_VMENTRY */ \
++    (1ULL << 4)  | /* SSB_NO */ \
++    (1ULL << 5)  | /* MDS_NO */ \
++    (1ULL << 6)  | /* IF_PSCHANGE_MC_NO */ \
++    (1ULL << 8)  | /* TAA_NO */ \
++    (1ULL << 20) | /* BHI_NO */ \
++    (1ULL << 24) | /* PBRSB_NO */ \
++    (1ULL << 27) | /* RFDS_NO */ \
++    (1ULL << 62)   /* ITS_NO */ \
++)
++#endif
++
+ static bool hvdbt_read_msr(void *opaque, uint32_t msr, uint64_t *value)
+ {
+     CPUState *cs = opaque;
+     CPUX86State *env = cpu_env(cs);
+     switch (msr) {
++#ifdef CONFIG_HVDBT_EL1
++    case MSR_IA32_ARCH_CAPABILITIES:
++        *value = env->features[FEAT_ARCH_CAPABILITIES] | HVDBT_EL1_ARCH_CAPS;
++        return true;
++#endif
+     case MSR_IA32_MPERF:
+         *value = x86_host_freq_read_mperf(cs->cpu_index);
+         return true;
+@@ -888,6 +931,12 @@ static inline uint64_t hvdbt_thread_cpu_ns(void)
+ {
+ #ifdef __APPLE__
+     return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++#elif defined(CLOCK_THREAD_CPUTIME_ID)
++    struct timespec ts;
++    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
++        return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
++    }
++    return hvdbt_monotonic_ns();
+ #else
+     return hvdbt_monotonic_ns();
+ #endif
+@@ -918,6 +967,7 @@ static void hvdbt_qos_update_compute_state(HvCpu *cpu, bool busy, uint64_t wall_
+     }
+ }
+ 
++#ifdef __APPLE__
+ static inline void hvdbt_qos_maybe_release_compute(uint64_t wall_now)
+ {
+     if (!__atomic_load_n(&hv.qos_compute_active, __ATOMIC_RELAXED)) {
+@@ -950,6 +1000,7 @@ static inline void hvdbt_qos_maybe_release_compute(uint64_t wall_now)
+         }
+     }
+ }
++#endif
+ 
+ /* QoS tiers (NEVER QOS_CLASS_BACKGROUND to avoid Darwin BG throttling):
+  *   tier 1: QOS_CLASS_UTILITY          (0x11, E-core placement for eco / adaptive <=12% duty)
+@@ -1025,6 +1076,13 @@ static void hvdbt_set_qos(CPUState *cs)
+  * CPU density so sparse idle timer ticks cannot accumulate into false promotions. */
+ static void hvdbt_qos_sample(HvCpu *cpu, bool from_hlt_enter, bool from_hlt_exit)
+ {
++#ifndef __APPLE__
++    /* macOS App Nap / thread QoS governor is a no-op on Linux EL1 unikernel. */
++    (void)cpu;
++    (void)from_hlt_enter;
++    (void)from_hlt_exit;
++    return;
++#else
+     int policy = hvdbt_qos_policy();
+     (void)from_hlt_exit;
+     uint64_t wall_now = hvdbt_monotonic_ns();
+@@ -1123,14 +1181,19 @@ static void hvdbt_qos_sample(HvCpu *cpu, bool from_hlt_enter, bool from_hlt_exit
+         }
+     }
+     hvdbt_qos_maybe_release_compute(wall_now);
++#endif
+ }
+ 
+ static inline void hvdbt_qos_sample_throttled(HvCpu *cpu)
+ {
++#ifdef __APPLE__
+     uint64_t wall_now = hvdbt_monotonic_ns();
+     if (wall_now > cpu->qos_last_wall_ns && (wall_now - cpu->qos_last_wall_ns) >= 500000ULL) {
+         hvdbt_qos_sample(cpu, false, false);
+     }
++#else
++    (void)cpu;
++#endif
+ }
+ 
+ static void hvdbt_fill_cpuid16(uint32_t out[4])
+@@ -1187,8 +1250,38 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t
+             out[0] = HVDBT_ALDER_VERSION;
+         } else if (leaf == 6 && !custom_tsc && x86_host_freq_max_mhz() > 0) {
+             out[2] |= CPUID_6_ECX_APERF_MPERF;
++#ifdef CONFIG_HVDBT_EL1
++        } else if (leaf == 4) {
++            /* Match Apple Silicon M-series cache geometry (64 KiB L1d/L1i, 1 MiB L2, 16 MiB shared L3). */
++            uint32_t ncpus = current_machine ? current_machine->smp.cpus : 1u;
++            uint32_t c_m1 = ncpus > 0 ? (ncpus - 1u) : 0u;
++            if (subleaf == 0) {
++                out[0] = 0x00000121u | (c_m1 << 26); out[1] = 0x01C0003Fu; out[2] = 127u;   out[3] = 0u;
++            } else if (subleaf == 1) {
++                out[0] = 0x00000122u | (c_m1 << 26); out[1] = 0x01C0003Fu; out[2] = 127u;   out[3] = 0u;
++            } else if (subleaf == 2) {
++                out[0] = 0x00000143u | (c_m1 << 26); out[1] = 0x01C0003Fu; out[2] = 2047u;  out[3] = 0u;
++            } else if (subleaf == 3) {
++                out[0] = 0x00000163u | (c_m1 << 14) | (c_m1 << 26); out[1] = 0x03C0003Fu; out[2] = 16383u; out[3] = 2u;
++            } else {
++                out[0] = out[1] = out[2] = out[3] = 0u;
++            }
++        } else if (leaf == 7 && subleaf == 0) {
++            if (out[0] < 2u) {
++                out[0] = 2u;
++            }
++            out[2] |= (1u << 10);  /* VPCLMULQDQ: natively translated by CEngine */
++            out[3] &= ~(1u << 15); /* Symmetric multi-core: never advertise Hybrid */
++            out[3] &= ~((1u << 26) | (1u << 27) | (1u << 31)); /* Do not advertise IBRS/IBPB, STIBP, SSBD writes */
++            out[3] |= (1u << 29);  /* IA32_ARCH_CAPABILITIES */
++        } else if (leaf == 7 && subleaf == 2) {
++            out[3] |= (1u << 4);   /* BHI_NO: skip Linux 6.x SW BHB clear loop on syscall */
++        } else if (leaf == 0x80000008u) {
++            out[1] &= ~((1u << 12) | (1u << 14) | (1u << 15) | (1u << 24)); /* Suppress AMD IBPB/IBRS/STIBP/SSBD */
++#else
+         } else if (leaf == 7 && subleaf == 0) {
+             out[3] &= ~(1u << 15); /* Symmetric multi-core: never advertise Hybrid */
++#endif
+         } else if (leaf == 0x15 &&
+                    (env->cpuid_level < 0x15 || out[0] == 0 || out[1] == 0)) {
+             x86_host_freq_get_cpuid15(env->user_tsc_khz,
+@@ -1285,6 +1378,14 @@ static void hvdbt_hlt_init_cpu(HvCpu *cpu)
+     if (!qatomic_load_acquire(&cpu->hlt_init)) {
+         qemu_mutex_init(&cpu->hlt_lock);
+         qemu_cond_init(&cpu->hlt_cond);
++#ifndef __APPLE__
++        pthread_mutex_init(&cpu->hlt_pmutex, NULL);
++        pthread_condattr_t attr;
++        pthread_condattr_init(&attr);
++        pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
++        pthread_cond_init(&cpu->hlt_pcond, &attr);
++        pthread_condattr_destroy(&attr);
++#endif
+         cpu->hlt_sleeping = false;
+         cpu->hlt_woken = false;
+         qatomic_store_release(&cpu->hlt_init, true);
+@@ -1323,6 +1424,7 @@ static bool hvdbt_try_wake_hlt(HvCpu *cpu)
+         return false;
+     }
+     bool was_sleeping = false;
++#ifdef __APPLE__
+     qemu_mutex_lock(&cpu->hlt_lock);
+     cpu->hlt_woken = true;
+     if (cpu->hlt_sleeping) {
+@@ -1330,6 +1432,15 @@ static bool hvdbt_try_wake_hlt(HvCpu *cpu)
+         was_sleeping = true;
+     }
+     qemu_mutex_unlock(&cpu->hlt_lock);
++#else
++    pthread_mutex_lock(&cpu->hlt_pmutex);
++    cpu->hlt_woken = true;
++    if (cpu->hlt_sleeping) {
++        pthread_cond_signal(&cpu->hlt_pcond);
++        was_sleeping = true;
++    }
++    pthread_mutex_unlock(&cpu->hlt_pmutex);
++#endif
+     return was_sleeping;
+ }
+ 
+@@ -1361,7 +1472,11 @@ static bool hvdbt_wait(void *opaque, uint64_t deadline_ns)
+ 
+     cpu_exec_end(cs);
+ 
++#ifndef __APPLE__
++    pthread_mutex_lock(&cpu->hlt_pmutex);
++#else
+     qemu_mutex_lock(&cpu->hlt_lock);
++#endif
+     if (cpu->fast_in_engine) {
+         __atomic_store_n(cpu->fast_in_engine, 2u, __ATOMIC_SEQ_CST);
+     }
+@@ -1376,8 +1491,8 @@ static bool hvdbt_wait(void *opaque, uint64_t deadline_ns)
+     if (!should_wake) {
+         if (deadline_ns != 0) {
+             if (deadline_ns > 1000ULL) {
+-#ifdef __APPLE__
+                 uint64_t clamped_ns = MIN(deadline_ns, 3600ULL * 1000000000ULL);
++#ifdef __APPLE__
+                 struct timespec rel_ts = {
+                     .tv_sec = (time_t)(clamped_ns / 1000000000ULL),
+                     .tv_nsec = (long)(clamped_ns % 1000000000ULL),
+@@ -1385,13 +1500,22 @@ static bool hvdbt_wait(void *opaque, uint64_t deadline_ns)
+                 pthread_cond_timedwait_relative_np(&cpu->hlt_cond.cond,
+                                                    &cpu->hlt_lock.lock, &rel_ts);
+ #else
+-                int ms = (int)MIN(MAX((deadline_ns + 999999ULL) / 1000000ULL, 1ULL),
+-                                  (uint64_t)INT_MAX);
+-                qemu_cond_timedwait(&cpu->hlt_cond, &cpu->hlt_lock, ms);
++                struct timespec now_ts;
++                clock_gettime(CLOCK_MONOTONIC, &now_ts);
++                uint64_t target_ns = (uint64_t)now_ts.tv_sec * 1000000000ULL +
++                                     (uint64_t)now_ts.tv_nsec + clamped_ns;
++                struct timespec abs_ts;
++                abs_ts.tv_sec = (time_t)(target_ns / 1000000000ULL);
++                abs_ts.tv_nsec = (long)(target_ns % 1000000000ULL);
++                pthread_cond_timedwait(&cpu->hlt_pcond, &cpu->hlt_pmutex, &abs_ts);
+ #endif
+             }
+         } else {
++#ifdef __APPLE__
+             qemu_cond_wait(&cpu->hlt_cond, &cpu->hlt_lock);
++#else
++            pthread_cond_wait(&cpu->hlt_pcond, &cpu->hlt_pmutex);
++#endif
+         }
+     }
+ 
+@@ -1400,7 +1524,11 @@ static bool hvdbt_wait(void *opaque, uint64_t deadline_ns)
+         __atomic_store_n(cpu->fast_in_engine, 1u, __ATOMIC_SEQ_CST);
+     }
+     cpu->hlt_woken = false;
++#ifdef __APPLE__
+     qemu_mutex_unlock(&cpu->hlt_lock);
++#else
++    pthread_mutex_unlock(&cpu->hlt_pmutex);
++#endif
+ 
+     cpu_exec_start(cs);
+ 
+@@ -1415,6 +1543,11 @@ static bool hvdbt_wait(void *opaque, uint64_t deadline_ns)
+     return true;
+ }
+ 
++extern void nullisa_svga3_pt_sync_irq(void) __attribute__((weak));
++extern void nullisa_hda_pt_sync_irq(void) __attribute__((weak));
++extern void nullisa_ahci_pt_sync_irq(void) __attribute__((weak));
++extern void nullisa_e1000_pt_sync_irq(void) __attribute__((weak));
++
+ static void hvdbt_apic_eoi(void *opaque, uint8_t vector)
+ {
+     CPUState *cs = opaque;
+@@ -1424,6 +1557,18 @@ static void hvdbt_apic_eoi(void *opaque, uint8_t vector)
+         return;
+     }
+     bql_lock();
++    if (nullisa_svga3_pt_sync_irq) {
++        nullisa_svga3_pt_sync_irq();
++    }
++    if (nullisa_hda_pt_sync_irq) {
++        nullisa_hda_pt_sync_irq();
++    }
++    if (nullisa_ahci_pt_sync_irq) {
++        nullisa_ahci_pt_sync_irq();
++    }
++    if (nullisa_e1000_pt_sync_irq) {
++        nullisa_e1000_pt_sync_irq();
++    }
+     hvdbt_sync_eoi_to_apic(cs);
+     uint32_t zero = 0;
+     address_space_write(&address_space_memory,
+@@ -1735,6 +1880,9 @@ static void hvdbt_put_state(CPUState *cs)
+                                  cpu_x86_get_msr_core_thread_count(X86_CPU(cs)));
+         uint64_t arch_cap = (env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_ARCH_CAPABILITIES)
+                             ? env->features[FEAT_ARCH_CAPABILITIES] : 0;
++#ifdef CONFIG_HVDBT_EL1
++        arch_cap |= HVDBT_EL1_ARCH_CAPS;
++#endif
+         engine_set_spec_msrs(HV(cs)->engine, arch_cap, env->spec_ctrl);
+     }
+ 
+@@ -2059,8 +2207,11 @@ static bool hvdbt_check_vga_bar(Int128 start, Int128 len, const MemoryRegion *mr
+ {
+     bool *found = opaque;
+     const char *name = memory_region_name(mr);
+-    if (name && (!strcmp(name, "vga.vram") || !strcmp(name, "vmvga.vram")) &&
+-        memory_region_is_ram(mr) && int128_get64(start) >= (1ULL << 20)) {
++    if (name &&
++        (((!strcmp(name, "vga.vram") || !strcmp(name, "vmvga.vram")) &&
++          memory_region_is_ram(mr)) ||
++         !strcmp(name, "svga3-pt-vram")) &&
++        int128_get64(start) >= (1ULL << 20)) {
+         *found = true;
+         return true;
+     }
+diff --git a/ui/console.c b/ui/console.c
+index 35cb463a..9eb055b8 100644
+--- a/ui/console.c
++++ b/ui/console.c
+@@ -44,6 +44,7 @@
+ #include "vgafont.h"
+ #include "ui/qemu-spice.h"
+ #include "ui/vim-display.h"
++#include "ui/linux-drm-display.h"
+ 
+ #include "console-priv.h"
+ 
+@@ -1523,6 +1524,8 @@ void qemu_display_init(DisplayState *ds, DisplayOptions *opts)
+     if (opts->type == DISPLAY_TYPE_NONE) {
+ #if defined(__APPLE__) && defined(CONFIG_PIXMAN)
+         vim_display_init();
++#elif defined(__linux__) && defined(CONFIG_PIXMAN)
++        linux_drm_display_init();
+ #endif
+         return;
+     }
+@@ -1539,6 +1542,9 @@ void qemu_display_cleanup(void)
+             dpys[i]->cleanup();
+         }
+     }
++#if defined(__linux__) && defined(CONFIG_PIXMAN)
++    linux_drm_display_cleanup();
++#endif
+ #ifdef CONFIG_VNC
+     vnc_cleanup();
+ #endif
+diff --git a/ui/meson.build b/ui/meson.build
+index 22db5e3a..3c2d1848 100644
+--- a/ui/meson.build
++++ b/ui/meson.build
+@@ -50,6 +50,8 @@ if pixman.found()
+   libui_sources += files('cp437.c', 'vt100.c')
+   if host_os == 'darwin'
+     libui_sources += files('vim-display.c')
++  elif host_os == 'linux'
++    libui_sources += files('linux-drm-display.c')
+   endif
+ endif
+ libui = static_library('qemuui', libui_sources + genh,

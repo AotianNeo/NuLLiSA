@@ -4,12 +4,14 @@ cache=/tmp/chimera_aot.bin
 dest=$esp/CHIMERA/AOTCACHE.BIN
 esp_find() {
     for d in /sys/block/sd*; do
-        [ "$(cat "$d/size" 2>/dev/null)" = 262144 ] || continue
+        sz="$(cat "$d/size" 2>/dev/null || echo 0)"
+        [ "$sz" -ge 131072 ] && [ "$sz" -le 2097152 ] 2>/dev/null || continue
         case "$(readlink -f "$d")" in */0000:00:11.0/*) ;; *) continue ;; esac
         dev=/dev/${d##*/}1
         [ -b "$dev" ] || continue
         mount -t vfat -o ro,nodev,nosuid,noexec "$dev" "$esp" || continue
         if [ -s "$esp/EFI/BOOT/BOOTAA64.EFI" ] && [ ! -d "$esp/EFI/Microsoft" ]; then
+            esp_sectors="$sz"
             return 0
         fi
         esp_drop
@@ -20,15 +22,34 @@ esp_drop() {
     umount "$esp" || { echo '[AOT] unmount failed, refusing handoff'; reboot -f; exit 1; }
 }
 aot_budget() {
-    mb=${CHIMERA_AOT_MAX_MB:-104}
+    if [ -n "${CHIMERA_AOT_MAX_MB:-}" ]; then
+        mb="$CHIMERA_AOT_MAX_MB"
+    else
+        # Auto-size AOT cache budget from appliance ESP size (up to 832 MiB on 1024 MiB ESP).
+        mb=104
+        for d in /sys/block/sd*; do
+            sz="$(cat "$d/size" 2>/dev/null || echo 0)"
+            if [ "$sz" -ge 524288 ] && [ "$sz" -le 2097152 ] 2>/dev/null; then
+                case "$(readlink -f "$d")" in
+                    */0000:00:11.0/*)
+                        esp_mb=$((sz / 2048))
+                        mb=$((esp_mb - 128))
+                        [ "$mb" -gt 832 ] && mb=832
+                        [ "$mb" -lt 104 ] && mb=104
+                        break
+                        ;;
+                esac
+            fi
+        done
+    fi
     case "$mb" in
-        [1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-6]) ;;
+        [1-9]|[1-9][0-9]|[1-7][0-9][0-9]|8[0-2][0-9]|83[0-2]) ;;
         *) mb=104 ;;
     esac
 }
 aot_stamp() {
-    # Fast-path: use build-baked stamp for /bin/chimeravm-vmm without fork+exec.
-    if [ "$1" = "/bin/chimeravm-vmm" ] && [ -r /etc/aot_stamp ]; then
+    # Fast-path: use build-baked stamp for /bin/qemu-system-x86_64 without fork+exec.
+    if [ "$1" = "/bin/qemu-system-x86_64" ] && [ -r /etc/aot_stamp ]; then
         IFS= read -r stamp < /etc/aot_stamp || stamp=
         case "$stamp" in
             0x????????????????)
@@ -49,8 +70,9 @@ aot_start() {
     aot_budget
     mkdir -p "$esp"
     mount -t tmpfs -o size=$((mb*2+16))m tmpfs /tmp || return 0
-    aot_stamp /bin/chimeravm-vmm || return 0
+    aot_stamp /bin/qemu-system-x86_64 || return 0
     export LC_HVDBT_AOT_CACHE="$cache" LC_HVDBT_AOT_MAX_MB="$mb"
+    export LC_HVDBT_AOT_USER_ONLY=1
     export LC_HVDBT_AOT_BUILD_STAMP="$stamp"
     export CHIMERA_AOT_STAGE_DONE="/tmp/.aot_stage_done"
     rm -f /tmp/.aot_stage_done /tmp/.aot_persist
@@ -60,7 +82,11 @@ aot_start() {
         if esp_find; then
             echo 1 > /tmp/.aot_persist
             if [ -s "$dest" ] && [ "$(stat -c%s "$dest")" -le $((mb*1048576)) ]; then
-                cp "$dest" "$cache" && echo "[AOT] staged $(stat -c%s "$cache") bytes from $dev"
+                t0_up="$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)"
+                dd if="$dest" of="$cache" bs=4M 2>/dev/null && {
+                    t1_up="$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)"
+                    echo "[AOT] staged $(stat -c%s "$cache") bytes from $dev (${t0_up}s->${t1_up}s)"
+                }
             fi
             esp_drop
         else

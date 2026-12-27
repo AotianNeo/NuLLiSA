@@ -1,9 +1,19 @@
+#ifndef BM_SVGA3_QEMU_EL1
 #include "bm_pci_msi.h"
+#include "bm_e1000.h"
+#include "bm_pci_pt.h"
+#else
+#define BM_E1000_BAR0_SIZE 0x20000U
+#define BM_E1000_BAR0_DEFAULT 0xfebc0000U
+#define BM_E1000_BAR1_DEFAULT 0xc000U
+extern void bm_pin_worker(unsigned core);
+static inline void bm_pci_pt_exclude_bdf(uint32_t dom, uint8_t bus, uint8_t dev, uint8_t fn) {
+    (void)dom; (void)bus; (void)dev; (void)fn;
+}
+#endif
 #include "../kmod/bm_ram_map.h"
 // Intel 82574L INTx passthrough. Only descriptors bounce, packet data stays in RAM.
 #include "bm_e1000_pt.h"
-#include "bm_e1000.h"
-#include "bm_pci_pt.h"
 #include "chimeravm_el1.h"
 #include <errno.h>
 #include <pthread.h>
@@ -51,6 +61,8 @@ typedef union {
 static pthread_mutex_t g_e1000_pt_mu = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool active, pending;
 static atomic_uint bar0, bar1, command;
+static uint64_t g_ram_bytes_cfg, g_ram_below_4g, g_ram_top_cfg;
+static bool g_ram_packed;
 static void (*notify)(void);
 static struct {
     volatile uint32_t *io;
@@ -86,7 +98,37 @@ static void ack(void) {
         }
     }
 }
-static bool span(uint64_t a, unsigned len) { return bm_span(a,len,n.size); }
+void bm_e1000_pt_set_ram_layout(uint64_t ram_bytes, uint64_t below_4g, bool packed_va) {
+    pthread_mutex_lock(&g_e1000_pt_mu);
+    g_ram_bytes_cfg = ram_bytes;
+    g_ram_below_4g = below_4g;
+    g_ram_packed = packed_va;
+    g_ram_top_cfg = (below_4g && ram_bytes > below_4g)
+        ? (BM_HIGH_RAM_BASE + (ram_bytes - below_4g))
+        : ram_bytes;
+    pthread_mutex_unlock(&g_e1000_pt_mu);
+}
+static inline uint64_t e1000_low_limit(void) {
+    if (!g_ram_packed) return bm_low(n.size);
+    return (g_ram_below_4g && g_ram_bytes_cfg > g_ram_below_4g) ? g_ram_below_4g : g_ram_bytes_cfg;
+}
+static inline uint64_t e1000_high_size(void) {
+    if (!g_ram_packed) return bm_high(n.size);
+    return (g_ram_top_cfg > BM_HIGH_RAM_BASE) ? (g_ram_top_cfg - BM_HIGH_RAM_BASE) : 0ULL;
+}
+static bool span(uint64_t a, unsigned len) {
+    if (!g_ram_packed) return bm_span(a, len, n.size) != 0;
+    return len != 0 && bm_gpa_range_contiguous_len(a, len, e1000_low_limit(), e1000_high_size()) == len;
+}
+static inline uint8_t *e1000_va(uint64_t gpa) {
+    if (!g_ram_packed) return n.ram + gpa;
+    uint64_t off = bm_gpa_to_ram_off(gpa, e1000_low_limit(), e1000_high_size());
+    return off == ~0ULL ? NULL : (n.ram + off);
+}
+static inline uint64_t e1000_dma(uint64_t gpa) {
+    if (!g_ram_packed) return device_dma(gpa, n.pa, n.size);
+    return bm_gpa_to_hpa(gpa, n.pa, e1000_low_limit(), e1000_high_size());
+}
 static unsigned regs(unsigned i) { return (i < 2 ? 0x3800 : 0x2800) + (i & 1) * 256; }
 static unsigned step(unsigned i) { return i >= 2 && ((n.rctl >> 10) & 3) == 1 ? 2 : 1; }
 static bool extended(void) { return (n.rfctl & EXSTEN) != 0; }
@@ -103,7 +145,10 @@ static bool prepare(unsigned i, unsigned idx) {
     Ring *r = &n.ring[i];
     unsigned bytes = step(i) * 16;
     Desc d = {0};
-    memcpy(&d, n.ram + r->base + idx * 16, bytes);
+    uint8_t *src_va = e1000_va(r->base + idx * 16);
+    if (!src_va)
+        return false;
+    memcpy(&d, src_va, bytes);
     if (i < 2) {
         unsigned cmd = d.w[2], type = (cmd >> 20) & 15;
         if ((cmd & DEXT) && type > 1)
@@ -111,7 +156,7 @@ static bool prepare(unsigned i, unsigned idx) {
         if (!(cmd & DEXT) || type == 1) {
             if (!span(d.a[0], cmd & ((cmd & DEXT) ? 0xfffff : 0xffff)))
                 return false;
-            d.a[0] = device_dma(d.a[0],n.pa,n.size);
+            d.a[0] = e1000_dma(d.a[0]);
         }
     } else {
         bool split = bytes == 32;
@@ -131,7 +176,7 @@ static bool prepare(unsigned i, unsigned idx) {
             }
             if (!span(d.a[j], len))
                 return false;
-            d.a[j] = device_dma(d.a[j],n.pa,n.size);
+            d.a[j] = e1000_dma(d.a[j]);
             if (j == 1 && (d.a[j] & 1))
                 return false;
         }
@@ -153,7 +198,8 @@ static void sync_ring(unsigned i) {
     bool sampled = false;
     while (r->sync != r->tail) {
         unsigned off = r->sync * 16;
-        uint8_t *src = n.arena + i * STRIDE + off, *dst = n.ram + r->base + off;
+        uint8_t *src = n.arena + i * STRIDE + off, *dst = e1000_va(r->base + off);
+        if (!dst) break;
         unsigned status = ext ? 8 : 12;
         bool dd = (*(volatile uint8_t *)(src + status) & 1) != 0;
         // TDH can advance ahead of RS writeback. RX metadata is valid only on DD.
@@ -263,7 +309,7 @@ static void ring_write(unsigned i, unsigned k, uint32_t v) {
         uint64_t a = r->wb & ~3ULL;
         wr(o + WB, 0);
         if (span(a, 4))
-            pair(o + WB, device_dma(a,n.pa,n.size) | (r->wb & 1));
+            pair(o + WB, e1000_dma(a) | (r->wb & 1));
         else {
             wr(o + WB + 4, 0);
             n.errors++;
@@ -360,7 +406,13 @@ static void write_reg(unsigned o, uint32_t v) {
 }
 
 bool bm_e1000_pt_active(void) { return active; }
-bool bm_e1000_pt_irq_pending(void) { return active && pending && (bm_msi_enabled(3) || !(command & 0x400)); }
+bool bm_e1000_pt_irq_pending(void) {
+#ifdef BM_SVGA3_QEMU_EL1
+    return active && pending && !(command & 0x400);
+#else
+    return active && pending && (bm_msi_enabled(3) || !(command & 0x400));
+#endif
+}
 void bm_e1000_pt_set_irq_notify(void (*fn)(void)) {
     pthread_mutex_lock(&g_e1000_pt_mu);
     notify = fn;
@@ -584,21 +636,41 @@ static bool reset(void) {
     }
     return false;
 }
+static bool match_e1000(const struct chimera_pci_dev *d) {
+    return d->vendor == 0x8086 &&
+           (d->device == 0x10d3 || d->device == 0x100f || d->device == 0x100e) &&
+           d->class_code == 0x020000 && d->bar[0].len >= BAR &&
+           !(d->bar[0].start & 4095) &&
+           (!d->in_use || !strcmp(d->driver, "e1000e") || !strcmp(d->driver, "e1000"));
+}
+bool bm_e1000_pt_probe_host(int dev_fd, uint32_t *pci_id_out) {
+    struct chimera_pci_list list = {0};
+    if (dev_fd < 0 || ioctl(dev_fd, CHIMERA_IOC_SCAN_PCI, &list))
+        return false;
+    for (unsigned i = 0; i < list.count && i < CHIMERA_MAX_PCI_DEVS; i++) {
+        struct chimera_pci_dev *d = &list.devs[i];
+        if (!match_e1000(d))
+            continue;
+        if (pci_id_out)
+            *pci_id_out = (uint32_t)d->vendor | ((uint32_t)d->device << 16);
+        return true;
+    }
+    return false;
+}
 bool bm_e1000_pt_init(int fd, uint8_t *ram, uint64_t size, uint64_t pa, uint8_t *arena,
                       uint64_t shadow, uint64_t bytes) {
     struct chimera_pci_list list = {0};
+    uint64_t phys_span = g_ram_packed ? g_ram_bytes_cfg : (bm_low(size) + bm_high(size));
     if (active || !ram || !size || !pa || !arena || !shadow || bytes < 4 * STRIDE ||
         ((pa | shadow | (uintptr_t)arena | (uintptr_t)ram) & 4095) || pa > UINT64_MAX - size ||
-        shadow > UINT64_MAX - bytes || (shadow < pa + (bm_low(size) + bm_high(size)) && pa < shadow + bytes) ||
+        shadow > UINT64_MAX - bytes || (shadow < pa + phys_span && pa < shadow + bytes) ||
         ioctl(fd, CHIMERA_IOC_SCAN_PCI, &list))
         return false;
     for (unsigned i = 0; i < list.count && i < CHIMERA_MAX_PCI_DEVS; i++) {
         struct chimera_pci_dev *d = &list.devs[i];
-        if (d->domain || d->bus != 1 || d->dev || d->fn || d->vendor != 0x8086 ||
-            d->device != 0x10d3 || d->class_code != 0x020000 || d->bar[0].len < BAR ||
-            (d->bar[0].start & 4095) || (d->in_use && strcmp(d->driver, "e1000e")))
+        if (!match_e1000(d))
             continue;
-        struct chimera_bar_map b = {.bus = 1,
+        struct chimera_bar_map b = {.domain = d->domain, .bus = d->bus, .dev = d->dev, .fn = d->fn,
                                     .pad = CHIMERA_BAR_MAP_F_UNBIND | CHIMERA_BAR_MAP_F_BUS_MASTER};
         if (ioctl(fd, CHIMERA_IOC_MAP_BAR, &b)) {
             perror("[E1000-PT] map");
@@ -606,7 +678,10 @@ bool bm_e1000_pt_init(int fd, uint8_t *ram, uint64_t size, uint64_t pa, uint8_t 
         }
         memset(&n, 0, sizeof(n));
         n.fd = fd;
-        n.irq.bus = 1;
+        n.irq.domain = d->domain;
+        n.irq.bus = d->bus;
+        n.irq.dev = d->dev;
+        n.irq.fn = d->fn;
         n.irq.op = CHIMERA_IRQ_OP_ENABLE;
         n.ram = ram;
         n.size = size;
@@ -619,7 +694,8 @@ bool bm_e1000_pt_init(int fd, uint8_t *ram, uint64_t size, uint64_t pa, uint8_t 
             irq_op(CHIMERA_IRQ_OP_RETURN_SHADOW);
             return false;
         }
-        struct chimera_pci_cfg cfg = {.bus = 1, .reg = 4, .size = 2};
+        struct chimera_pci_cfg cfg = {.domain = d->domain, .bus = d->bus, .dev = d->dev, .fn = d->fn,
+                                      .reg = 4, .size = 2};
         if (!reset() || !power_up_phy()) {
             fprintf(stderr, "[E1000-PT] reset failed\n");
             goto fail;
@@ -645,8 +721,9 @@ bool bm_e1000_pt_init(int fd, uint8_t *ram, uint64_t size, uint64_t pa, uint8_t 
             irq_op(CHIMERA_IRQ_OP_DISABLE);
             goto fail;
         }
-        bm_pci_pt_exclude_bdf(0, 1, 0, 0);
-        fprintf(stderr, "[E1000-PT] ACTIVE 0000:01:00.0 -> 0:3.0 INTx GSI=10\n");
+        bm_pci_pt_exclude_bdf(d->domain, d->bus, d->dev, d->fn);
+        fprintf(stderr, "[E1000-PT] ACTIVE %04x:%02x:%02x.%u (%04x:%04x)\n",
+                d->domain, d->bus, d->dev, d->fn, d->vendor, d->device);
         return true;
     fail:
         munmap((void *)n.io, BAR);
@@ -707,4 +784,77 @@ void bm_e1000_pt_dump_stats(void) {
             n.errors);
     pthread_mutex_unlock(&g_e1000_pt_mu);
     fputs(line, stderr);
+}
+void bm_e1000_pt_set_pci_state(uint16_t cmd_reg) {
+    pthread_mutex_lock(&g_e1000_pt_mu);
+    uint32_t old = command;
+    command = (uint32_t)(cmd_reg & 0x407U);
+    void (*kick)(void) = NULL;
+    if ((old & 0x400U) && !(command & 0x400U) && bm_e1000_pt_irq_pending())
+        kick = notify;
+    pthread_mutex_unlock(&g_e1000_pt_mu);
+    if (kick)
+        kick();
+}
+void bm_e1000_pt_reset_guest(void) {
+    if (!active) return;
+    pthread_mutex_lock(&g_e1000_pt_mu);
+    reset();
+    power_up_phy();
+    pending = false;
+    n.addr = 0;
+    memset(n.arena, 0, 4 * STRIDE);
+    pthread_mutex_unlock(&g_e1000_pt_mu);
+}
+uint64_t bm_e1000_pt_reg_read(unsigned off, int s) {
+    uint64_t result = UINT64_MAX;
+    pthread_mutex_lock(&g_e1000_pt_mu);
+    if (active && off < BAR && ((s == 8 && !(off & 7)) || valid(off, s))) {
+        result = read_reg(off & ~3U);
+        if (s == 8)
+            result |= (uint64_t)read_reg(off + 4) << 32;
+        else
+            result = (result >> (8 * (off % 4))) & mask(s);
+    }
+    pthread_mutex_unlock(&g_e1000_pt_mu);
+    return result;
+}
+void bm_e1000_pt_reg_write(unsigned off, int s, uint64_t v) {
+    pthread_mutex_lock(&g_e1000_pt_mu);
+    if (active && off < BAR && ((s == 8 && !(off & 7)) || valid(off, s))) {
+        if (s < 4) {
+            unsigned o = off & ~3U, shift = 8 * (off % 4);
+            v = (v & mask(s)) << shift;
+            if (queue(o) >= 0 || o == RCTL || o == RFCTL || o == PSRCTL || o == CTRL || o == TCTL ||
+                o == ITR)
+                v |= read_reg(o) & ~(mask(s) << shift);
+        }
+        if (s == 8 && (off == 0x3838 || off == 0x3938)) {
+            n.ring[queue(off)].wb = v;
+            write_reg(off, (uint32_t)v);
+        } else {
+            write_reg(off & ~3U, (uint32_t)v);
+            if (s == 8)
+                write_reg(off + 4, (uint32_t)(v >> 32));
+        }
+    }
+    pthread_mutex_unlock(&g_e1000_pt_mu);
+}
+uint32_t bm_e1000_pt_io_reg_read(unsigned off, int s) {
+    uint32_t result = UINT32_MAX;
+    pthread_mutex_lock(&g_e1000_pt_mu);
+    if (active && s == 4) {
+        if (off == 0) result = n.addr;
+        else if (off == 4 && n.addr < BAR && valid(n.addr, 4)) result = read_reg(n.addr & ~3U);
+    }
+    pthread_mutex_unlock(&g_e1000_pt_mu);
+    return result;
+}
+void bm_e1000_pt_io_reg_write(unsigned off, int s, uint32_t v) {
+    pthread_mutex_lock(&g_e1000_pt_mu);
+    if (active && s == 4) {
+        if (off == 0) n.addr = v;
+        else if (off == 4 && n.addr < BAR && valid(n.addr, 4)) write_reg(n.addr & ~3U, v);
+    }
+    pthread_mutex_unlock(&g_e1000_pt_mu);
 }

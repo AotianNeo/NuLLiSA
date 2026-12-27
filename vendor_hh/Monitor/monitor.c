@@ -119,6 +119,8 @@ typedef struct {
     HvFastStimer stimer[4];
     u32 hv_stimer_reset_gen;
     bool stimer_vtimer_armed;
+    bool synic_host_synced;
+    u64 last_t2_sample_cnt;
     // Fine-grained concurrent shadow PT state (per-vCPU; read_active isolated on its own cache line).
     u32 read_active __attribute__((aligned(64)));
     u32 read_depth;
@@ -209,7 +211,7 @@ _Static_assert(sizeof(PadLock) == 64, "PadLock must be one 64-byte cache line");
 #define MIRROR_LOCKS_OFF (PT_LOCKS_OFF + (u64)PT_LOCK_BUCKETS * 64ULL)
 #define RMAP_LOCKS_OFF (MIRROR_LOCKS_OFF + (u64)MIRROR_LOCK_BUCKETS * 64ULL)
 #define RMAP2M_LOCKS_OFF (RMAP_LOCKS_OFF + (u64)RMAP_LOCK_BUCKETS * 64ULL)
-_Static_assert(RMAP2M_LOCKS_OFF + (u64)RMAP2M_LOCK_BUCKETS * 64ULL <= OFF_PAGEINFO, "striped locks overflow OFF_SHADOW_META");
+_Static_assert(RMAP2M_LOCKS_OFF + (u64)RMAP2M_LOCK_BUCKETS * 64ULL <= OFF_SHARED_HASH, "striped locks overflow OFF_SHARED_HASH");
 
 static PadLock *const pt_locks = (PadLock *)(PRIV_VA + PT_LOCKS_OFF);
 static PadLock *const mirror_locks = (PadLock *)(PRIV_VA + MIRROR_LOCKS_OFF);
@@ -247,7 +249,6 @@ static inline void mon_flush_stats(void) {
 // return through HC_YIELD. Never relax any ownership or ordering test.
 static inline bool mon_wait_yield(u32 spins) {
     if (spins & 511U) return false;
-    if (c->hybrid) return !(spins & 65535U);
     return !(spins & 8191U) || (RSR(isr_el1) & (1U << 7));
 }
 
@@ -573,16 +574,27 @@ typedef struct {
     u64 fb_gpa;
     u64 fb_pa;
     u64 fb_size;
-    u64 _kern_rsvd[6]; /* host_ttbr0..has_entso in struct ch_env */
+    u64 host_ttbr0;    /* +0x30: safe PRIV_VA+RAM_ALIAS_VA transition TTBR0 */
+    u64 _kern_rsvd[5]; /* mon_vectors..has_entso in struct ch_env */
     u64 rom_gpa;
     u64 rom_pa;
     u64 rom_size;
     u64 debugcon_silent;
+    u64 ram_below_4g;
+    u64 zero_tlbi;
+    u64 zero_tlbi_tcr;
+    u64 zero_tlbi_mair;
+    u64 zero_tlbi_sctlr;
+    u64 zero_tlbi_flags;
+    u64 el1_shash_hits;
 } BmEnv;
 _Static_assert(__builtin_offsetof(BmEnv, rom_gpa) == 0x60, "BmEnv rom_gpa offset mismatch");
 _Static_assert(__builtin_offsetof(BmEnv, debugcon_silent) == 0x78, "BmEnv debugcon_silent offset mismatch");
+_Static_assert(__builtin_offsetof(BmEnv, ram_below_4g) == 0x80, "BmEnv ram_below_4g offset mismatch");
+_Static_assert(__builtin_offsetof(BmEnv, el1_shash_hits) == 0xB0, "BmEnv el1_shash_hits offset mismatch");
 #define BM_ENV_VA (PRIV_VA + OFF_MON_DATA + 0x82000ULL)
 #define BM_ENV ((const BmEnv *)BM_ENV_VA)
+#define BM_ENV_RW ((BmEnv *)BM_ENV_VA)
 
 /* Shared CMOS/RTC + PM-Timer fast-IO block at OFF_MON_DATA + 0x83100 (0xF0 B < 0x100 B;
  * ends at 0x831F0, strictly before BmIrqFast at 0x83200). Prefix 0x00..0xAF unchanged. */
@@ -681,7 +693,10 @@ static inline u64 bm_gpa_to_pa(u64 gpa) {
         return e->fb_pa + (page - e->fb_gpa);
     if (e->rom_size && page >= e->rom_gpa && page < e->rom_gpa + e->rom_size)
         return e->rom_pa + (page - e->rom_gpa);
-    return bm_dma(page, e->ram_pa, c->ram_size);
+    u64 low_lim = e->ram_below_4g ? e->ram_below_4g : BM_LOW_RAM_LIMIT;
+    u64 low = c->ram_size < low_lim ? c->ram_size : low_lim;
+    u64 high = c->ram_size > BM_HIGH_RAM_BASE ? (c->ram_size - BM_HIGH_RAM_BASE) : 0ULL;
+    return bm_gpa_to_hpa(page, e->ram_pa, low, high);
 }
 static inline u64 bm_pa_to_gpa(u64 pa) {
     u64 page = pa & ~0xFFFULL;
@@ -692,7 +707,8 @@ static inline u64 bm_pa_to_gpa(u64 pa) {
         return e->rom_gpa + (page - e->rom_pa);
     if (page < e->ram_pa) return ~0ULL;
     u64 off = page - e->ram_pa;
-    return off < BM_LOW_RAM_LIMIT ? off : off + BM_RAM_GAP;
+    u64 low_lim = e->ram_below_4g ? e->ram_below_4g : BM_LOW_RAM_LIMIT;
+    return off < low_lim ? off : BM_HIGH_RAM_BASE + (off - low_lim);
 }
 
 static inline void hostcall(u64 code) {
@@ -1034,7 +1050,7 @@ static u64 asid_reserved[MAX_VCPUS]; // per vCPU, the ASID it was running at the
 static u64 asid_map[4]; // ASIDs given out this generation; ASID 0 is never one
 static u32 asid_next = 1;
 static inline u32 view_asid(u32 v) {
-    return asid8 ? (u32)(__atomic_load_n(&views[v].asid_id, __ATOMIC_RELAXED) & ASID8_MASK) : v + 1;
+    return asid8 ? (u32)(__atomic_load_n(&views[v].asid_id, __ATOMIC_RELAXED) & ASID8_MASK) : (0x8000u | (v + 1u));
 }
 
 // ---- x86 mode helpers ----
@@ -2120,8 +2136,9 @@ static void view_build(u32 idx, u64 key, u32 cpl) {
     v->root1 = (u64)pool_page(r1);
     ((u64 *)v->root0)[(PRIV_VA >> 39) & 0x1ff] = hole_entry_priv;
     ((u64 *)v->root0)[(RAM_ALIAS_VA >> 39) & 0x1ff] = hole_entry_ram;
-    v->ttbr0 = VA_TO_IPA(v->root0) | (u64)view_asid(idx) << 48;
-    v->ttbr1 = leg32 ? VA_TO_IPA((u64)leg32_zero_root1) : VA_TO_IPA(v->root1);
+    u32 init_asid = view_asid(idx);
+    v->ttbr0 = VA_TO_IPA(v->root0) | (u64)init_asid << 48;
+    v->ttbr1 = (leg32 ? VA_TO_IPA((u64)leg32_zero_root1) : VA_TO_IPA(v->root1)) | (u64)init_asid << 48;
     v->hash_va = PRIV_VA + OFF_HASH + (u64)idx * HASH_BYTES;
     view_rs_prepare(idx);
     // The monitor is about to fetch through this root. Unlike a guest access, a walk that sees the private slot before these stores reach memory can't refault
@@ -2480,7 +2497,7 @@ static u64 asid_new(View *v) {
 // v's ASID for this vCPU's TTBR0, current in this generation. Without mon_lock when v already has one.
 static u32 asid_switch(View *v) {
     if (!asid8)
-        return (u32)(v - views) + 1;
+        return view_asid((u32)(v - views));
     u32 cpu = cpu_index();
     u64 a = __atomic_load_n(&v->asid_id, __ATOMIC_ACQUIRE);
     u64 old = __atomic_load_n(&asid_active[cpu], __ATOMIC_RELAXED);
@@ -2500,6 +2517,7 @@ static u32 asid_switch(View *v) {
     return (u32)(a & ASID8_MASK);
 }
 static inline u64 view_ttbr0(View *v, u32 asid) { return (v->ttbr0 & ~(0xFFFFULL << 48)) | (u64)asid << 48; }
+static inline u64 view_ttbr1(View *v, u32 asid) { return (v->ttbr1 & ~(0xFFFFULL << 48)) | (u64)asid << 48; }
 
 static void view_activate_core(View *v) {
     View *old = view_current();
@@ -2526,14 +2544,17 @@ static void view_activate_core(View *v) {
     u32 vi = (u32)(v - views);
     __atomic_store_n(&c->view, vi, __ATOMIC_SEQ_CST);
     pic_sync_vcpu_epoch(vi);
+    WSR(ttbr0_el1, BM_ENV->host_ttbr0);
+    __asm__ volatile("isb" : : : "memory");
+    WSR(ttbr1_el1, view_ttbr1(v, asid));
+    __asm__ volatile("isb" : : : "memory");
     WSR(ttbr0_el1, view_ttbr0(v, asid));
-    if (old->ttbr1 != v->ttbr1)
-        WSR(ttbr1_el1, v->ttbr1);
     __asm__ volatile("isb" : : : "memory");
 }
 
 // Fast ring switch between already-pinned same-CR3 kernel/user views (skipping FEX checks on legacy32 & redundant TTBR1 writes).
 static inline void view_activate_ring_fast(u32 old_idx, const View *old, u32 vi, View *v, u32 mode) {
+    (void)old;
     if (!(mode & 8u) && __builtin_expect(c->x[R_FS] == (u64)c + 32768ULL, 0)) {
         view_activate_core(v);
         fex_l1_sync_view(vi, mode);
@@ -2553,9 +2574,11 @@ static inline void view_activate_ring_fast(u32 old_idx, const View *old, u32 vi,
     c->x[R_HASH] = v->hash_va;
     __atomic_store_n(&c->view, vi, __ATOMIC_SEQ_CST);
     pic_sync_vcpu_epoch(vi);
+    WSR(ttbr0_el1, BM_ENV->host_ttbr0);
+    __asm__ volatile("isb");
+    WSR(ttbr1_el1, view_ttbr1(v, asid));
+    __asm__ volatile("isb");
     WSR(ttbr0_el1, view_ttbr0(v, asid));
-    if (__builtin_expect(old->ttbr1 != v->ttbr1, 0))
-        WSR(ttbr1_el1, v->ttbr1);
     __asm__ volatile("isb");
     if (!(mode & 8u))
         fex_l1_sync_view(vi, mode);
@@ -3199,6 +3222,7 @@ static u64 translate_here(u64 rip, u64 site, u32 kind, bool single) {
         site = kind = 0;
     }
     u32 attempts = 0;
+    const bool is_indirect_miss = (!single && kind == SVC_LOOKUP_MISS);
 again:;
     View *v = view_current();
     if (!single) {
@@ -3231,6 +3255,144 @@ again:;
             if ((bp_va & ~0xfffULL) == (rip & ~0xfffULL) ||
                 ((c->dr[7] >> (16 + i * 4)) & 3ULL) != 0)
                 stop(STOP_FALLBACK, rip, FB_DR, i, bp_va);
+        }
+    }
+    /* EL1 64 MiB global shared code cache fast-path: eliminates EL1->EL0 tr_cached() exits
+     * for already-translated single-page shared DLL (KEY_USER_FRAME) and kernel (KEY_DOMAIN) blocks.
+     * Also handles CPL=3 64-bit indirect misses (SVC_LOOKUP_MISS) when the target's per-vCPU
+     * OFF_FEX_L1 slot is empty/matching (zero hash collision), falling back to EL0 OFF_HASH[view]
+     * only when two hot targets collide in OFF_FEX_L1. */
+    bool shash_allow = !single && !is_legacy32() && is_ram(w.gpa);
+    if (shash_allow && is_indirect_miss) {
+        if ((c->cpl & 3) == 3 && !c->compat && rip != 0ULL) {
+            u64 *l1 = (u64 *)(PRIV_VA + OFF_FEX_L1 + (u64)cpu_index() * FEX_L1_BYTES);
+            u64 l1_slot = (rip ^ (rip >> 4)) & (FEX_L1_ENTRIES - 1ULL);
+            u64 old_rip = __atomic_load_n(&l1[l1_slot * 2ULL + 1ULL], __ATOMIC_RELAXED);
+            shash_allow = (old_rip == 0ULL || old_rip == rip);
+        } else {
+            shash_allow = false;
+        }
+    }
+    if (shash_allow) {
+        bool is_share_user_range = c->share_user && (
+            (c->compat && engine_shared_compat_address(rip)) ||
+            (!c->compat && c->cpl == 3 && rip >= SHARED_USER_BASE && rip < SHARED_USER_END - 4096ULL));
+        u64 frame0 = w.gpa & ~0xfffULL;
+        u64 pfn = frame0 >> 12;
+        u8 pi0 = __atomic_load_n(&page_info[pfn], __ATOMIC_ACQUIRE);
+        if (!is_share_user_range && (pi0 & PI_CODE) && !(pi0 & PI_HOT_SMC)) {
+            u32 fp_bit = ((c->cr0 & 0xCULL) != 0) ? (1u << 26) : 0u;
+            u32 exp_key = 0u;
+            u64 exp_tag = 0ULL;
+            if (c->cpl == 3 && w.user && !w.write &&
+                (rip & 0xfffULL) < 4096ULL - 16ULL &&
+                (c->compat ? ((rip >> 32) == 0ULL) : ((rip >> 47) == 0ULL)) &&
+                pfn < (1ULL << 26)) {
+                exp_key = 0x60000000u | (c->compat ? (1u << 27) : 0u) | fp_bit | (u32)pfn;
+                exp_tag = frame0 | 3ULL | ((u64)(c->compat ? 1u : 0u) << 2) |
+                          ((u64)(fp_bit ? 1u : 0u) << 3) | (1ULL << 4);
+            } else if (c->cpl == 0 && (rip >> 47) != 0ULL) {
+                exp_key = 0x40000000u | fp_bit | (u32)(((w.read[3] & 0x000FFFFFFFFFF000ULL) >> 12) & 0x03FFFFFFULL);
+                exp_tag = frame0 | ((u64)(c->compat ? 1u : 0u) << 2) | ((u64)(fp_bit ? 1u : 0u) << 3);
+            }
+            if (exp_key) {
+                u32 sh_h;
+                __asm__ volatile(".arch_extension crc\n crc32cx %w0, wzr, %x1" : "=r"(sh_h) : "r"(rip));
+                const SharedHashSlot *slots = (const SharedHashSlot *)(PRIV_VA + OFF_SHARED_HASH) +
+                                              (size_t)(sh_h & (u32)(SHARED_HASH_SETS - 1ULL)) * SHARED_HASH_WAYS;
+                u64 sh_arm = 0ULL;
+                for (u32 sw = 0; sw < SHARED_HASH_WAYS; sw++) {
+                    u64 m1 = __atomic_load_n(&slots[sw].meta, __ATOMIC_ACQUIRE);
+                    if ((m1 & 1ULL) || (u32)(m1 >> 32) != exp_key)
+                        continue;
+                    u64 sr = __atomic_load_n(&slots[sw].rip, __ATOMIC_RELAXED);
+                    if (sr != rip)
+                        continue;
+                    u64 st = __atomic_load_n(&slots[sw].tag, __ATOMIC_RELAXED);
+                    u64 sa = __atomic_load_n(&slots[sw].arm, __ATOMIC_RELAXED);
+                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                    if (__atomic_load_n(&slots[sw].meta, __ATOMIC_RELAXED) != m1)
+                        continue;
+                    if (st == exp_tag && (sa & 3ULL) == 0ULL && in_code_cache(sa, 4) &&
+                        *(const u32 *)sa != (0xD4000001u | (SVC_DEAD << 5))) {
+                        BlockEntry *be = find_block(sa);
+                        if (be && be->rip == rip && be->key == exp_key) {
+                            sh_arm = sa;
+                            break;
+                        }
+                    }
+                }
+                if (sh_arm) {
+                    mon_lock();
+                    bool ok = !__builtin_expect(__atomic_load_n(&c->tr_flushed, __ATOMIC_ACQUIRE), 0);
+                    if (ok && smp) {
+                        for (u32 cpu = 0; cpu < c0->vcpu_count; cpu++) {
+                            MonCpu *m = (MonCpu *)(PRIV_VA + OFF_MON_CPU + cpu * CTX_SLOT);
+                            u64 held = __atomic_load_n(&m->smc_held, __ATOMIC_ACQUIRE);
+                            if (m != me && held == frame0 + 1ULL) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (ok && !pool_reclaim())
+                        ok = false;
+                    if (ok) {
+                        u8 pi_chk = __atomic_load_n(&page_info[pfn], __ATOMIC_ACQUIRE);
+                        BlockEntry *be_chk = find_block(sh_arm);
+                        if (!(pi_chk & PI_CODE) || (pi_chk & PI_HOT_SMC) ||
+                            !be_chk || be_chk->rip != rip || be_chk->key != exp_key ||
+                            *(const u32 *)sh_arm == (0xD4000001u | (SVC_DEAD << 5)))
+                            ok = false;
+                    }
+                    if (ok) {
+                        Walk wchk = x86_walk(c->cr3, rip, 16 | (c->cpl == 3 ? 4 : 0), true);
+                        if (!wchk.ok || (wchk.gpa & ~0xfffULL) != frame0 || (c->cpl == 3 && (!wchk.user || wchk.write)))
+                            ok = false;
+                        else {
+                            track_root(v, rip, &wchk);
+                            if (c->share_user && c->cpl == 0 && (rip >> 47)) {
+                                shadow_slot(v, rip, &wchk, 0, 0);
+                                v->sees_shared = 1;
+                                View *keeper = domain_keeper(wchk.read[3] & X_ADDR, v);
+                                mark_x_slot(keeper, rip, &wchk);
+                            } else {
+                                mark_x_slot(v, rip, &wchk);
+                                if (c->cpl == 0 && (rip >> 47)) {
+                                    View *keeper = domain_keeper(wchk.read[3] & X_ADDR, v);
+                                    if (keeper != v)
+                                        mark_x_slot(keeper, rip, &wchk);
+                                }
+                            }
+                        }
+                    }
+                    mon_unlock();
+                    if (ok) {
+                        __atomic_fetch_add(&BM_ENV_RW->el1_shash_hits, 1ULL, __ATOMIC_RELAXED);
+                        if ((c->cpl & 3) == 3 && !c->compat && rip) {
+                            u64 *l1 = (u64 *)(PRIV_VA + OFF_FEX_L1 + (u64)cpu_index() * FEX_L1_BYTES);
+                            u64 l1_slot = (rip ^ (rip >> 4)) & (FEX_L1_ENTRIES - 1ULL);
+                            __atomic_store_n(&l1[l1_slot * 2ULL], sh_arm, __ATOMIC_RELAXED);
+                            __atomic_store_n(&l1[l1_slot * 2ULL + 1ULL], rip, __ATOMIC_RELEASE);
+                            __asm__ volatile("dmb ish" ::: "memory");
+                            if (*(const u32 *)sh_arm == (0xD4000001u | (SVC_DEAD << 5)) ||
+                                !(__atomic_load_n(&page_info[pfn], __ATOMIC_ACQUIRE) & PI_CODE))
+                                __atomic_store_n(&l1[l1_slot * 2ULL + 1ULL], 0ULL, __ATOMIC_RELEASE);
+                        }
+                        if (site && kind) {
+                            link_here(site, kind, sh_arm);
+                            if (__atomic_load_n(&c->tr_flushed, __ATOMIC_ACQUIRE)) {
+                                c->tr_flushed = 0;
+                                code_cache_reset = true;
+                                reset_all_return_stacks();
+                                site = kind = 0;
+                                goto again;
+                            }
+                        }
+                        return sh_arm;
+                    }
+                }
+            }
         }
     }
     int shared = -1;
@@ -6004,7 +6166,7 @@ static void handle_data_abort(bool lower) {
             u32 op = *(u32 *)c->elr;
             bool pair = (op & 0xfe000000u) == 0xac000000u;
             bool q = (op & 0xfe800000u) == 0x3c800000u;
-            if (!c->hybrid && c->model_kernel && (q || pair) &&
+            if (c->model_kernel && (q || pair) &&
                 !!(op & (1u<<22)) == !write &&
                 decode_pt_wide_store(op & ~(1u<<22), far, bytes, &n, &ea,
                                      &rn, &wb, &delta, NULL) &&
@@ -6033,7 +6195,7 @@ static void handle_data_abort(bool lower) {
                     }
                 }
             }
-            if (write && !c->hybrid && c->model_kernel &&
+            if (write && c->model_kernel &&
                 decode_pt_wide_store(*(u32 *)c->elr, far, bytes, &n, &ea, &rn, &wb, &delta, NULL) &&
                 ea == far && n <= 16 && (ea & 4095) + n <= 4096) {
                 c->req_a[0] = w.gpa;
@@ -6055,7 +6217,7 @@ static void handle_data_abort(bool lower) {
         }
         u64 start_va = arm_address(*(u32 *)c->elr, &a);
         bool split = arm_splits(start_va, &a);
-        if (split && !c->hybrid && c->model_kernel) {
+        if (split && c->model_kernel) {
             int valid = device_span(start_va, a.bytes, access, &w);
             if (valid < 0) return;
             if (valid && w.gpa >= 0xffc00000ULL) split = false;
@@ -6322,7 +6484,7 @@ static void handle_data_abort(bool lower) {
         u64 writer_rip = rip_here(c->elr);
         bool retry = false;
         bool can_emu = !(pi & (PI_PT | PI_HOT_SMC | PI_DIRECT | PI_NOTE)) && is_ram(w.gpa) &&
-            !is_direct(w.gpa) && !c->hybrid && !c->stepping && !(c->rflags_sys & RF_TF) && !me->tf_stepping &&
+            !is_direct(w.gpa) && !c->stepping && !(c->rflags_sys & RF_TF) && !me->tf_stepping &&
             !me->shadow_stepping && !pt_step_slot && !me->wrap_single_arm;
         // Fast-clear stale PI_CODE when no translated code lines remain on this frame.
         // Holding exclusive smc_gate excludes concurrent T1 publication and forces Dekker rejection on T2 watches.
@@ -7298,7 +7460,12 @@ static void irq_deliver_now(u64 rip, u32 apic_vector) {
         c->apic_isr[vector / 32] |= 1u << (vector & 31);
         if (c->hybrid) {
             c->apic_tmr[vector / 32] &= ~(1u << (vector & 31));
-            __atomic_store_n(&c->hybrid_eoi_pending, 1u, __ATOMIC_SEQ_CST);
+            if (me->auto_eoi[vector >> 5] & (1u << (vector & 31))) {
+                me->auto_eoi[vector >> 5] &= ~(1u << (vector & 31));
+                c->apic_isr[vector >> 5] &= ~(1u << (vector & 31));
+            } else {
+                __atomic_store_n(&c->hybrid_eoi_pending, 1u, __ATOMIC_SEQ_CST);
+            }
             hybrid_fast_irr_prio_recompute();
         } else if (c->apic_host_level[vector / 32] & (1u << (vector & 31))) {
             c->apic_tmr[vector / 32] |= 1u << (vector & 31);
@@ -8638,10 +8805,11 @@ static inline void hv_stimer_sync_reset(void) {
         me->hv_stimer_reset_gen = gen;
         me->syn_ctl = 1; // Windows initializes SIMP and SINT without writing SCONTROL.
         me->syn_evt = me->syn_msg = 0;
+        me->synic_host_synced = false;
         for (int j=0;j<16;j++) me->sint[j] = 1ULL << 16;
         for (int j=0;j<8;j++) me->auto_eoi[j] = 0;
         for (int j=0;j<4;j++) me->pending_timer[j] = 0;
-        if (!c->hybrid) c->rsvd_el0[0] = 0;
+        c->rsvd_el0[0] = 0;
         for (int i = 0; i < 4; i++) {
             me->stimer[i].config = 0;
             me->stimer[i].count = 0;
@@ -8681,6 +8849,18 @@ static inline u64 hv_stimer_earliest_deadline(void) {
     return best;
 }
 
+static inline u64 hv_stimer_earliest_synic_deadline(void) {
+    u64 best = 0;
+    for (int i = 0; i < 4; i++) {
+        if (me->stimer[i].config & HV_STIMER_CFG_DIRECT_MODE)
+            continue;
+        u64 d = me->stimer[i].deadline_cnt;
+        if (d != 0 && (best == 0 || d < best))
+            best = d;
+    }
+    return best;
+}
+
 static void hv_stimer_rearm_vtimer(void) {
     u64 best = hv_stimer_earliest_deadline();
     if (!c->hybrid) {
@@ -8688,6 +8868,10 @@ static void hv_stimer_rearm_vtimer(void) {
         apic_timer_arm();
         return;
     }
+    /* Persist hardware vtimer across HC_IRQ in tramp.S for SynIC message-mode
+     * timers (Windows 11 STIMER0); leave DIRECT_MODE (Linux tick) unpinned so
+     * CPU-bound vCPUs avoid spurious CNTV IRQ storms during compute bursts. */
+    c->rsvd_el0[0] = hv_stimer_earliest_synic_deadline();
     if (best != 0) {
         WSR(cntv_cval_el0, best);
         WSR(cntv_ctl_el0, 1);
@@ -8702,7 +8886,7 @@ static void hv_stimer_rearm_vtimer(void) {
  * Coalesce a busy timer until EOM, never overwrite an unread message. */
 static void synic_retry(void) {
     u64 base = me->syn_msg & ~4095ULL;
-    if (!(me->syn_ctl & me->syn_msg & 1) || !is_ram(base) ||
+    if (!((c->hybrid ? 1u : me->syn_ctl) & me->syn_msg & 1u) || !is_ram(base) ||
         (page_info[base>>12] & (PI_PT|PI_CODE))) return;
     for (int i=0;i<4;i++) {
         if (!me->pending_timer[i]) continue;
@@ -8724,16 +8908,50 @@ static void synic_retry(void) {
         __atomic_store_n(msg,0x80000010u,__ATOMIC_RELEASE);
         me->pending_timer[i]=0;
         if (sint & (1u<<17)) me->auto_eoi[vec>>5]|=1u<<(vec&31);
+        else me->auto_eoi[vec>>5]&=~(1u<<(vec&31));
         apic_set_irr(vec);
         hv_blk->cpu[cpu_index()].stat_timer_message++;
+        if (c->hybrid) hybrid_fast_irr_prio_raise(c, vec & 0xf0u);
     }
+}
+
+static void hv_synic_sync_from_host(void) {
+    if (!c->hybrid || me->synic_host_synced || !(hv_blk->feat_eax & HV_FEAT_SYNIC))
+        return;
+    me->synic_host_synced = true;
+    c->req_a[0] = HV_MSR_SCONTROL;
+    hostcall(HC_RDMSR);
+    if (!c->req_r[1] && (c->req_r[0] & 1u)) me->syn_ctl = c->req_r[0];
+    c->req_a[0] = HV_MSR_SIMP;
+    hostcall(HC_RDMSR);
+    if (!c->req_r[1]) me->syn_msg = c->req_r[0];
+    c->req_a[0] = HV_MSR_SIEFP;
+    hostcall(HC_RDMSR);
+    if (!c->req_r[1]) me->syn_evt = c->req_r[0];
+    for (u32 j = 0; j < 16u; j++) {
+        c->req_a[0] = HV_MSR_SINT0 + j;
+        hostcall(HC_RDMSR);
+        if (!c->req_r[1]) me->sint[j] = c->req_r[0];
+    }
+}
+
+static inline bool hv_stimer_can_own_cfg(u64 v) {
+    if (v & HV_STIMER_CFG_DIRECT_MODE)
+        return true;
+    unsigned slot = (unsigned)((v >> 16) & 15u);
+    if (!slot)
+        return false;
+    hv_synic_sync_from_host();
+    u64 base = me->syn_msg & ~4095ULL;
+    return (me->syn_msg & 1u) != 0 &&
+           is_ram(base) && !(page_info[base >> 12] & (PI_PT | PI_CODE));
 }
 
 static void hv_stimer_deliver_local(HvFastStimer *st, u64 now_ns, u64 now_cnt) {
     u64 cfg = st->config;
     if (!(cfg & HV_STIMER_CFG_ENABLE))
         return;
-    if (!c->hybrid && !(cfg & HV_STIMER_CFG_DIRECT_MODE)) {
+    if (!(cfg & HV_STIMER_CFG_DIRECT_MODE)) {
         me->pending_timer[st-me->stimer] = st->exp_ns ? st->exp_ns/100 : st->count;
         synic_retry();
     }
@@ -8793,6 +9011,7 @@ static void hv_stimer_arm_local(HvFastStimer *st) {
         __uint128_t t128 = (__uint128_t)count * 100ULL;
         u64 exp_ns = t128 > cap ? cap : (u64)t128;
         if (exp_ns <= now_ns) {
+            st->exp_ns = exp_ns;
             hv_stimer_deliver_local(st, now_ns, now_cnt);
         } else {
             st->exp_ns = exp_ns;
@@ -8845,6 +9064,7 @@ static void hv_stimer_flush_one_to_host(int idx) {
     st->checked_host_cfg = false;
     st->exp_ns = 0;
     st->deadline_cnt = 0;
+    me->pending_timer[idx] = 0;
     hv_stimer_rearm_vtimer();
     c->req_a[0] = HV_MSR_STIMER0_CONFIG + (u32)idx * 2u;
     c->req_a[1] = cfg & ~(HV_STIMER_CFG_ENABLE | HV_STIMER_CFG_AUTOENABLE);
@@ -9112,6 +9332,17 @@ static bool hv_rdmsr(u32 m, u64 *v) {
                 if (((m >= HV_MSR_SCONTROL && m <= HV_MSR_EOM) ||
                      (m >= HV_MSR_SINT0 && m <= HV_MSR_SINT15)) &&
                     (feat & HV_FEAT_SYNIC)) {
+                    hv_stimer_sync_reset();
+                    if (m == HV_MSR_SVERSION) { *v = 1; return true; }
+                    if (m == HV_MSR_EOM) { *v = 0; return true; }
+                    if (me->synic_host_synced) {
+                        if (m >= HV_MSR_SINT0) *v = me->sint[m - HV_MSR_SINT0];
+                        else if (m == HV_MSR_SCONTROL) *v = me->syn_ctl;
+                        else if (m == HV_MSR_SIEFP) *v = me->syn_evt;
+                        else if (m == HV_MSR_SIMP) *v = me->syn_msg;
+                        else return false;
+                        return true;
+                    }
                     c->req_a[0] = m;
                     hostcall(HC_RDMSR);
                     *v = c->req_r[0];
@@ -9262,10 +9493,39 @@ static bool hv_wrmsr(u32 m, u64 v) {
                      m == HV_MSR_SIMP || m == HV_MSR_EOM ||
                      (m >= HV_MSR_SINT0 && m <= HV_MSR_SINT15)) &&
                     (feat & HV_FEAT_SYNIC)) {
+                    hv_stimer_sync_reset();
+                    if (m == HV_MSR_EOM && v == 0 && hv_fast_stimer_ready()) {
+                        synic_retry();
+                        bool any_host_stimer = false;
+                        for (int j = 0; j < 4; j++) {
+                            if (!me->stimer[j].fast_owned && (me->stimer[j].config & HV_STIMER_CFG_ENABLE)) {
+                                any_host_stimer = true;
+                                break;
+                            }
+                        }
+                        if (!any_host_stimer)
+                            return true;
+                    }
                     c->req_a[0] = m;
                     c->req_a[1] = v;
                     hostcall(HC_WRMSR);
-                    return !c->req_r[1];
+                    if (c->req_r[1])
+                        return false;
+                    if (m >= HV_MSR_SINT0)
+                        me->sint[m - HV_MSR_SINT0] = v;
+                    else if (m == HV_MSR_SCONTROL)
+                        me->syn_ctl = v & 1u;
+                    else if (m == HV_MSR_SIMP) {
+                        me->syn_msg = v;
+                        if (v & 1u) {
+                            for (int j = 0; j < 4; j++)
+                                me->stimer[j].checked_host_cfg = false;
+                        }
+                    }
+                    else if (m == HV_MSR_SIEFP)
+                        me->syn_evt = v;
+                    synic_retry();
+                    return true;
                 }
                 if (m >= HV_MSR_STIMER0_CONFIG && m <= HV_MSR_STIMER3_COUNT &&
                     (feat & HV_FEAT_SYNTIMERS)) {
@@ -9275,7 +9535,7 @@ static bool hv_wrmsr(u32 m, u64 v) {
                     HvFastStimer *st = &me->stimer[idx];
                     if (!is_count) {
                         st->checked_host_cfg = false;
-                        if ((v & HV_STIMER_CFG_DIRECT_MODE) && hv_fast_stimer_ready()) {
+                        if (hv_fast_stimer_ready() && hv_stimer_can_own_cfg(v)) {
                             if (!st->fast_owned) {
                                 // One-time handoff from QEMU: read any pre-written COUNT and disarm QEMU QEMUTimer.
                                 c->req_a[0] = HV_MSR_STIMER0_COUNT + (u32)idx * 2u;
@@ -9286,6 +9546,7 @@ static bool hv_wrmsr(u32 m, u64 v) {
                                 hostcall(HC_WRMSR);
                                 st->fast_owned = true;
                             }
+                            me->pending_timer[idx] = 0;
                             st->config = v & HV_STIMER_CFG_VALID_MASK;
                             if (st->config & HV_STIMER_CFG_ENABLE) {
                                 hv_stimer_arm_local(st);
@@ -9298,14 +9559,16 @@ static bool hv_wrmsr(u32 m, u64 v) {
                         }
                         if (st->fast_owned) {
                             if (v == 0) {
+                                me->pending_timer[idx] = 0;
                                 st->config = 0;
                                 st->exp_ns = 0;
                                 st->deadline_cnt = 0;
                                 hv_stimer_rearm_vtimer();
                                 return true;
                             }
-                            // Switching to non-direct (SynIC message) mode: hand back to QEMU cleanly.
+                            // Hand back to QEMU cleanly when not eligible for EL1 ownership.
                             u64 saved_cnt = st->count;
+                            me->pending_timer[idx] = 0;
                             st->fast_owned = false;
                             st->exp_ns = 0;
                             st->deadline_cnt = 0;
@@ -9314,14 +9577,16 @@ static bool hv_wrmsr(u32 m, u64 v) {
                             c->req_a[1] = saved_cnt;
                             hostcall(HC_WRMSR);
                         }
+                        st->config = v & HV_STIMER_CFG_VALID_MASK;
+                        st->checked_host_cfg = true;
                     } else {
                         if (!st->fast_owned && !st->checked_host_cfg && hv_fast_stimer_ready()) {
-                            // Reclaim direct-mode STIMER initialized in TCG/early boot or after an FB_HLT flush.
+                            // Reclaim STIMER initialized in TCG/early boot or after an FB_HLT flush.
                             u32 cfg_msr = HV_MSR_STIMER0_CONFIG + (u32)idx * 2u;
                             c->req_a[0] = cfg_msr;
                             hostcall(HC_RDMSR);
                             st->checked_host_cfg = true;
-                            if (!c->req_r[1] && (c->req_r[0] & HV_STIMER_CFG_DIRECT_MODE)) {
+                            if (!c->req_r[1] && hv_stimer_can_own_cfg(c->req_r[0])) {
                                 u64 hcfg = c->req_r[0] & HV_STIMER_CFG_VALID_MASK;
                                 c->req_a[0] = cfg_msr;
                                 c->req_a[1] = 0;
@@ -9336,6 +9601,7 @@ static bool hv_wrmsr(u32 m, u64 v) {
                             } else {
                                 st->count = v;
                                 if (v == 0) {
+                                    me->pending_timer[idx] = 0;
                                     st->config &= ~HV_STIMER_CFG_ENABLE;
                                     st->exp_ns = 0;
                                     st->deadline_cnt = 0;
@@ -9438,18 +9704,32 @@ static bool try_hv_vmcall(u64 rip) {
                     }
                 }
                 if (vector < 16 || vector > 255) break;
-                u32 remote = 0;
+                u32 remote = 0, tcg_wake = 0;
+                u32 prio = (u32)vector & 0xf0u;
                 for (u32 j = 0; j < c0->vcpu_count && j < MAX_VCPUS; ++j) {
                     if (!(mask & (1ULL<<j))) continue;
-                    if (j == cpu_index()) { apic_set_irr(vector); continue; }
+                    if (j == cpu_index()) {
+                        apic_set_irr(vector);
+                        if (c->hybrid) hybrid_fast_irr_prio_raise(c, prio);
+                        continue;
+                    }
                     EngineCtx *tc = (void *)PRIV(OFF_CTX + (u64)j * CTX_SLOT);
                     __atomic_fetch_or(&tc->apic_host_irr[vector>>5],1u<<(vector&31),__ATOMIC_SEQ_CST);
-                    remote |= 1u<<j;
+                    if (c->hybrid) {
+                        hybrid_fast_irr_prio_raise(tc, prio);
+                        u32 target_state = __atomic_load_n(&tc->hybrid_in_engine, __ATOMIC_SEQ_CST);
+                        if (target_state != 1u)
+                            tcg_wake |= 1u << j;
+                        else if (!__atomic_load_n(&tc->hybrid_hlt_polling, __ATOMIC_SEQ_CST))
+                            remote |= 1u << j;
+                    } else {
+                        remote |= 1u << j;
+                    }
                 }
-                if (remote) {
+                if (remote || tcg_wake) {
                     __atomic_thread_fence(__ATOMIC_SEQ_CST);
                     c->req_a[0] = remote;
-                    c->req_a[1] = 0;
+                    c->req_a[1] = tcg_wake;
                     hostcall(HC_IPI_KICK);
                 }
                 if (ex) hvc->stat_hc_send_ipi_ex++;
@@ -9475,26 +9755,28 @@ static bool try_hv_vmcall(u64 rip) {
                 hvc->stat_hc_spinwait++;
                 __asm__ volatile("yield");
                 if (smp) {
-                    if (!c->hybrid) {
-                        // Safety valve for synchronous IPI barriers (e.g. KiIpiSendPacket) waiting on a running
-                        // remote vCPU currently inside a non-trapping T2 loop: kick any remote vCPU with unmerged IRR.
-                        u32 my_cpu = cpu_index(), ncpus = c0->vcpu_count, pend_mask = 0u;
-                        for (u32 i = 0; i < ncpus && i < 32u; i++) {
-                            if (i == my_cpu)
-                                continue;
-                            const EngineCtx *tc = (const EngineCtx *)PRIV(OFF_CTX + (u64)i * CTX_SLOT);
-                            const u64 *irr64 = (const u64 *)tc->apic_host_irr;
-                            if ((__atomic_load_n(&irr64[0], __ATOMIC_RELAXED) |
-                                 __atomic_load_n(&irr64[1], __ATOMIC_RELAXED) |
-                                 __atomic_load_n(&irr64[2], __ATOMIC_RELAXED) |
-                                 __atomic_load_n(&irr64[3], __ATOMIC_RELAXED)) != 0ULL)
+                    // Safety valve for synchronous IPI barriers waiting on a running remote vCPU
+                    // currently inside a non-trapping T2 loop: kick any remote vCPU with unmerged IRR.
+                    u32 my_cpu = cpu_index(), ncpus = c0->vcpu_count, pend_mask = 0u, tcg_mask = 0u;
+                    for (u32 i = 0; i < ncpus && i < 32u; i++) {
+                        if (i == my_cpu)
+                            continue;
+                        const EngineCtx *tc = (const EngineCtx *)PRIV(OFF_CTX + (u64)i * CTX_SLOT);
+                        const u64 *irr64 = (const u64 *)tc->apic_host_irr;
+                        if ((__atomic_load_n(&irr64[0], __ATOMIC_RELAXED) |
+                             __atomic_load_n(&irr64[1], __ATOMIC_RELAXED) |
+                             __atomic_load_n(&irr64[2], __ATOMIC_RELAXED) |
+                             __atomic_load_n(&irr64[3], __ATOMIC_RELAXED)) != 0ULL) {
+                            if (c->hybrid && __atomic_load_n(&tc->hybrid_in_engine, __ATOMIC_ACQUIRE) != 1u)
+                                tcg_mask |= 1u << i;
+                            else
                                 pend_mask |= 1u << i;
                         }
-                        if (pend_mask != 0u) {
-                            c->req_a[0] = pend_mask;
-                            c->req_a[1] = 0;
-                            hostcall(HC_IPI_KICK);
-                        }
+                    }
+                    if (pend_mask != 0u || tcg_mask != 0u) {
+                        c->req_a[0] = pend_mask;
+                        c->req_a[1] = tcg_mask;
+                        hostcall(HC_IPI_KICK);
                     }
                     c->req_a[0] = 0;
                     c->req_a[1] = 0;
@@ -9593,7 +9875,7 @@ static bool try_hv_vmcall(u64 rip) {
 // PERF_STATUS 0x198, SMI_COUNT 0x34, MTRRs, and MISC_ENABLE 0x1a0).
 static bool msr_is_zero_read(u32 m) {
     switch (m) {
-        case 0x17u: case 0x31u: case 0x39u:
+        case 0x17u: case 0x31u: case 0x39u: case 0x8bu:
         case 0xc1u: case 0xc2u: case 0xc3u: case 0xc4u:
         case 0x150u:
         case 0x186u: case 0x187u:
@@ -9613,8 +9895,9 @@ static bool msr_is_zero_read(u32 m) {
 }
 
 // Sensor/perf MSRs verified to hit `default: break;` (no-op) in QEMU helper_wrmsr.
+// 0x8b (MSR_IA32_UCODE_REV) is also a no-op write in QEMU misc_helper.c.
 static bool msr_is_noop_write(u32 m) {
-    return m == 0x150u || m == 0x38du || m == 0x38fu;
+    return m == 0x8bu || m == 0x150u || m == 0x38du || m == 0x38fu;
 }
 
 // The MSRs that live here in hybrid mode. Everything else is QEMU's.
@@ -9635,6 +9918,7 @@ static bool msr_is_monitors_read(u32 m) {
            (m == MSR_APIC_BASE && c->hybrid_apic_base_msr != 0) ||
            (m == MSR_CORE_THREAD_COUNT && c->msr_core_thread_count != 0) ||
            ((m == 0x10au || m == 0x48u) && c->msr_arch_capabilities != 0) ||
+           m == 0xfeu || m == 0x1a0u ||
            msr_is_hv_range(m) ||
            msr_is_host_freq(m) ||
            msr_is_zero_read(m);
@@ -9703,6 +9987,16 @@ static bool rdmsr(u32 m, u64 *v) {
             break;
         case MSR_TSC_DEADLINE:
             *v = c->apic_tsc_deadline;
+            return true;
+        case 0xe7u: // MSR_IA32_MPERF
+        case 0xe8u: // MSR_IA32_APERF
+            *v = tsc_now();
+            return true;
+        case 0xfeu: // MSR_MTRRcap (8 var MTRRs + fixed + WC, matches QEMU default)
+            *v = 0x508ULL;
+            return true;
+        case 0x1a0u: // MSR_IA32_MISC_ENABLE (MSR_IA32_MISC_ENABLE_DEFAULT = FAST_STRINGS)
+            *v = 1ULL;
             return true;
         case 0x10au: // MSR_IA32_ARCH_CAPABILITIES
             if (c->msr_arch_capabilities != 0) {
@@ -9797,6 +10091,9 @@ static bool wrmsr(u32 m, u64 v) {
                 return true;
             }
             break;
+        case 0xe7u: // MSR_IA32_MPERF
+        case 0xe8u: // MSR_IA32_APERF
+            return true;
         case MSR_TSC_DEADLINE: {
             c->apic_tsc_deadline = v;
             if (((c->apic_lvt_timer >> 17) & 3) == 2) {
@@ -10485,7 +10782,7 @@ void mon_sync(void) {
                 u64 ep_before = cur_view < MAX_VIEWS ? __atomic_load_n(&pic_epochs->view_epoch[cur_view], __ATOMIC_ACQUIRE) : 0ULL;
                 event_delivered = false;
                 code_cache_reset = false;
-                u64 arm = translate_here(target, 0, SVC_LOOKUP_MISS, false);
+                u64 arm = translate_here(target, 0, SVC_PIC_FILL, false);
                 if (event_delivered || code_cache_reset) {
                     c->elr = arm;
                     break;
@@ -10920,8 +11217,11 @@ void mon_sync(void) {
                         u64 st_dl = hv_stimer_earliest_deadline();
                         // Mask hardware vtimer while sleeping in HC_HLT: hvdbt_wait(deadline_ns) owns the sleep wakeup,
                         // preventing a redundant HV_EXIT_REASON_VTIMER_ACTIVATED right after waking at deadline.
-                        if (me->stimer_vtimer_armed)
+                        if (me->stimer_vtimer_armed) {
+                            c->rsvd_el0[0] = 0;
                             WSR(cntv_ctl_el0, 2);
+                            me->stimer_vtimer_armed = false;
+                        }
                         c->req_a[0] = next;
                         c->req_a[1] = st_dl;   // EL1 direct-mode STIMER deadline in cntvct_el0 ticks (0 = no deadline)
                         c->req_a[2] = hlt_rip; // boundary RIP if HC_HLT yields to QEMU without retiring HLT
@@ -11404,19 +11704,72 @@ void mon_sync(void) {
                 u64 str_cnt = is_rep
                     ? (str_a32 ? (u32)c->x[1] : (str_a16 ? (u16)c->x[1] : c->x[1]))
                     : 1ULL;
-                if (c->hybrid && port == 0x5658 && !is_str) {
-                    // VMware backdoor: permit Ring-3 (vm3dum64.dll / guest agents) when QEMU vmport exists
-                    // and sync all 7 backdoor GPRs directly without a TCG fallback or TLB flush.
-                    c->req_a[0] = port;
-                    c->req_a[1] = io_sz;
-                    c->req_a[2] = n == SVC_OUT;
-                    hostcall(HC_VMPORT);
-                    if (c->req_r[1]) {
-                        if (n == SVC_IN)
-                            c->x[R_S0] = c->req_r[0];
-                        break;
+                if (c->hybrid && (port == 0x5658 || port == 0x5659)) {
+                    // VMware backdoor (0x5658 LB / 0x5659 HB): permit Ring-3 when magic matches
+                    // and forward directly through HC_VMPORT (outer Fusion host bridge or QEMU vmport).
+                    if ((u32)c->x[0] == 0x564D5868u) {
+                        if (is_str) {
+                            if (is_rep && str_cnt == 0)
+                                break;
+                            if (str_cnt > 0 && io_sz > 0 && str_cnt <= (4ULL << 20) / io_sz) {
+                                u32 ptr_reg = (n == SVC_IN) ? 7u : 6u; /* RDI for INS, RSI for OUTS */
+                                u64 base = str_a32 ? (u32)c->x[ptr_reg] : (str_a16 ? (u16)c->x[ptr_reg] : c->x[ptr_reg]);
+                                u32 access = (n == SVC_IN ? 2u : 0u) | (c->cpl == 3 ? 4u : 0u);
+                                u64 here = rip_here(c->elr - 4);
+                                u64 total = str_cnt * io_sz;
+                                u64 start = 0, end = 0;
+                                bool range_ok = false;
+                                if (c->df >= 0) {
+                                    if (base <= ~0ULL - total) {
+                                        start = base;
+                                        end = base + total;
+                                        range_ok = true;
+                                    }
+                                } else {
+                                    u64 back = (str_cnt - 1ULL) * io_sz;
+                                    if (base >= back && base <= ~0ULL - io_sz) {
+                                        start = base - back;
+                                        end = base + io_sz;
+                                        range_ok = true;
+                                    }
+                                }
+                                if (range_ok) {
+                                    bool faulted = false;
+                                    for (u64 pva = start; pva < end; ) {
+                                        Walk w = x86_walk(c->cr3, pva, access, true);
+                                        if (!w.ok) {
+                                            if (w.fault_err == ~0u)
+                                                raise_gp(0, here);
+                                            else
+                                                raise_pf(pva, w.fault_err, here);
+                                            faulted = true;
+                                            break;
+                                        }
+                                        u64 next_pva = (pva | 0xFFFULL) + 1ULL;
+                                        if (next_pva <= pva)
+                                            break;
+                                        pva = next_pva;
+                                    }
+                                    if (faulted)
+                                        break;
+                                }
+                            }
+                        }
+                        c->req_a[0] = port;
+                        c->req_a[1] = io_sz;
+                        c->req_a[2] = (n == SVC_OUT ? 1ULL : 0ULL)
+                                    | (is_str ? 2ULL : 0ULL)
+                                    | (str_a32 ? 4ULL : 0ULL)
+                                    | (str_a16 ? 8ULL : 0ULL);
+                        c->req_a[3] = is_str ? str_cnt : 0ULL;
+                        hostcall(HC_VMPORT);
+                        if (c->req_r[1]) {
+                            if (n == SVC_IN && !is_str)
+                                c->x[R_S0] = c->req_r[0];
+                            break;
+                        }
+                        stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_VMPORT, is_str ? port : 0, is_str ? meta : 0);
                     }
-                    stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_VMPORT, 0, 0);
                 }
                 if (c->hybrid && is_str)
                     stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 15, port, meta);
@@ -11607,13 +11960,14 @@ void mon_sync(void) {
                         }
                     }
                 }
-                /* ChimeraVM-Linux EL1 fast-path: handle 0x70/0x71 CMOS RTC, 0x80/0xED delay,
-                 * and 0x608 ACPI PM Timer directly in EL1 (zero ioctl / zero tlbi vmalle1!). */
+                /* ChimeraVM-Linux EL1 fast-path: POST/delay ports 0x80/0xED are side-effect-free
+                 * in both standalone and QEMU-EL1 hybrid modes (zero HC_PORT / zero BQL). */
+                if (port == 0x80u || port == 0xEDu) {
+                    if (n == SVC_IN) c->x[R_S0] = 0;
+                    break;
+                }
+                /* Standalone VMM CMOS RTC (0x70/0x71) and 0x608 ACPI PM Timer fast-path. */
                 if (!c->hybrid) {
-                    if (port == 0x80u || port == 0xEDu) {
-                        if (n == SVC_IN) c->x[R_S0] = 0;
-                        break;
-                    }
                     volatile BmFastIo *fio = (volatile BmFastIo *)(PRIV_VA + BM_FAST_IO_OFF);
                     if (fio->magic == BM_FAST_IO_MAGIC &&
                         __atomic_load_n(&fio->enabled, __ATOMIC_ACQUIRE) &&
@@ -11720,7 +12074,7 @@ void mon_sync(void) {
                     break;
                 }
                 // The normal IOPL and string checks above still apply.
-                if (!c->hybrid && io_sz == 4) {
+                if (io_sz == 4) {
                     BmSvgaSelector *sel = (BmSvgaSelector *)PRIV(OFF_MON_DATA + BM_SELECTOR_OFF);
                     u32 sel_port = __atomic_load_n(&sel->svga_port, __ATOMIC_ACQUIRE);
                     if (sel_port && (u32)(port - sel_port) <= 8U) {
@@ -11890,12 +12244,16 @@ void mon_irq(void) {
     me->trap_pc = c->elr;
     if (me->smc_held)
         __atomic_store_n(&me->smc_held, 0, __ATOMIC_RELEASE);
-    // Lockless 4-instruction Tier-2 hot-loop PC sample (zero EL0 instrumentation, zero false sharing).
+    // Lockless Tier-2 hot-loop PC sample (rate-limited to <=250 Hz/vCPU to prevent T2 over-compilation on IRQ storms).
     u64 sample_pc = c->elr;
     if (sample_pc >= PRIV_VA + OFF_CC && sample_pc < PRIV_VA + OFF_CC2 + CC_SIZE) {
-        u32 sh = c->t2_sample_head;
-        c->t2_sample_ring[sh & (T2_SAMPLE_RING - 1U)] = sample_pc;
-        __atomic_store_n(&c->t2_sample_head, sh + 1U, __ATOMIC_RELEASE);
+        u64 sample_now = RSR(cntvct_el0);
+        if (sample_now - me->last_t2_sample_cnt >= 96000ULL) {
+            me->last_t2_sample_cnt = sample_now;
+            u32 sh = c->t2_sample_head;
+            c->t2_sample_ring[sh & (T2_SAMPLE_RING - 1U)] = sample_pc;
+            __atomic_store_n(&c->t2_sample_head, sh + 1U, __ATOMIC_RELEASE);
+        }
     }
     apic_timer_check();
     hv_stimer_check();
@@ -11944,8 +12302,12 @@ void mon_init(void) {
     c->rs_top = view_rs_top(c->view);
     c->x[R_HASH] = v->hash_va;
     c->x[R_CTX] = (u64)c;
-    WSR(ttbr0_el1, view_ttbr0(v, asid_switch(v)));
-    WSR(ttbr1_el1, v->ttbr1);
+    {
+        u32 asid0 = asid_switch(v);
+        WSR(ttbr1_el1, view_ttbr1(v, asid0));
+        __asm__ volatile("isb");
+        WSR(ttbr0_el1, view_ttbr0(v, asid0));
+    }
     __asm__ volatile("isb");
     mxcsr_apply(c->hybrid ? c->resume_mxcsr : 0x1F80);
     if (!cpu_index()) {

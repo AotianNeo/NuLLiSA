@@ -1749,10 +1749,24 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
                 pthread_mutex_unlock(&g_ahci_lock);
                 return;
             }
+            uint64_t off = gpa - bm_ahci_bar5_addr();
+            uint32_t prev_is = is_write ? bm_ahci_is() : 0U;
             bool prev_irq = is_write && bm_ahci_irq_pending();
             if (is_write) bm_ahci_mmio_write(gpa, sz, val);
             else c->req_r[0] = bm_ahci_mmio_read(gpa, sz);
-            bool new_irq = is_write && !prev_irq && bm_ahci_irq_pending();
+            bool cur_irq = is_write && bm_ahci_irq_pending();
+            uint32_t cur_is = cur_irq ? bm_ahci_is() : 0U;
+            bool msi_retrig = false;
+            if (cur_irq && bm_msi_enabled(2)) {
+                /* AHCI 1.3 §10.7.2.1: edge-triggered single MSI must fire on 0->1,
+                 * re-trigger when GHC.IS W1C leaves other ports pending, when a new
+                 * port bit joins IS, or when PxCI completes while IS is non-zero. */
+                if (!prev_irq) msi_retrig = true;
+                else if ((off & ~3ULL) == 0x08ULL && (uint32_t)val != 0U) msi_retrig = true;
+                else if ((cur_is & ~prev_is) != 0U) msi_retrig = true;
+                else if (off >= 0x100ULL && ((off - 0x100ULL) % 0x80ULL) == 0x38ULL && (uint32_t)val != 0U) msi_retrig = true;
+            }
+            bool new_irq = is_write && ((!prev_irq && cur_irq) || msi_retrig);
             pthread_mutex_unlock(&g_ahci_lock);
             if (new_irq && !bm_msi_signal(2)) {
                 if (cpu == 0) drain_and_poll_irqs(0);
@@ -1934,6 +1948,9 @@ static void handle_hostcall(int cpu, EngineCtx *c, uint64_t code) {
                     if (bm_msi_cfg(dev,reg,sz,is_write,&data)) {
                         if (!is_write) c->req_r[0]=data;
                         if (old && !bm_msi_enabled(dev)) irq_fast_notify();
+                        else if (!old && bm_msi_enabled(dev) && dev==2 &&
+                                 !bm_ahci_pt_active() && bm_ahci_irq_pending())
+                            bm_msi_signal(2);
                         return;
                     }
                 }

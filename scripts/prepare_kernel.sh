@@ -36,6 +36,12 @@ if ! grep -q 'chimera_private_cma' kernel/dma/contiguous.c; then
   patch -p1 < "$WS/kernel/chimera_cma.patch"
 fi
 
+if ! grep -q 'chimera_asid_split' arch/arm64/mm/context.c; then
+  echo "==> Applying kernel/chimera_zero_tlbi.patch..."
+  patch -p1 < "$WS/kernel/chimera_zero_tlbi.patch"
+fi
+sed -i 's/ | TCR_MTE_FLAGS//' arch/arm64/mm/proc.S
+
 if ! grep -q 'du->vkms.timer.base' drivers/gpu/drm/vmwgfx/vmwgfx_vkms.c; then
   echo "==> Applying kernel/vmwgfx_vkms_unbind.patch..."
   patch -p1 < "$WS/kernel/vmwgfx_vkms_unbind.patch"

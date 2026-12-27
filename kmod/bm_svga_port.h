@@ -64,6 +64,17 @@ static inline bool bm_uhci_fast_read(BmSvgaSelector *s, uint32_t port, uint64_t 
     return true;
 }
 
+// Only elide BUSY and SYNC for a fully published, idle CB queue.
+// Active DMA, legacy FIFO work or a mode change needs the VMM tracker.
+static inline bool bm_cb_idle(BmSvgaState *dev) {
+    return !BM_LOAD_ACQ(&dev->writes_in_flight) &&
+           BM_LOAD_ACQ(&dev->cb_mode) &&
+           (BM_LOAD_ACQ(&dev->mask) & 0x100U) &&
+           !BM_LOAD_ACQ(&dev->fifo_command) &&
+           !BM_LOAD_ACQ(&dev->sync_pending) &&
+           !BM_LOAD_ACQ(&dev->active);
+}
+
 // Called only after validating port, width, cpu and selector enable.
 // A changed mask must reach the VMM for wakeups and physical masking.
 // LOW doorbells always fall through with the pending index intact.
@@ -71,6 +82,9 @@ static inline bool bm_svga_shadow_write(BmSvgaSelector *s, unsigned cpu,
                                         uint32_t idx, uint32_t value) {
     BmSvgaState *d = &s->state;
     switch (idx) {
+    case 21:
+        if (!bm_cb_idle(d)) return false;
+        break;
     case 33:
         if (BM_LOAD_ACQ(&d->writes_in_flight) ||
             BM_LOAD_ACQ(&d->mask) != value) return false;
@@ -113,17 +127,6 @@ static inline bool bm_irq_try(BmSvgaState *dev) {
 }
 static inline void bm_irq_unlock(BmSvgaState *dev) {
     __atomic_store_n(&dev->gate, 0U, __ATOMIC_RELEASE);
-}
-
-// Only elide BUSY and SYNC for a fully published, idle CB queue.
-// Active DMA, legacy FIFO work or a mode change needs the VMM tracker.
-static inline bool bm_cb_idle(BmSvgaState *dev) {
-    return !__atomic_load_n(&dev->writes_in_flight, __ATOMIC_ACQUIRE) &&
-           __atomic_load_n(&dev->cb_mode, __ATOMIC_ACQUIRE) &&
-           (__atomic_load_n(&dev->mask, __ATOMIC_ACQUIRE) & 0x100U) &&
-           !__atomic_load_n(&dev->fifo_command, __ATOMIC_ACQUIRE) &&
-           !__atomic_load_n(&dev->sync_pending, __ATOMIC_ACQUIRE) &&
-           !__atomic_load_n(&dev->active, __ATOMIC_ACQUIRE);
 }
 
 // Default SVGA2 ports, 32-bit scalar operations only. A failed lookup

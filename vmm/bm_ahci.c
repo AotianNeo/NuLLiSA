@@ -775,7 +775,9 @@ static void exec_slot(int p, int slot) {
             uint8_t id[512];
             memset(id, 0, sizeof(id));
             *(uint16_t *)(id + 0) = 0x0040;
-            put_ata_str(id, 10, 10, "CHIMERA-SSD1");
+            char ser[13] = "CHIMERA-SSD0";
+            ser[11] = (char)('0' + (p & 7));
+            put_ata_str(id, 10, 10, ser);
             put_ata_str(id, 23, 4,  "1.0");
             put_ata_str(id, 27, 20, "ChimeraVM Target SATA SSD");
             *(uint16_t *)(id + 94)  = 0x8010;
@@ -960,9 +962,9 @@ uint64_t bm_ahci_mmio_read(uint64_t gpa, int size) {
     uint64_t po = (off - 0x100) % 0x80;
     GuestPort *gp = &g_gp[p];
     switch (po) {
-    case 0x00: return (uint32_t)gp->clb;
+    case 0x00: return (size == 8) ? gp->clb : (uint32_t)gp->clb;
     case 0x04: return (uint32_t)(gp->clb >> 32);
-    case 0x08: return (uint32_t)gp->fb;
+    case 0x08: return (size == 8) ? gp->fb  : (uint32_t)gp->fb;
     case 0x0C: return (uint32_t)(gp->fb >> 32);
     case 0x10: return gp->is;
     case 0x14: return gp->ie;
@@ -1005,9 +1007,9 @@ void bm_ahci_mmio_write(uint64_t gpa, int size, uint64_t val) {
     uint64_t po = (off - 0x100) % 0x80;
     GuestPort *gp = &g_gp[p];
     switch (po) {
-    case 0x00: gp->clb = (gp->clb & ~0xFFFFFFFFULL) | v; break;
+    case 0x00: gp->clb = (size == 8) ? val : ((gp->clb & ~0xFFFFFFFFULL) | v); break;
     case 0x04: gp->clb = (gp->clb & 0xFFFFFFFFULL) | ((uint64_t)v << 32); break;
-    case 0x08: gp->fb  = (gp->fb  & ~0xFFFFFFFFULL) | v; break;
+    case 0x08: gp->fb  = (size == 8) ? val : ((gp->fb  & ~0xFFFFFFFFULL) | v); break;
     case 0x0C: gp->fb  = (gp->fb  & 0xFFFFFFFFULL) | ((uint64_t)v << 32); break;
     case 0x10: gp->is &= ~v; update_global_is(); break;
     case 0x14: gp->ie = v; update_global_is(); break;
@@ -1022,6 +1024,8 @@ void bm_ahci_mmio_write(uint64_t gpa, int size, uint64_t val) {
         gp->sctl = v;
         if ((v & 0x0FU) == 1U && gp->type) { /* COMRESET */
             gp->srst = false;
+            gp->ci = 0;
+            gp->sact = 0;
             gp->tfd = 0x50U;
             gp->sig = (gp->type == BM_HOST_AHCI_CDROM) ? 0xEB140101U : 0x00000101U;
             gp->ssts = 0x123U;
@@ -1052,6 +1056,10 @@ void bm_ahci_mmio_write(uint64_t gpa, int size, uint64_t val) {
 bool bm_ahci_irq_pending(void) {
     return (__atomic_load_n(&g_ghc, __ATOMIC_ACQUIRE) & 2U) != 0 &&
            __atomic_load_n(&g_is, __ATOMIC_ACQUIRE) != 0;
+}
+
+uint32_t bm_ahci_is(void) {
+    return __atomic_load_n(&g_is, __ATOMIC_ACQUIRE);
 }
 
 void bm_ahci_dump_stats(void) {

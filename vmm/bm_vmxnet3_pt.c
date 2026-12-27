@@ -35,6 +35,7 @@ typedef struct {
 } Desc;
 typedef struct {
     uint8_t *g, *h;
+    uint64_t gpa;
     unsigned size, pos, stride;
 } Ring;
 typedef struct {
@@ -64,20 +65,25 @@ static unsigned command(unsigned c) {
 static bool alloc_ring(Ring *r, uint64_t *base, unsigned size, unsigned stride) {
     uint64_t bytes = (uint64_t)size * stride;
     unsigned off = (v.used + 511) & ~511u;
-    if (!size || size > 8192 || !stride || bytes + off > 4u << 20 ||
-        !(*base && bm_span(*base, bytes, S.top)))
+    if (!size || size > 8192 || !stride || bytes + off > 4u << 20)
         return false;
-    *r = (Ring){S.ram + *base, S.arena + off, size, 0, stride};
+    uint8_t *gva = guest(&S, *base, bytes);
+    if (!gva)
+        return false;
+    *r = (Ring){gva, S.arena + off, *base, size, 0, stride};
     *base = S.dma + off;
     v.used = off + bytes;
     memset(r->h, 0, bytes);
     return true;
 }
 static bool blob(uint64_t *dst, uint64_t addr, unsigned len, unsigned off) {
-    if (len > 65535 || (len && !guest(&S, addr, len)))
+    if (len > 65535)
+        return false;
+    uint8_t *src = len ? guest(&S, addr, len) : NULL;
+    if (len && !src)
         return false;
     if (len)
-        memcpy(S.arena + off, S.ram + addr, len);
+        memcpy(S.arena + off, src, len);
     *dst = len ? S.dma + off : 0;
     return true;
 }
@@ -214,15 +220,15 @@ static bool produce(unsigned off, unsigned val) {
             len = 16384;
         if (!guest(&S, d.addr, len))
             return false;
-        if (!which && data->size &&
-            d.addr - (uint64_t)(data->g - S.ram) < (uint64_t)data->stride * data->size) {
-            unsigned pos = d.addr - (data->g - S.ram);
+        if (!which && data->size && d.addr >= data->gpa &&
+            d.addr - data->gpa < (uint64_t)data->stride * data->size) {
+            unsigned pos = (unsigned)(d.addr - data->gpa);
             if (len > data->size * data->stride - pos)
                 return false;
             memcpy(data->h + pos, data->g + pos, len);
             d.addr = S.dma + (data->h - S.arena) + pos;
         } else
-            d.addr = bm_dma(d.addr, S.pa, S.top);
+            d.addr = shadow_dma(&S, d.addr);
         Desc *dst = (Desc *)r->h + i;
         dst->addr = d.addr;
         dst->last = d.last;
@@ -311,10 +317,64 @@ static bool match(const struct chimera_pci_dev *d) {
     return d->class_code == 0x020000 && d->vendor == 0x15ad && d->device == 0x07b0 &&
            (!d->in_use || !strcmp(d->driver, "vmxnet3"));
 }
+void bm_vmxnet3_pt_set_ram_layout(uint64_t ram_bytes, uint64_t below_4g, bool packed_va) {
+    S.ram_bytes_cfg = ram_bytes;
+    S.ram_below_4g = below_4g;
+    S.ram_packed = packed_va;
+    S.ram_top_cfg = (below_4g && ram_bytes > below_4g)
+        ? (BM_HIGH_RAM_BASE + (ram_bytes - below_4g))
+        : ram_bytes;
+}
+void bm_vmxnet3_pt_set_signal_vec(void (*fn)(void *opaque, unsigned vec), void *opaque) {
+    S.signal_opaque = opaque;
+    S.signal_vec = fn;
+}
+bool bm_vmxnet3_pt_probe_host(int fd) {
+    struct chimera_pci_list list = {0};
+    if (fd < 0 || ioctl(fd, CHIMERA_IOC_SCAN_PCI, &list))
+        return false;
+    for (unsigned j = 0; j < list.count && j < CHIMERA_MAX_PCI_DEVS; j++) {
+        struct chimera_pci_dev *d = &list.devs[j];
+        if (match(d) && d->bar[0].len >= 4096u && d->bar[1].len >= 4096u &&
+            !(d->bar[0].start & 4095) && !(d->bar[1].start & 4095))
+            return true;
+    }
+    return false;
+}
 bool bm_vmxnet3_pt_init(ShadowArgs args) {
     S.reset = reset_net;
     S.sync = sync_net;
     S.access = net_access;
     return shadow_start(&S, args, 3, match);
 }
+void bm_vmxnet3_pt_reset_guest(void) {
+    if (!S.active)
+        return;
+    pthread_mutex_lock(&S.lock);
+    reset_net();
+    pthread_mutex_unlock(&S.lock);
+}
+bool bm_vmxnet3_pt_active(void) { return S.active; }
+bool bm_vmxnet3_pt_irq_pending(void) { return S.pending; }
+uint32_t bm_vmxnet3_pt_bar_access(unsigned bar_idx, unsigned off, unsigned size, bool wr, uint32_t val) {
+    if (!S.active || bar_idx > 1 || off >= 4096u || !(size == 1 || size == 2 || size == 4) || (off & (size - 1)))
+        return 0;
+    pthread_mutex_lock(&S.lock);
+    uint32_t res = 0;
+    if (size < 4) {
+        unsigned align = off & ~3u, sh = (off & 3u) * 8u;
+        unsigned msk = size == 1 ? 0xffu : 0xffffu;
+        unsigned cur = net_access(align + 4096u * bar_idx, false, 0);
+        if (wr) {
+            net_access(align + 4096u * bar_idx, true, (cur & ~(msk << sh)) | ((val & msk) << sh));
+        } else {
+            res = (cur >> sh) & msk;
+        }
+    } else {
+        res = net_access(off + 4096u * bar_idx, wr, val);
+    }
+    pthread_mutex_unlock(&S.lock);
+    return res;
+}
+void bm_vmxnet3_pt_dump_stats(void) { shadow_dump(&S); }
 void bm_vmxnet3_pt_shutdown(void) { shadow_stop(&S); }

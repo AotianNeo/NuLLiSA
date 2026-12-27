@@ -1,8 +1,15 @@
+#include "bm_hda_pt.h"
+#ifndef BM_SVGA3_QEMU_EL1
 #include "bm_pci_msi.h"
+#include "bm_pci_pt.h"
+#else
+extern void bm_pin_worker(unsigned core);
+static inline void bm_pci_pt_exclude_bdf(uint32_t dom, uint8_t bus, uint8_t dev, uint8_t fn) {
+    (void)dom; (void)bus; (void)dev; (void)fn;
+}
+#endif
 #include "../kmod/bm_ram_map.h"
 // Coherent, identity DMA only. Keep host addresses private to the controller.
-#include "bm_hda_pt.h"
-#include "bm_pci_pt.h"
 #include "chimeravm_el1.h"
 #include <pthread.h>
 #include <stdatomic.h>
@@ -34,6 +41,8 @@ static struct {
     volatile uint8_t *io;
     uint8_t *ram, *arena;
     uint64_t size, pa, shadow, arena_bytes, base[3 + MAX_SD];
+    uint64_t ram_bytes_cfg, ram_below_4g, ram_top_cfg;
+    bool ram_packed;
     uint32_t pci_id;
     unsigned streams, sync, errors, events, output, warm_hits;
     int fd;
@@ -122,7 +131,37 @@ static void *wait_irq(void *arg) {
 bool bm_hda_pt_irq_pending(void) { return h.pending; }
 uint32_t bm_hda_pt_pci_id(void) { return h.pci_id; }
 bool bm_hda_pt_active(void) { return h.active; }
-static bool span(uint64_t a, uint64_t len) { return bm_span(a,len,h.size); }
+void bm_hda_pt_set_ram_layout(uint64_t ram_bytes, uint64_t below_4g, bool packed_va) {
+    pthread_mutex_lock(&mu);
+    h.ram_bytes_cfg = ram_bytes;
+    h.ram_below_4g = below_4g;
+    h.ram_packed = packed_va;
+    h.ram_top_cfg = (below_4g && ram_bytes > below_4g)
+        ? (BM_HIGH_RAM_BASE + (ram_bytes - below_4g))
+        : ram_bytes;
+    pthread_mutex_unlock(&mu);
+}
+static inline uint64_t hda_low_limit(void) {
+    if (!h.ram_packed) return bm_low(h.size);
+    return (h.ram_below_4g && h.ram_bytes_cfg > h.ram_below_4g) ? h.ram_below_4g : h.ram_bytes_cfg;
+}
+static inline uint64_t hda_high_size(void) {
+    if (!h.ram_packed) return bm_high(h.size);
+    return (h.ram_top_cfg > BM_HIGH_RAM_BASE) ? (h.ram_top_cfg - BM_HIGH_RAM_BASE) : 0ULL;
+}
+static bool span(uint64_t a, uint64_t len) {
+    if (!h.ram_packed) return bm_span(a, len, h.size) != 0;
+    return len != 0 && bm_gpa_range_contiguous_len(a, len, hda_low_limit(), hda_high_size()) == len;
+}
+static inline uint8_t *hda_va(uint64_t gpa) {
+    if (!h.ram_packed) return h.ram + gpa;
+    uint64_t off = bm_gpa_to_ram_off(gpa, hda_low_limit(), hda_high_size());
+    return off == ~0ULL ? NULL : (h.ram + off);
+}
+static inline uint64_t hda_dma(uint64_t gpa) {
+    if (!h.ram_packed) return device_dma(gpa, h.pa, h.size);
+    return bm_gpa_to_hpa(gpa, h.pa, hda_low_limit(), hda_high_size());
+}
 static unsigned sd(unsigned i) { return 0x80 + 32 * i; }
 static int pair(unsigned o) {
     switch (o & ~7U) {
@@ -153,7 +192,10 @@ static bool snapshot_shifted(unsigned i, unsigned cbl_exp, unsigned lvi_exp, uns
     Entry tmp[256];
     if (count > 256)
         return false;
-    memcpy(tmp, h.ram + a, count * sizeof(Entry));
+    uint8_t *va = hda_va(a);
+    if (!va)
+        return false;
+    memcpy(tmp, va, count * sizeof(Entry));
     for (unsigned j = 0; j < count; j++) {
         if (!span(tmp[j].addr, tmp[j].len))
             return false;
@@ -174,9 +216,9 @@ static bool snapshot_shifted(unsigned i, unsigned cbl_exp, unsigned lvi_exp, uns
         if (probe_mute && e.len <= sil_cap)
             e.addr = h.shadow + sil_off;
         else
-            e.addr = device_dma(e.addr, h.pa, h.size);
+            e.addr = hda_dma(e.addr);
 #else
-        e.addr = device_dma(e.addr, h.pa, h.size);
+        e.addr = hda_dma(e.addr);
 #endif
         e.ioc &= 1;
         dst[dj] = e;
@@ -264,7 +306,9 @@ static bool warm_try_resume(unsigned i, int n, uint64_t v) {
     uint64_t a = h.base[i + 3] & ~127ULL;
     if (!a || !span(a, count * sizeof(Entry)))
         return false;
-    const Entry *ge = (const Entry *)(h.ram + a);
+    const Entry *ge = (const Entry *)hda_va(a);
+    if (!ge)
+        return false;
     for (unsigned j = 0; j < count; j++) {
         if (ge[j].len != period)
             return false;
@@ -285,7 +329,7 @@ static bool warm_try_resume(unsigned i, int n, uint64_t v) {
 static void program(unsigned k, unsigned o) {
     uint64_t a = 0;
     if (address_ok(k)) {
-        a = k < 3 ? device_dma(h.base[k] & ~127ULL,h.pa,h.size) : h.shadow + (k - 3) * STRIDE;
+        a = k < 3 ? hda_dma(h.base[k] & ~127ULL) : h.shadow + (k - 3) * STRIDE;
         if (k == 2)
             a |= h.base[k] & 1;
     }
@@ -651,6 +695,34 @@ void bm_hda_shutdown(void) {
     munmap((void *)h.io, BAR);
     irq_op(CHIMERA_IRQ_OP_RETURN_SHADOW);
     h.pending = false;
+    pthread_mutex_unlock(&mu);
+}
+bool bm_hda_pt_probe_host(int fd, uint32_t *pci_id_out) {
+    struct chimera_pci_list list = {0};
+    if (fd < 0 || ioctl(fd, CHIMERA_IOC_SCAN_PCI, &list))
+        return false;
+    for (unsigned i = 0; i < list.count; i++) {
+        struct chimera_pci_dev *d = &list.devs[i];
+        if (d->class_code != 0x040300 || d->bar[0].len < BAR || (d->bar[0].start & 4095) ||
+            (d->in_use && strcmp(d->driver, "snd_hda_intel")))
+            continue;
+        if (pci_id_out)
+            *pci_id_out = ((uint32_t)d->device << 16) | d->vendor;
+        return true;
+    }
+    return false;
+}
+void bm_hda_pt_reset_guest(void) {
+    if (!h.active)
+        return;
+    pthread_mutex_lock(&mu);
+    for (unsigned j = 0; j < h.streams; j++) {
+        h.warm[j].coasting = false;
+        h.warm[j].lpib_off = 0;
+    }
+    (void)reset();
+    memset(h.base, 0, sizeof h.base);
+    rearm();
     pthread_mutex_unlock(&mu);
 }
 bool bm_hda_pt_init(int fd, uint8_t *ram, uint64_t size, uint64_t pa, uint8_t *arena,

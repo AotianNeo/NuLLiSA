@@ -88,8 +88,13 @@ static unsigned rcu_depth;
 #define rcu_read_unlock() (--rcu_depth)
 #define rcu_dereference(x) (x)
 #define readl(x) (assert(rcu_depth==1),*(const u32 *)(x))
+#define writel(v,x) (assert(rcu_depth==1),*(u32 *)(x)=(u32)(v))
+#define BIT(n) (1U << (n))
+static inline unsigned __ffs(unsigned long x) { return (unsigned)__builtin_ctzl(x); }
 #define WRITE_ONCE(x,v) ((x)=(v))
-struct chimera_dev {bool ready;u8 *priv_va;struct {void *fast_bar0;} irq_slots[2];} dev;
+typedef struct { int64_t counter; } atomic64_t;
+static inline void atomic64_inc(atomic64_t *v) { v->counter++; }
+struct chimera_dev {bool ready;u8 *priv_va;struct {void *fast_bar0;void *fast_bar5;} irq_slots[2];} dev;
 #define CH_OFF_MON_DATA 0
 #define READ_ONCE(x) (x)
 #define smp_load_acquire(x) (*(x))

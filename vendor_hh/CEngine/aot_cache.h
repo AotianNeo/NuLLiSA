@@ -281,6 +281,7 @@ AotPriorityStats aot_priority_get_stats(void);
 
 // ---- Lifecycle ----
 AotCache *aot_open(const char *path, uint64_t abi_hash, uint64_t max_bytes);
+void      aot_wait_ready(AotCache *cache);
 bool      aot_save(AotCache *cache);
 void      aot_maybe_save_async(AotCache *cache, uint32_t min_dirty);
 void      aot_close(AotCache *cache, bool save_dirty);

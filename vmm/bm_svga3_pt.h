@@ -33,10 +33,17 @@ void bm_svga3_selector_cpu(unsigned cpu);
 /* Unbind host vmwgfx (CHIMERA_BAR_MAP_F_ALLOW_GPU_UNBIND | F_BUS_MASTER),
  * map real SVGA3 BAR0/BAR2, keep HW at SVGA_ID_3, expose 15ad:0405 facade,
  * start CTX_0 for internal UPDATE repaints, and start IRQ forwarder thread. */
+void     bm_svga3_pt_set_ram_layout(uint64_t ram_bytes, uint64_t below_4g, bool packed_va);
+void     bm_svga3_pt_set_msi_enabled(bool enabled);
+bool     bm_svga3_pt_probe_host(int dev_fd, uint64_t *bar2_len_out, bool *bar2_pref_out,
+                                uint32_t *dom, uint8_t *bus, uint8_t *dev, uint8_t *fn);
+void     bm_svga3_pt_set_guest_bars(uint16_t cmd_reg, uint16_t io_base,
+                                    uint64_t bar1_gpa, uint64_t bar2_gpa);
 bool     bm_svga3_pt_init(int dev_fd, uint8_t *ram, uint64_t ram_size, uint64_t ram_pa,
                           uint8_t *dma_va, uint64_t dma_pa, uint64_t dma_size,
                           uint32_t scr_w, uint32_t scr_h);
 void     bm_svga3_pt_shutdown(void);
+void     bm_svga3_pt_reset_guest(void);
 bool     bm_svga3_pt_active(void);
 void     bm_svga3_pt_set_guest_hidden(bool hidden);
 bool     bm_svga3_pt_guest_visible(void);
@@ -51,6 +58,8 @@ void     bm_svga3_pt_pci_write(uint8_t bus, uint8_t dev, uint8_t fn, uint32_t re
 bool     bm_svga3_pt_io_hit(uint16_t port);
 uint32_t bm_svga3_pt_io_read(uint16_t port, int size);
 void     bm_svga3_pt_io_write(uint16_t port, int size, uint32_t val);
+uint32_t bm_svga3_pt_io_read_rel(uint32_t off, int size);
+void     bm_svga3_pt_io_write_rel(uint32_t off, int size, uint32_t val);
 
 /* Guest BAR1 (VRAM -> real SVGA3 BAR2) & BAR2 (virtual 2 MiB FIFO) MMIO. */
 void bm_svga3_pt_suspend(void);
@@ -59,6 +68,10 @@ bool bm_svga3_pt_store(uint64_t gpa, const void *src, int size);
 bool     bm_svga3_pt_mmio_hit(uint64_t gpa);
 uint64_t bm_svga3_pt_mmio_read(uint64_t gpa, int size);
 void     bm_svga3_pt_mmio_write(uint64_t gpa, int size, uint64_t val);
+uint64_t bm_svga3_pt_vram_read(uint64_t off, int size);
+void     bm_svga3_pt_vram_write(uint64_t off, int size, uint64_t val);
+uint64_t bm_svga3_pt_fifo_read(uint64_t off, int size);
+void     bm_svga3_pt_fifo_write(uint64_t off, int size, uint64_t val);
 
 /* Mirror linear UEFI/GOP framebuffer into real SVGA3 BAR2 + SVGA_CMD_UPDATE before guest takes over. */
 uint8_t *bm_svga3_pt_bar2_ptr(void);

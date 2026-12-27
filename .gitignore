@@ -17,6 +17,7 @@ initramfs/
 *.raw
 *.bin
 !firmware/ovmf_code.fd
+!firmware/ovmf_vars.fd
 !firmware/seabios.bin
 !firmware/vgabios-bochs.bin
 !firmware/vgabios-stdvga.bin
@@ -25,9 +26,10 @@ initramfs/
 *.pdb
 *.log
 
-# Generated C blobs & upstream kernel tarballs
+# Generated C blobs, upstream kernel tarballs & fetched QEMU tree
 vmm/monitor_blob.c
 kernel/linux-*.tar*
+qemu_src/
 
 # OS & editor junk
 .DS_Store

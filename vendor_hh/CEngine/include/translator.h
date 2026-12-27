@@ -84,6 +84,7 @@ void tr_translate_post(void);
 
 // Patches an exit stub: site is the guest VA reported in the request, kind the svc number, arm the linked target.
 void tr_link(uint64_t site, int kind, uint64_t arm, int key);
+bool tr_try_link_rdlock(uint64_t site, int kind, uint64_t arm, int key);
 
 // Installs a lookup entry in the view's indirect-branch table.
 void tr_hash_insert(int view, uint64_t rip, uint64_t arm);
@@ -104,6 +105,7 @@ void tr_view_forget(int view);
 // Forgets a view being reused for another address space: its own blocks and its lookup table.
 bool tr_view_drop_slice(int view, bool first);
 void tr_report_residency(void);
+void tr_aot_report(void);
 void tr_view_drop(int view);
 // Forgets one whole view.
 void tr_flush_all(void);
